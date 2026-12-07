@@ -1,0 +1,79 @@
+{
+  "schema": "helen.installer.manifest/1",
+  "version": "0.1.0",
+  "channel": "alpha",
+  "runtime": {
+    "windowsInstallRoot": "%LOCALAPPDATA%\\Helen",
+    "embeddedPython": {
+      "version": "3.14.x",
+      "sha256": "REPLACE_IN_CI"
+    }
+  },
+  "wave1Core": {
+    "required": true,
+    "components": [
+      {
+        "id": "desktop-launcher",
+        "name": "Helen Launcher & Switchbox",
+        "pinnedCommit": "REPLACE_WITH_COMMIT_SHA"
+      },
+      {
+        "id": "operating-layer",
+        "name": "Shared Skills & Rules Shelf",
+        "pinnedCommit": "REPLACE_WITH_COMMIT_SHA"
+      },
+      {
+        "id": "mnemonic-vault",
+        "name": "MnemonicVault Memory & Hooks",
+        "pinnedCommit": "REPLACE_WITH_COMMIT_SHA"
+      },
+      {
+        "id": "gut-layer",
+        "name": "GutLayer MCP Sidecar",
+        "pinnedCommit": "REPLACE_WITH_COMMIT_SHA"
+      }
+    ],
+    "aiSeatWizard": {
+      "providers": ["claude", "codex", "gemini"],
+      "bundleVendorBinaries": false
+    }
+  },
+  "wave2OptionalModules": [
+    {
+      "id": "3d-engine",
+      "name": "3D Render Client Adapter",
+      "defaultSelected": false
+    },
+    {
+      "id": "2d-engine",
+      "name": "2D Asset & Vector Adapter",
+      "defaultSelected": false
+    },
+    {
+      "id": "cad-bridge",
+      "name": "Parametric CAD MCP Bridge",
+      "defaultSelected": false
+    },
+    {
+      "id": "expense-reporter",
+      "name": "Expense Reporter Helper",
+      "defaultSelected": false
+    },
+    {
+      "id": "task-driver",
+      "name": "Task & Planning Companion",
+      "defaultSelected": false
+    }
+  ],
+  "wave3Server": {
+    "profiles": {
+      "core": ["web-portal", "mcp-gateway", "mnemonic-git-hub", "update-feed"],
+      "gpu": ["ollama-router", "gpu-switchboard", "render-daemon"]
+    }
+  },
+  "orgPack": {
+    "required": false,
+    "sourceUrl": null,
+    "sha256": null
+  }
+}

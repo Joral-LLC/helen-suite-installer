@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+vendor/python/
+
+# Node / UI build outputs
+node_modules/
+dist/
+dist-desktop/
+.next/
+
+# Installer & release outputs
+build/
+out/
+Releases/
+*.exe
+*.msi
+*.zip
+*.tar.gz
+*.sha256
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+org-pack/
+
+# OS & editor
+.DS_Store
+Thumbs.db
