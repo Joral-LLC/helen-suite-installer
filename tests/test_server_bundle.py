@@ -1,0 +1,1248 @@
+"""Tests for the Wave 3 Linux server bundle in server/.
+
+Covers docker-compose.yml, .env.example and install-helen-server.sh, plus the
+helen-server-<version>.tar.gz that installer/windows/build_release.py packs from them.
+
+Standard library only. PyYAML is not required: the compose file is read by a strict parser for the
+YAML subset it uses (block mappings and sequences, quoted and plain scalars, one-line flow
+sequences; anchors, tags, block scalars and flow mappings are refused). When PyYAML or Docker
+Compose happen to be installed they are used as extra cross-checks, never as a replacement.
+
+Installer runs happen in a TemporaryDirectory against a copy of the bundle, with fake docker and
+nvidia-smi programs, so no test touches the host's Docker, GPUs, systemd or server/.env. They need
+bash (on Windows, the one that ships with Git); without it they fail rather than skip.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+import support
+
+BR = support.build_release()
+SCAN = support.scanner()
+SERVER = support.SERVER_DIR
+COMPOSE_PATH = SERVER / "docker-compose.yml"
+ENV_EXAMPLE_PATH = SERVER / ".env.example"
+SCRIPT_PATH = SERVER / "install-helen-server.sh"
+README_PATH = SERVER / "README.md"
+BUNDLE_FILES = ("docker-compose.yml", ".env.example", "install-helen-server.sh", "README.md")
+MANIFEST = json.loads((support.REPO_ROOT / "manifest.json").read_text(encoding="utf-8"))
+RELEASE = MANIFEST["version"]
+PROFILES: dict[str, list[str]] = MANIFEST["wave3Server"]["profiles"]
+BASH = support.find_bash()
+
+EXIT_USAGE = 1
+EXIT_REFUSED = 2
+PLACEHOLDER = "CHANGE_ME"
+SECRET_KEY_RE = re.compile(r"_(TOKEN|SECRET|PASSWORD|PASSWD|KEY)$")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+VAR_RE = re.compile(r"\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-?])(?P<arg>[^}]*))?\}")
+ENV_LINE_RE = re.compile(r"(?P<key>[A-Z][A-Z0-9_]*)=(?P<value>[^\s\"'#]*)")
+DOC_VAR_RE = re.compile(r"^#\s*(?P<key>HELEN_[A-Z0-9_]+)=", re.MULTILINE)
+SCRIPT_VAR_RE = re.compile(r"\bHELEN_[A-Z0-9_]+\b")
+PORT_RE = re.compile(r"\$\{HELEN_BIND_ADDRESS:-127\.0\.0\.1\}:\$\{(?P<var>HELEN_[A-Z_]+_PORT):-(?P<host>\d+)\}"
+                     r":(?P<container>\d+)")
+HEALTH_URL_RE = re.compile(r"http://127\.0\.0\.1:(?P<port>\d+)/healthz")
+IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\w.])")
+FORBIDDEN_SERVICE_KEYS = ("privileged", "network_mode", "pid", "ipc", "cap_add", "devices", "env_file",
+                          "volumes_from", "userns_mode", "extra_hosts", "secrets", "build")
+SYSTEM_UNIT_DIR = "/etc/systemd/system"
+
+
+# ---------------------------------------------------------------------------
+# A strict parser for the YAML subset docker-compose.yml uses
+# ---------------------------------------------------------------------------
+
+class YamlSubsetError(ValueError):
+    """The text is outside the supported YAML subset or is malformed."""
+
+
+_KEY_RE = re.compile(r"(?P<key>[A-Za-z0-9_.-]+):(?: (?P<rest>.*))?")
+_INT_RE = re.compile(r"[-+]?[0-9]+")
+_UNSUPPORTED_START = "{}[],&*!|>%@`"
+
+
+def _strip_comment(line: str) -> str:
+    in_single = in_double = escaped = False
+    for index, char in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_double = False
+        elif in_single:
+            if char == "'":
+                in_single = False
+        elif char == '"':
+            in_double = True
+        elif char == "'":
+            in_single = True
+        elif char == "#" and (index == 0 or line[index - 1] == " "):
+            return line[:index]
+    return line
+
+
+def _is_item(text: str) -> bool:
+    return text == "-" or text.startswith("- ")
+
+
+def _scalar(text: str, number: int) -> Any:
+    if not text:
+        raise YamlSubsetError(f"line {number}: empty value")
+    if text[0] == '"':
+        if len(text) < 2 or text[-1] != '"':
+            raise YamlSubsetError(f"line {number}: unterminated double-quoted string")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise YamlSubsetError(f"line {number}: bad double-quoted string ({exc})") from exc
+    if text[0] == "'":
+        inner = text[1:-1]
+        if len(text) < 2 or text[-1] != "'" or "'" in inner.replace("''", ""):
+            raise YamlSubsetError(f"line {number}: bad single-quoted string")
+        return inner.replace("''", "'")
+    if text[0] in _UNSUPPORTED_START:
+        raise YamlSubsetError(f"line {number}: unsupported YAML syntax {text!r}")
+    if ": " in text or text.endswith(":") or '"' in text or "'" in text:
+        raise YamlSubsetError(f"line {number}: ambiguous plain scalar {text!r}; quote it")
+    if text in ("true", "false"):
+        return text == "true"
+    if text in ("null", "~"):
+        return None
+    if _INT_RE.fullmatch(text):
+        return int(text)
+    return text
+
+
+def _flow_items(inner: str, number: int) -> list[str]:
+    items: list[str] = []
+    current: list[str] = []
+    quote = ""
+    for char in inner:
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+            current.append(char)
+        elif char in "[]{}":
+            raise YamlSubsetError(f"line {number}: nested flow collections are not supported")
+        elif char == ",":
+            items.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    if quote:
+        raise YamlSubsetError(f"line {number}: unterminated string in flow sequence")
+    items.append("".join(current).strip())
+    return items
+
+
+def _value(text: str, number: int) -> Any:
+    if text.startswith("["):
+        if not text.endswith("]"):
+            raise YamlSubsetError(f"line {number}: flow sequence must end on the same line")
+        inner = text[1:-1].strip()
+        return [] if not inner else [_scalar(item, number) for item in _flow_items(inner, number)]
+    return _scalar(text, number)
+
+
+class _Parser:
+    def __init__(self, text: str) -> None:
+        self.lines: list[list[Any]] = []
+        for number, raw in enumerate(text.split("\n"), 1):
+            if "\r" in raw or "\t" in raw:
+                raise YamlSubsetError(f"line {number}: carriage returns and tabs are not allowed")
+            body = _strip_comment(raw).rstrip(" ")
+            stripped = body.lstrip(" ")
+            if not stripped:
+                continue
+            if stripped in ("---", "..."):
+                raise YamlSubsetError(f"line {number}: document markers are not supported")
+            self.lines.append([number, len(body) - len(stripped), stripped])
+        self.pos = 0
+
+    def parse(self) -> Any:
+        if not self.lines:
+            return None
+        value = self.block(self.lines[0][1])
+        if self.pos != len(self.lines):
+            raise YamlSubsetError(f"line {self.lines[self.pos][0]}: unexpected content")
+        return value
+
+    def block(self, indent: int) -> Any:
+        number, ind, text = self.lines[self.pos]
+        if ind != indent:
+            raise YamlSubsetError(f"line {number}: bad indentation")
+        return self.sequence(indent) if _is_item(text) else self.mapping(indent)
+
+    def nested(self, indent: int, allow_same_indent_items: bool) -> Any:
+        if self.pos < len(self.lines):
+            _, ind, text = self.lines[self.pos]
+            if ind > indent:
+                return self.block(ind)
+            if allow_same_indent_items and ind == indent and _is_item(text):
+                return self.sequence(indent)
+        return None
+
+    def mapping(self, indent: int) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        while self.pos < len(self.lines):
+            number, ind, text = self.lines[self.pos]
+            if ind < indent:
+                break
+            if ind > indent:
+                raise YamlSubsetError(f"line {number}: unexpected indentation")
+            match = _KEY_RE.fullmatch(text)
+            if match is None:
+                raise YamlSubsetError(f"line {number}: expected 'key: value', got {text!r}")
+            key, rest = match.group("key"), match.group("rest")
+            if key in result:
+                raise YamlSubsetError(f"line {number}: duplicate key {key!r}")
+            self.pos += 1
+            if rest is None or not rest.strip():
+                result[key] = self.nested(indent, allow_same_indent_items=True)
+            else:
+                result[key] = _value(rest.strip(), number)
+        return result
+
+    def sequence(self, indent: int) -> list[Any]:
+        result: list[Any] = []
+        while self.pos < len(self.lines):
+            number, ind, text = self.lines[self.pos]
+            if ind < indent or (ind == indent and not _is_item(text)):
+                break
+            if ind > indent:
+                raise YamlSubsetError(f"line {number}: unexpected indentation")
+            item = text[1:].lstrip(" ")
+            if not item:
+                self.pos += 1
+                result.append(self.nested(indent, allow_same_indent_items=False))
+            elif _KEY_RE.fullmatch(item):
+                offset = len(text) - len(item)
+                self.lines[self.pos] = [number, indent + offset, item]
+                result.append(self.mapping(indent + offset))
+            else:
+                result.append(_value(item, number))
+                self.pos += 1
+        return result
+
+
+def parse_yaml_subset(text: str) -> Any:
+    return _Parser(text).parse()
+
+
+# ---------------------------------------------------------------------------
+# Shared readers
+# ---------------------------------------------------------------------------
+
+def compose_text() -> str:
+    return COMPOSE_PATH.read_bytes().decode("utf-8")
+
+
+def compose_doc() -> dict[str, Any]:
+    return parse_yaml_subset(compose_text())
+
+
+def env_example() -> dict[str, str]:
+    """Active KEY=VALUE settings of .env.example, in file order."""
+    pairs: dict[str, str] = {}
+    for line in ENV_EXAMPLE_PATH.read_bytes().decode("utf-8").split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        match = ENV_LINE_RE.fullmatch(line)
+        if match is None:
+            raise AssertionError(f".env.example line is not KEY=VALUE: {line!r}")
+        if match.group("key") in pairs:
+            raise AssertionError(f".env.example sets {match.group('key')} twice")
+        pairs[match.group("key")] = match.group("value")
+    return pairs
+
+
+def documented_overrides() -> set[str]:
+    return set(DOC_VAR_RE.findall(ENV_EXAMPLE_PATH.read_text(encoding="utf-8")))
+
+
+def compose_vars() -> dict[str, list[tuple[str, str]]]:
+    """Variable name -> [(operator, argument)] for every ${...} reference."""
+    found: dict[str, list[tuple[str, str]]] = {}
+    for match in VAR_RE.finditer(compose_text()):
+        found.setdefault(match.group("name"), []).append((match.group("op") or "", match.group("arg") or ""))
+    return found
+
+
+def script_text() -> str:
+    return SCRIPT_PATH.read_bytes().decode("utf-8")
+
+
+def script_vars() -> set[str]:
+    return set(SCRIPT_VAR_RE.findall(script_text()))
+
+
+def script_dirs(name: str) -> list[str]:
+    match = re.search(rf"^readonly {name}=\((?P<items>[^)]*)\)$", script_text(), re.MULTILINE)
+    if match is None:
+        raise AssertionError(f"install-helen-server.sh does not define {name}")
+    return match.group("items").split()
+
+
+def volume_folder(doc: dict[str, Any], volume: str) -> str:
+    device = doc["volumes"][volume]["driver_opts"]["device"]
+    return device.rsplit("/", 1)[1]
+
+
+def profile_folders(doc: dict[str, Any], profile: str) -> list[str]:
+    folders: list[str] = []
+    for name in PROFILES[profile]:
+        for mount in doc["services"][name]["volumes"]:
+            folders.append(volume_folder(doc, mount.split(":", 1)[0]))
+    return folders
+
+
+def docker_compose_available() -> bool:
+    docker = shutil.which("docker")
+    if docker is None:
+        return False
+    try:
+        proc = subprocess.run([docker, "compose", "version", "--short"], capture_output=True, text=True,
+                              timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0 and proc.stdout.strip().lstrip("v").split(".")[0].isdigit()
+
+
+def filled_env(**overrides: str) -> str:
+    """.env text built from .env.example with every placeholder filled in."""
+    lines = []
+    for key, value in env_example().items():
+        if key in overrides:
+            value = overrides[key]
+        elif key == "HELEN_DATA_DIR":
+            value = "/srv/helen-test"
+        elif value.startswith(PLACEHOLDER):
+            value = secrets.token_hex(32)
+        lines.append(f"{key}={value}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Fake docker / nvidia-smi for installer runs
+# ---------------------------------------------------------------------------
+
+FAKE_DOCKER = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >>"$FAKE_DOCKER_LOG"
+case "${1:-}" in
+  version)
+    if [ "${FAKE_DOCKER_DAEMON:-up}" != up ]; then
+      echo "Cannot connect to the Docker daemon" >&2
+      exit 1
+    fi
+    echo "27.3.1"
+    ;;
+  info)
+    if [ "${FAKE_DOCKER_NVIDIA:-0}" = 1 ]; then
+      echo '{"nvidia":{"path":"nvidia-container-runtime"},"runc":{"path":"runc"}}'
+    else
+      echo '{"runc":{"path":"runc"}}'
+    fi
+    ;;
+  compose)
+    if [ "${2:-}" = version ]; then
+      if [ "${FAKE_COMPOSE_VERSION:-v2.29.7}" = missing ]; then
+        echo "docker: 'compose' is not a docker command." >&2
+        exit 1
+      fi
+      echo "${FAKE_COMPOSE_VERSION:-v2.29.7}"
+    elif [ "${FAKE_COMPOSE_CONFIG:-ok}" != ok ]; then
+      echo "invalid compose project" >&2
+      exit 15
+    fi
+    ;;
+  *)
+    exit 3
+    ;;
+esac
+"""
+
+FAKE_NVIDIA_SMI = """#!/usr/bin/env bash
+count="${FAKE_GPU_COUNT:-1}"
+i=0
+while [ "$i" -lt "$count" ]; do
+  echo "GPU $i: Example Accelerator"
+  i=$((i + 1))
+done
+"""
+
+FAKE_HOOK = "#!/usr/bin/env bash\nexit 0\n"
+
+
+def write_program(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+    os.chmod(path, 0o755)
+
+
+_BASH_PATHS: dict[str, str] = {}
+
+
+def bash_path(path: Path) -> str:
+    """The path as bash sees it (MSYS form on Windows)."""
+    if os.name != "nt":
+        return str(path)
+    key = str(path)
+    if key not in _BASH_PATHS:
+        if BASH is None:
+            raise AssertionError("bash is required")
+        proc = subprocess.run([BASH, "-c", 'cygpath -u "$1"', "bash", key], capture_output=True, text=True,
+                              timeout=60, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip().startswith("/"):
+            raise AssertionError(f"cygpath failed for {key}: {proc.stderr}")
+        _BASH_PATHS[key] = proc.stdout.strip()
+    return _BASH_PATHS[key]
+
+
+_IDS: list[str] = []
+
+
+def bash_ids() -> tuple[str, str]:
+    """(uid, gid) as the installer sees them."""
+    if not _IDS:
+        proc = subprocess.run([BASH or "bash", "-c", "id -u; id -g"], capture_output=True, text=True, timeout=60,
+                              check=True)
+        _IDS.extend(proc.stdout.split())
+    return _IDS[0], _IDS[1]
+
+
+def tree_snapshot(root: Path, skip: set[str]) -> dict[str, bytes | None]:
+    snap: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel in skip:
+            continue
+        snap[rel] = None if path.is_dir() else path.read_bytes()
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# The YAML subset parser itself
+# ---------------------------------------------------------------------------
+
+class YamlSubsetParserTests(unittest.TestCase):
+    def test_parses_the_shapes_compose_uses(self):
+        text = (
+            "name: demo  # trailing comment\n"
+            "services:\n"
+            "  app:\n"
+            "    image: \"x/y:${TAG:?set it}\"\n"
+            "    ports:\n"
+            "      - \"127.0.0.1:80:80\"\n"
+            "    read_only: true\n"
+            "    retries: 3\n"
+            "    test: [\"CMD\", 'curl', plain]\n"
+            "    devices:\n"
+            "      - driver: nvidia\n"
+            "        count: all\n"
+            "        capabilities: [\"gpu\"]\n"
+            "    list:\n"
+            "    - a\n"
+            "    - b\n"
+            "    empty:\n"
+        )
+        self.assertEqual(parse_yaml_subset(text), {
+            "name": "demo",
+            "services": {"app": {
+                "image": "x/y:${TAG:?set it}", "ports": ["127.0.0.1:80:80"], "read_only": True, "retries": 3,
+                "test": ["CMD", "curl", "plain"],
+                "devices": [{"driver": "nvidia", "count": "all", "capabilities": ["gpu"]}],
+                "list": ["a", "b"], "empty": None,
+            }},
+        })
+
+    def test_refuses_what_it_does_not_understand(self):
+        bad = {
+            "anchor": "key: &x 1\n",
+            "alias": "key: *x\n",
+            "merge": "key:\n  <<: *x\n",
+            "tag": "key: !!str 1\n",
+            "block scalar": "key: |\n  text\n",
+            "flow mapping": "key: {child: 1}\n",
+            "nested flow": "key: [[1]]\n",
+            "duplicate key": "key: 1\nkey: 2\n",
+            "tab": "key:\n\tchild: 1\n",
+            "carriage return": "key: 1\r\n",
+            "bad indent": "key:\n    child: 1\n  other: 2\n",
+            "ambiguous scalar": "key: child: 1\n",
+            "unterminated": "key: \"x\n",
+            "document marker": "---\nkey: 1\n",
+            "item in mapping": "key: 1\n- item\n",
+        }
+        for label, text in bad.items():
+            with self.subTest(label):
+                with self.assertRaises(YamlSubsetError):
+                    parse_yaml_subset(text)
+
+
+# ---------------------------------------------------------------------------
+# docker-compose.yml
+# ---------------------------------------------------------------------------
+
+class ComposeFileTests(unittest.TestCase):
+    doc: dict[str, Any]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.doc = compose_doc()
+
+    def services(self, profile: str | None = None) -> dict[str, dict[str, Any]]:
+        names = PROFILES[profile] if profile else PROFILES["core"] + PROFILES["gpu"]
+        return {name: self.doc["services"][name] for name in names}
+
+    def test_file_is_clean_lf_text_without_tabs(self):
+        raw = COMPOSE_PATH.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertNotIn(b"\t", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        raw.decode("ascii")
+
+    def test_parses_as_compose_v2_with_only_known_top_level_keys(self):
+        self.assertIsInstance(self.doc, dict)
+        self.assertEqual(set(self.doc), {"name", "services", "volumes"})
+        self.assertNotIn("version", self.doc, "Compose v2 files do not carry the obsolete version key")
+        self.assertEqual(self.doc["name"], "helen-server")
+
+    def test_matches_pyyaml_when_it_is_installed(self):
+        try:
+            import yaml  # type: ignore[import-untyped]
+        except ImportError:
+            yaml = None
+        if yaml is not None:  # an extra cross-check only; the subset parser is the gate
+            self.assertEqual(yaml.safe_load(compose_text()), self.doc)
+
+    def test_docker_compose_accepts_both_profiles_when_docker_is_installed(self):
+        if not docker_compose_available():
+            return  # an extra cross-check only; the structural tests below are the gate
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / "test.env"
+            env.write_text(filled_env(), encoding="utf-8", newline="\n")
+            for profiles in (["core"], ["core", "gpu"]):
+                args = ["docker", "compose", "--env-file", str(env), "-f", str(COMPOSE_PATH)]
+                for profile in profiles:
+                    args += ["--profile", profile]
+                proc = subprocess.run(args + ["config", "--quiet"], capture_output=True, text=True, timeout=120,
+                                      check=False)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            missing = "".join(line + "\n" for line in filled_env().splitlines()
+                              if not line.startswith("HELEN_MCP_GATEWAY_TOKEN="))
+            env.write_text(missing, encoding="utf-8", newline="\n")
+            proc = subprocess.run(["docker", "compose", "--env-file", str(env), "-f", str(COMPOSE_PATH),
+                                   "--profile", "core", "config", "--quiet"], capture_output=True, text=True,
+                                  timeout=120, check=False)
+            self.assertNotEqual(proc.returncode, 0, "a missing secret must stop docker compose")
+
+    def test_profiles_split_four_core_and_three_gpu_services_as_in_the_manifest(self):
+        self.assertEqual(len(PROFILES["core"]), 4)
+        self.assertEqual(len(PROFILES["gpu"]), 3)
+        self.assertEqual(list(self.doc["services"]), PROFILES["core"] + PROFILES["gpu"])
+        for profile in ("core", "gpu"):
+            for name, service in self.services(profile).items():
+                with self.subTest(service=name):
+                    self.assertEqual(service.get("profiles"), [profile])
+
+    def test_every_service_is_hardened_and_runs_as_non_root(self):
+        for name, service in self.services().items():
+            with self.subTest(service=name):
+                self.assertEqual(service["image"], "${HELEN_IMAGE_PREFIX:-localhost/helen}/" + name
+                                 + ":${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}")
+                self.assertEqual(service["restart"], "unless-stopped")
+                self.assertIs(service["init"], True)
+                self.assertEqual(service["user"], "${HELEN_UID:-10001}:${HELEN_GID:-10001}")
+                self.assertIs(service["read_only"], True)
+                self.assertEqual(service["cap_drop"], ["ALL"])
+                self.assertIn("no-new-privileges:true", service["security_opt"])
+                self.assertEqual(service["tmpfs"], ["/tmp"])
+                for key in FORBIDDEN_SERVICE_KEYS:
+                    self.assertNotIn(key, service)
+                logging = service["logging"]
+                self.assertEqual(logging["driver"], "json-file")
+                self.assertEqual(set(logging["options"]), {"max-size", "max-file"})
+
+    def test_every_service_has_a_healthcheck_on_its_own_port(self):
+        for name, service in self.services().items():
+            with self.subTest(service=name):
+                check = service["healthcheck"]
+                self.assertEqual(check["test"][0], "CMD")
+                self.assertIn("--fail", check["test"])
+                url = HEALTH_URL_RE.fullmatch(check["test"][-1])
+                self.assertIsNotNone(url, check["test"])
+                for key in ("interval", "timeout", "start_period"):
+                    self.assertRegex(check[key], r"^\d+s$")
+                self.assertIsInstance(check["retries"], int)
+                self.assertGreaterEqual(check["retries"], 1)
+                container_ports = {PORT_RE.fullmatch(p).group("container") for p in service["ports"]}
+                if name == "mnemonic-git-hub":  # SSH is published; health is on an internal port
+                    self.assertEqual(url.group("port"), "8081")
+                    self.assertNotIn("8081", container_ports)
+                else:
+                    self.assertIn(url.group("port"), container_ports)
+
+    def test_ports_bind_only_to_the_configurable_loopback_default(self):
+        seen: set[str] = set()
+        for name, service in self.services().items():
+            with self.subTest(service=name):
+                self.assertTrue(service["ports"])
+                for port in service["ports"]:
+                    match = PORT_RE.fullmatch(port)
+                    self.assertIsNotNone(match, f"{port!r} must bind to ${{HELEN_BIND_ADDRESS}}")
+                    self.assertEqual(match.group("host"), match.group("container"))
+                    self.assertNotIn(match.group("var"), seen)
+                    seen.add(match.group("var"))
+        self.assertEqual(env_example()["HELEN_BIND_ADDRESS"], "127.0.0.1")
+
+    def test_services_use_only_their_own_named_volumes(self):
+        used: list[str] = []
+        for name, service in self.services().items():
+            with self.subTest(service=name):
+                for mount in service["volumes"]:
+                    source, target = mount.split(":", 1)
+                    self.assertIn(source, self.doc["volumes"], f"{mount!r} must use a named volume")
+                    self.assertEqual(target, "/data")
+                    self.assertFalse(source.startswith(("/", ".", "~", "$")))
+                    self.assertNotIn("docker.sock", mount)
+                    used.append(source)
+        self.assertEqual(sorted(used), sorted(self.doc["volumes"]), "every volume is used by exactly one service")
+
+    def test_named_volumes_are_bind_backed_folders_under_the_data_dir(self):
+        folders = []
+        for name, volume in self.doc["volumes"].items():
+            with self.subTest(volume=name):
+                self.assertEqual(volume["driver"], "local")
+                opts = volume["driver_opts"]
+                self.assertEqual(opts["type"], "none")
+                self.assertEqual(opts["o"], "bind")
+                self.assertRegex(opts["device"], r"^\$\{HELEN_DATA_DIR:\?[^}]+\}/[a-z][a-z-]+$")
+                folders.append(volume_folder(self.doc, name))
+        self.assertEqual(len(folders), len(set(folders)))
+
+    def test_installer_creates_the_same_folders_as_the_volumes(self):
+        self.assertEqual(sorted(script_dirs("core_dirs")), sorted(profile_folders(self.doc, "core")))
+        self.assertEqual(sorted(script_dirs("gpu_dirs")), sorted(profile_folders(self.doc, "gpu")))
+
+    def test_only_gpu_services_reserve_gpus(self):
+        for name, service in self.services("gpu").items():
+            with self.subTest(service=name):
+                devices = service["deploy"]["resources"]["reservations"]["devices"]
+                self.assertEqual(len(devices), 1)
+                self.assertEqual(devices[0]["driver"], "nvidia")
+                self.assertIn("gpu", devices[0]["capabilities"])
+        for name, service in self.services("core").items():
+            with self.subTest(service=name):
+                self.assertNotIn("deploy", service)
+                self.assertNotIn("runtime", service)
+                self.assertNotIn("nvidia", json.dumps(service).lower())
+
+    def test_depends_on_stays_inside_one_profile_and_waits_for_health(self):
+        for profile in ("core", "gpu"):
+            for name, service in self.services(profile).items():
+                for dependency, rule in (service.get("depends_on") or {}).items():
+                    with self.subTest(service=name, dependency=dependency):
+                        self.assertIn(dependency, PROFILES[profile])
+                        self.assertEqual(rule, {"condition": "service_healthy"})
+
+    def test_secrets_have_no_defaults_and_fail_closed(self):
+        variables = compose_vars()
+        for name, service in self.services().items():
+            for key, value in service.get("environment", {}).items():
+                with self.subTest(service=name, key=key):
+                    self.assertIsInstance(value, str)
+                    if SECRET_KEY_RE.search(key):
+                        self.assertRegex(value, r"^\$\{" + key + r":\?[^}]+\}$")
+        for name, uses in variables.items():
+            if SECRET_KEY_RE.search(name) or name in ("HELEN_DATA_DIR", "HELEN_IMAGE_TAG"):
+                with self.subTest(variable=name):
+                    self.assertEqual({op for op, _ in uses}, {":?"})
+
+    def test_variables_are_documented_and_defaults_match_env_example(self):
+        example = env_example()
+        variables = compose_vars()
+        self.assertEqual(re.findall(r"\$(?!\{)", compose_text()), [], "use ${VAR}, never bare $VAR or $$")
+        for name, uses in variables.items():
+            with self.subTest(variable=name):
+                self.assertIn(name, example, f"{name} is used by docker-compose.yml but not set in .env.example")
+                for op, arg in uses:
+                    self.assertIn(op, (":-", ":?"), f"{name} needs an explicit default or a :? guard")
+                    if op == ":-":
+                        self.assertEqual(arg, example[name], f"default for {name} differs from .env.example")
+
+    def test_no_secrets_hosts_or_private_addresses(self):
+        text = compose_text()
+        self.assertEqual(SCAN.scan_text("server/docker-compose.yml", text), [])
+        self.assertEqual(set(IPV4_RE.findall(text)), {"127.0.0.1"})
+
+
+# ---------------------------------------------------------------------------
+# .env.example
+# ---------------------------------------------------------------------------
+
+class EnvExampleTests(unittest.TestCase):
+    def test_file_is_lf_ascii_key_value_text(self):
+        raw = ENV_EXAMPLE_PATH.read_bytes()
+        self.assertNotIn(b"\r", raw)
+        self.assertNotIn(b"\t", raw)
+        self.assertTrue(raw.endswith(b"\n"))
+        raw.decode("ascii")
+        self.assertTrue(env_example())
+
+    def test_secrets_are_placeholders_only(self):
+        for key, value in env_example().items():
+            with self.subTest(key=key):
+                if SECRET_KEY_RE.search(key):
+                    self.assertEqual(value, "CHANGE_ME_GENERATED_ON_INSTALL")
+                else:
+                    self.assertFalse(HEX64_RE.search(value))
+        self.assertTrue(env_example()["HELEN_DATA_DIR"].startswith(PLACEHOLDER))
+
+    def test_passes_the_privacy_scanner_and_names_no_host(self):
+        text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+        self.assertEqual(SCAN.scan_text("server/.env.example", text), [])
+        self.assertEqual(set(IPV4_RE.findall(text)), {"127.0.0.1", "0.0.0.0"})
+        self.assertEqual(env_example()["HELEN_IMAGE_PREFIX"], "localhost/helen", "no public registry by default")
+
+    def test_image_tag_matches_the_release_version(self):
+        self.assertEqual(env_example()["HELEN_IMAGE_TAG"], RELEASE)
+
+    def test_covers_every_compose_and_installer_variable_and_nothing_stale(self):
+        active = set(env_example())
+        documented = documented_overrides()
+        compose = set(compose_vars())
+        script = script_vars()
+        self.assertFalse(active & documented, "a variable is both set and documented as an override")
+        self.assertLessEqual(compose, active, "docker-compose.yml uses variables .env.example does not set")
+        self.assertLessEqual(script, active | documented,
+                             "install-helen-server.sh uses variables .env.example does not document")
+        self.assertLessEqual(documented, script, ".env.example documents overrides the installer does not read")
+        self.assertLessEqual(active, compose | script, ".env.example sets variables nothing reads")
+
+
+# ---------------------------------------------------------------------------
+# install-helen-server.sh: static checks (always run)
+# ---------------------------------------------------------------------------
+
+class InstallScriptStaticTests(unittest.TestCase):
+    def test_lf_line_endings_shebang_and_strict_mode(self):
+        raw = SCRIPT_PATH.read_bytes()
+        self.assertNotIn(b"\r", raw, "install-helen-server.sh must use LF line endings")
+        self.assertTrue(raw.startswith(b"#!/usr/bin/env bash\n"))
+        self.assertTrue(raw.endswith(b"\n"))
+        code = [line for line in raw.decode("utf-8").split("\n") if line.strip() and not line.startswith("#")]
+        self.assertEqual(code[0], "set -euo pipefail")
+
+    def test_gitattributes_keeps_bundle_text_files_lf(self):
+        rules = (support.REPO_ROOT / ".gitattributes").read_text(encoding="utf-8").split("\n")
+        for rule in ("*.sh text eol=lf", "*.yml text eol=lf", "*.md text eol=lf", "*.example text eol=lf"):
+            self.assertIn(rule, rules)
+
+    def test_shell_structure_is_balanced(self):
+        """A bash-free structural check, so the syntax gate holds even where bash is missing."""
+        text = script_text()
+        lines = text.split("\n")
+        heredocs = re.findall(r"<<'(\w+)'", text)
+        for marker in heredocs:
+            self.assertIn(marker, lines, f"heredoc {marker} is never closed")
+        body = re.sub(r"<<'(\w+)'.*?^\1$", "", text, flags=re.MULTILINE | re.DOTALL)
+
+        def count(pattern: str) -> int:
+            return len(re.findall(pattern, body, re.MULTILINE))
+
+        self.assertEqual(count(r"^\s*if\s"), count(r"^\s*fi\s*$"))
+        self.assertEqual(count(r"^\s*case\s"), count(r"^\s*esac\s*$"))
+        self.assertEqual(count(r"^\s*(?:while|for)\s"), count(r"^\s*done\b"))
+        self.assertEqual(count(r"^[a-z_]+\(\) \{$"), count(r"^\}$"))
+        self.assertEqual(body.count("[["), body.count("]]"))
+        self.assertEqual(body.count("{"), body.count("}"))
+
+    def test_bash_syntax_check(self):
+        if BASH is None:
+            self.fail("bash is required for the syntax check; install Git for Windows or bash")
+        proc = subprocess.run([BASH, "-n", bash_path(SCRIPT_PATH)], capture_output=True, text=True, timeout=60,
+                              check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_never_overwrites_files_and_keeps_secrets_private(self):
+        text = script_text()
+        self.assertIn("umask 077", text)
+        self.assertEqual(text.count("set -o noclobber"), 3, "every final write must refuse to replace a file")
+        self.assertIn('chmod 600 -- "$env_file"', text)
+        self.assertNotRegex(text, r"(?m)^[^#]*\bsource\b|^\s*\.\s", "the env file is parsed, never sourced")
+        self.assertNotRegex(text, r"\beval\b")
+        self.assertNotRegex(text, r"(?m)^[^#]*\bsudo\b")
+
+    def test_passes_the_privacy_scanner(self):
+        for path in (SCRIPT_PATH, README_PATH):
+            with self.subTest(path=path.name):
+                rel = "server/" + path.name
+                self.assertEqual(SCAN.scan_text(rel, path.read_text(encoding="utf-8")), [])
+
+
+# ---------------------------------------------------------------------------
+# install-helen-server.sh: behaviour (needs bash)
+# ---------------------------------------------------------------------------
+
+class InstallScriptRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        if BASH is None:
+            self.fail("bash is required to run install-helen-server.sh; install Git for Windows or bash")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        self.root = bash_path(self.tmp)
+        self.bundle = self.tmp / "bundle"
+        self.bundle.mkdir()
+        for name in BUNDLE_FILES:
+            shutil.copyfile(SERVER / name, self.bundle / name)
+        self.bin = self.tmp / "bin"
+        write_program(self.bin / "fake-docker", FAKE_DOCKER)
+        write_program(self.bin / "fake-nvidia-smi", FAKE_NVIDIA_SMI)
+        write_program(self.bin / "fake-nvidia-hook", FAKE_HOOK)
+        self.log = self.tmp / "docker.log"
+        self.env_file = self.tmp / "conf" / "helen.env"
+        self.data = self.tmp / "data"
+        self.units = self.tmp / "units"
+
+    def b(self, path: Path) -> str:
+        rel = path.relative_to(self.tmp).as_posix()
+        return self.root if rel == "." else f"{self.root}/{rel}"
+
+    def run_script(self, *args: str, **env_overrides: str) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in support.clean_env().items() if not k.startswith(("HELEN_", "FAKE_"))}
+        env.update(HELEN_DOCKER_BIN=self.b(self.bin / "fake-docker"),
+                   HELEN_NVIDIA_SMI_BIN=self.b(self.bin / "fake-nvidia-smi"),
+                   HELEN_NVIDIA_HOOK_BIN=self.b(self.bin / "no-such-hook"),
+                   FAKE_DOCKER_LOG=self.b(self.log))
+        env.update(env_overrides)
+        return subprocess.run([BASH, self.b(self.bundle / "install-helen-server.sh"), *args], cwd=self.tmp,
+                              env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=180, check=False)
+
+    def base_args(self) -> list[str]:
+        return ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.data)]
+
+    def docker_calls(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def assert_exit(self, proc: subprocess.CompletedProcess[str], code: int) -> None:
+        self.assertEqual(proc.returncode, code, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+    def assert_nothing_written(self) -> None:
+        self.assertFalse(self.env_file.exists(), "the env file must not be created")
+        self.assertFalse(self.env_file.parent.exists(), "the env folder must not be created")
+        self.assertFalse(self.data.exists(), "the data dir must not be created")
+        self.assertFalse((self.units / "helen-server.service").exists(), "the unit must not be written")
+
+    def write_env(self, **overrides: str) -> bytes:
+        text = filled_env(HELEN_DATA_DIR=self.b(self.data), **overrides)
+        self.env_file.parent.mkdir(parents=True, exist_ok=True)
+        self.env_file.write_bytes(text.encode("utf-8"))
+        return self.env_file.read_bytes()
+
+    def expected_ids(self) -> tuple[str, str]:
+        uid, gid = bash_ids()
+        return ("10001", "10001") if uid == "0" else (uid, gid)
+
+    # --- arguments -----------------------------------------------------------------------------
+
+    def test_help_documents_every_flag(self):
+        proc = self.run_script("--help")
+        self.assert_exit(proc, 0)
+        for flag in ("--profile core|gpu", "--env-file", "--data-dir", "--systemd-dir", "--install-systemd",
+                     "--dry-run", "--help"):
+            self.assertIn(flag, proc.stdout)
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_bad_arguments_are_usage_errors_and_write_nothing(self):
+        self.units.mkdir()
+        cases = {
+            "unknown profile": ["--profile", "cpu"],
+            "empty profile": ["--profile="],
+            "profile without value": ["--profile"],
+            "flag as value": ["--env-file", "--dry-run"],
+            "unknown flag": ["--force"],
+            "positional": ["core"],
+            "systemd dir alone": ["--systemd-dir", self.b(self.units)],
+        }
+        for label, args in cases.items():
+            with self.subTest(label):
+                proc = self.run_script(*self.base_args(), *args)
+                self.assert_exit(proc, EXIT_USAGE)
+                self.assertIn("error:", proc.stderr)
+                self.assert_nothing_written()
+        self.assertEqual(self.docker_calls(), [], "argument errors stop before any docker call")
+
+    def test_unsafe_paths_are_usage_errors(self):
+        for label, args in {
+            "space in data dir": ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.tmp) + "/my data"],
+            "percent in env file": ["--env-file", self.b(self.tmp) + "/conf/50%.env", "--data-dir", self.b(self.data)],
+            "dollar in data dir": ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.tmp) + "/$data"],
+        }.items():
+            with self.subTest(label):
+                proc = self.run_script(*args, "--dry-run")
+                self.assert_exit(proc, EXIT_USAGE)
+                self.assert_nothing_written()
+
+    # --- prerequisites -------------------------------------------------------------------------
+
+    def test_missing_docker_is_refused(self):
+        proc = self.run_script(*self.base_args(), HELEN_DOCKER_BIN=self.b(self.bin / "no-such-docker"))
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("Docker CLI", proc.stderr)
+        self.assert_nothing_written()
+
+    def test_unreachable_docker_engine_is_refused(self):
+        proc = self.run_script(*self.base_args(), FAKE_DOCKER_DAEMON="down")
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("Docker Engine is not reachable", proc.stderr)
+        self.assert_nothing_written()
+
+    def test_compose_v1_or_missing_plugin_is_refused(self):
+        for version, message in (("1.29.2", "too old"), ("missing", "Compose v2 plugin"), ("garbage", "too old")):
+            with self.subTest(version=version):
+                proc = self.run_script(*self.base_args(), FAKE_COMPOSE_VERSION=version)
+                self.assert_exit(proc, EXIT_REFUSED)
+                self.assertIn(message, proc.stderr)
+                self.assert_nothing_written()
+
+    def test_gpu_profile_needs_driver_gpu_and_container_toolkit(self):
+        cases = {
+            "no nvidia-smi": ({"HELEN_NVIDIA_SMI_BIN": self.b(self.bin / "no-such-smi"), "FAKE_DOCKER_NVIDIA": "1"},
+                              "NVIDIA driver"),
+            "no GPU listed": ({"FAKE_GPU_COUNT": "0", "FAKE_DOCKER_NVIDIA": "1"}, "lists no GPU"),
+            "no toolkit": ({}, "NVIDIA Container Toolkit"),
+        }
+        for label, (env, message) in cases.items():
+            with self.subTest(label):
+                proc = self.run_script(*self.base_args(), "--profile", "gpu", **env)
+                self.assert_exit(proc, EXIT_REFUSED)
+                self.assertIn(message, proc.stderr)
+                self.assert_nothing_written()
+        for label, env in {"nvidia runtime": {"FAKE_DOCKER_NVIDIA": "1"},
+                           "toolkit hook": {"HELEN_NVIDIA_HOOK_BIN": self.b(self.bin / "fake-nvidia-hook")}}.items():
+            with self.subTest(label):
+                proc = self.run_script(*self.base_args(), "--profile", "gpu", "--dry-run", **env)
+                self.assert_exit(proc, 0)
+                self.assertIn("NVIDIA: 1 GPU(s)", proc.stdout)
+
+    def test_core_profile_never_checks_for_a_gpu(self):
+        proc = self.run_script(*self.base_args(), "--dry-run", HELEN_NVIDIA_SMI_BIN=self.b(self.bin / "no-such-smi"))
+        self.assert_exit(proc, 0)
+        self.assertNotIn("NVIDIA", proc.stdout)
+        self.assertFalse(any(call.startswith("info") for call in self.docker_calls()))
+
+    # --- dry run -------------------------------------------------------------------------------
+
+    def test_dry_run_writes_nothing(self):
+        self.units.mkdir()
+        before = tree_snapshot(self.tmp, {"docker.log"})
+        proc = self.run_script(*self.base_args(), "--profile", "gpu", "--install-systemd", "--systemd-dir",
+                               self.b(self.units), "--dry-run", FAKE_DOCKER_NVIDIA="1")
+        self.assert_exit(proc, 0)
+        self.assertEqual(tree_snapshot(self.tmp, {"docker.log"}), before)
+        self.assertIn("dry run: nothing was written", proc.stdout)
+        self.assertIn(f"would create {self.b(self.env_file)} (mode 600)", proc.stdout)
+        self.assertIn(f"would create {self.b(self.data)}/render-daemon", proc.stdout)
+        self.assertIn("ExecStart=", proc.stdout)
+        self.assertNotIn("config --quiet", "\n".join(self.docker_calls()), "no env file yet, so nothing to validate")
+
+    def test_dry_run_defaults_data_dir_to_xdg_state_home(self):
+        proc = self.run_script("--env-file", self.b(self.env_file), "--dry-run",
+                               XDG_STATE_HOME=self.b(self.tmp / "state"))
+        self.assert_exit(proc, 0)
+        uid, _ = bash_ids()
+        expected = "/var/lib/helen/server" if uid == "0" else self.b(self.tmp / "state") + "/helen/server"
+        self.assertIn(f"would create {expected}/web-portal", proc.stdout)
+        self.assertFalse((self.tmp / "state").exists())
+
+    # --- fresh install -------------------------------------------------------------------------
+
+    def test_fresh_install_creates_private_env_with_generated_secrets(self):
+        proc = self.run_script(*self.base_args())
+        self.assert_exit(proc, 0)
+        example = env_example()
+        created = self.env_file.read_bytes().decode("utf-8")
+        self.assertNotIn("\r", created)
+        self.assertEqual(created.count("\n"), ENV_EXAMPLE_PATH.read_text(encoding="utf-8").count("\n"),
+                         "comments and layout of .env.example are kept")
+        values = dict(line.split("=", 1) for line in created.split("\n") if line and not line.startswith("#"))
+        self.assertFalse([key for key, value in values.items() if PLACEHOLDER in value], "no placeholder survives")
+        self.assertEqual(list(values), list(example))
+        uid, gid = self.expected_ids()
+        generated = []
+        for key, value in values.items():
+            with self.subTest(key=key):
+                if key == "HELEN_DATA_DIR":
+                    self.assertEqual(value, self.b(self.data))
+                elif key in ("HELEN_UID", "HELEN_GID"):
+                    self.assertEqual(value, uid if key == "HELEN_UID" else gid)
+                elif example[key].startswith(PLACEHOLDER):
+                    self.assertRegex(value, HEX64_RE)
+                    generated.append(value)
+                else:
+                    self.assertEqual(value, example[key])
+        self.assertEqual(len(generated), 6)
+        self.assertEqual(len(set(generated)), 6, "every secret is generated separately")
+        if os.name != "nt":
+            self.assertEqual(self.env_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(p.name for p in self.env_file.parent.iterdir()), ["helen.env"],
+                         "no temporary file is left behind")
+        self.assertIn("with 6 new secret(s)", proc.stdout)
+        for value in generated:
+            self.assertNotIn(value, proc.stdout + proc.stderr, "secrets are never printed")
+
+    def test_fresh_install_creates_volume_folders_and_validates_the_profile(self):
+        doc = compose_doc()
+        for profile, args, env in (("core", [], {}), ("gpu", ["--profile", "gpu"], {"FAKE_DOCKER_NVIDIA": "1"})):
+            with self.subTest(profile=profile):
+                if self.env_file.exists():
+                    self.env_file.unlink()
+                if self.data.exists():
+                    shutil.rmtree(self.data)
+                self.log.unlink(missing_ok=True)
+                proc = self.run_script(*self.base_args(), *args, **env)
+                self.assert_exit(proc, 0)
+                expected = profile_folders(doc, "core") + (profile_folders(doc, "gpu") if profile == "gpu" else [])
+                self.assertEqual(sorted(p.name for p in self.data.iterdir()), sorted(expected))
+                if os.name != "nt":
+                    for folder in self.data.iterdir():
+                        self.assertEqual(folder.stat().st_mode & 0o777, 0o750)
+                profile_flags = "--profile core --profile gpu" if profile == "gpu" else "--profile core"
+                config = (f"compose --env-file {self.b(self.env_file)} -f {self.b(self.bundle)}/docker-compose.yml "
+                          f"{profile_flags} config --quiet")
+                self.assertIn(config, self.docker_calls())
+                project_calls = [call for call in self.docker_calls()
+                                 if call.startswith("compose ") and not call.startswith("compose version")]
+                self.assertTrue(all(call.endswith(" config --quiet") for call in project_calls),
+                                f"the installer only validates and never starts the stack: {project_calls}")
+                self.assertIn(f"{profile_flags} up -d", proc.stdout)
+
+    def test_compose_rejection_is_refused(self):
+        proc = self.run_script(*self.base_args(), FAKE_COMPOSE_CONFIG="bad")
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("docker compose rejected the configuration", proc.stderr)
+
+    # --- existing env file ---------------------------------------------------------------------
+
+    def test_existing_env_is_never_overwritten(self):
+        original = self.write_env(HELEN_WEB_PORT="9443", HELEN_MCP_GATEWAY_TOKEN="kept-" + "a1" * 20)
+        for args, env in (([], {}), (["--profile", "gpu"], {"FAKE_DOCKER_NVIDIA": "1"}), (["--dry-run"], {})):
+            with self.subTest(args=args):
+                proc = self.run_script(*self.base_args(), *args, **env)
+                self.assert_exit(proc, 0)
+                self.assertEqual(self.env_file.read_bytes(), original)
+                prefix = "would keep" if "--dry-run" in args else "kept"
+                self.assertIn(f"{prefix} {self.b(self.env_file)}", proc.stdout)
+
+    def test_rerun_after_fresh_install_keeps_the_same_env(self):
+        self.assert_exit(self.run_script(*self.base_args()), 0)
+        first = self.env_file.read_bytes()
+        self.assert_exit(self.run_script(*self.base_args()), 0)
+        self.assertEqual(self.env_file.read_bytes(), first)
+
+    def test_existing_env_missing_keys_is_refused_untouched(self):
+        self.write_env()
+        lines = [line for line in self.env_file.read_text(encoding="utf-8").split("\n")
+                 if not line.startswith(("HELEN_RENDER_DAEMON_TOKEN=", "HELEN_TZ="))]
+        self.env_file.write_bytes("\n".join(lines).encode("utf-8"))
+        original = self.env_file.read_bytes()
+        proc = self.run_script(*self.base_args())
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("HELEN_RENDER_DAEMON_TOKEN", proc.stderr)
+        self.assertIn("HELEN_TZ", proc.stderr)
+        self.assertEqual(self.env_file.read_bytes(), original)
+        self.assertFalse(self.data.exists())
+
+    def test_existing_env_with_placeholders_is_refused_untouched(self):
+        self.env_file.parent.mkdir(parents=True)
+        shutil.copyfile(ENV_EXAMPLE_PATH, self.env_file)
+        original = self.env_file.read_bytes()
+        proc = self.run_script(*self.base_args())
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("HELEN_MCP_GATEWAY_TOKEN", proc.stderr)
+        self.assertEqual(self.env_file.read_bytes(), original)
+        self.assertFalse(self.data.exists())
+
+    def test_data_dir_that_disagrees_with_existing_env_is_refused(self):
+        original = self.write_env()
+        proc = self.run_script("--env-file", self.b(self.env_file), "--data-dir", self.b(self.tmp / "elsewhere"))
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("differs from HELEN_DATA_DIR", proc.stderr)
+        self.assertEqual(self.env_file.read_bytes(), original)
+        self.assertFalse((self.tmp / "elsewhere").exists())
+
+    def test_root_container_ids_are_refused(self):
+        original = self.write_env(HELEN_UID="0")
+        proc = self.run_script(*self.base_args())
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertIn("must not be 0", proc.stderr)
+        self.assertEqual(self.env_file.read_bytes(), original)
+
+    def test_env_file_that_is_a_folder_is_refused(self):
+        self.env_file.mkdir(parents=True)
+        proc = self.run_script(*self.base_args())
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertFalse(self.data.exists())
+
+    # --- systemd -------------------------------------------------------------------------------
+
+    def unit_lines(self, profile_flags: str) -> list[str]:
+        command = (f"{self.b(self.bin / 'fake-docker')} compose --env-file {self.b(self.env_file)} "
+                   f"-f {self.b(self.bundle)}/docker-compose.yml {profile_flags}")
+        return ["Requires=docker.service", "Type=oneshot", "RemainAfterExit=yes",
+                f"WorkingDirectory={self.b(self.bundle)}", f"ExecStart={command} up -d --remove-orphans",
+                f"ExecStop={command} down", "WantedBy=multi-user.target"]
+
+    def test_install_systemd_writes_a_unit_for_each_profile(self):
+        for profile, args, env, flags in (
+                ("core", [], {}, "--profile core"),
+                ("gpu", ["--profile", "gpu"], {"FAKE_DOCKER_NVIDIA": "1"}, "--profile core --profile gpu")):
+            with self.subTest(profile=profile):
+                units = self.tmp / f"units-{profile}"
+                units.mkdir()
+                proc = self.run_script(*self.base_args(), *args, "--install-systemd", "--systemd-dir",
+                                       self.b(units), **env)
+                self.assert_exit(proc, 0)
+                unit = units / "helen-server.service"
+                lines = unit.read_text(encoding="utf-8").split("\n")
+                for expected in self.unit_lines(flags):
+                    self.assertIn(expected, lines)
+                self.assertNotIn("\r", unit.read_text(encoding="utf-8"))
+                if os.name != "nt":
+                    self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+                self.assertIn("systemctl was not run", proc.stdout)
+                rerun = self.run_script(*self.base_args(), *args, "--install-systemd", "--systemd-dir",
+                                        self.b(units), **env)
+                self.assert_exit(rerun, 0)
+                self.assertIn("already up to date", rerun.stdout)
+
+    def test_existing_unit_with_other_content_is_refused_before_any_write(self):
+        self.units.mkdir()
+        unit = self.units / "helen-server.service"
+        unit.write_bytes(b"[Unit]\nDescription=someone else's unit\n")
+        proc = self.run_script(*self.base_args(), "--install-systemd", "--systemd-dir", self.b(self.units))
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=someone else's unit\n")
+        self.assertFalse(self.env_file.exists(), "preflight refuses before the env file is created")
+        self.assertFalse(self.data.exists())
+
+    def test_missing_unit_folder_is_refused(self):
+        proc = self.run_script(*self.base_args(), "--install-systemd", "--systemd-dir", self.b(self.units))
+        self.assert_exit(proc, EXIT_REFUSED)
+        self.assert_nothing_written()
+
+    def test_default_unit_folder_is_the_system_folder(self):
+        self.assertIn(f'readonly system_unit_dir="{SYSTEM_UNIT_DIR}"', script_text())
+
+
+# ---------------------------------------------------------------------------
+# Packaging through installer/windows/build_release.py
+# ---------------------------------------------------------------------------
+
+def run_build_release(*argv: object) -> tuple[int, dict]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = BR.main([str(a) for a in argv] + ["--json"], env={})
+    try:
+        return code, json.loads(out.getvalue())
+    except json.JSONDecodeError as exc:
+        raise AssertionError(f"no JSON report (exit {code}): {out.getvalue()}{err.getvalue()}") from exc
+
+
+class ServerBundlePackagingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(os.path.realpath(tmp.name))
+        code, report = run_build_release("smoke-payload", "--dest", self.tmp / "payload")
+        self.assertEqual(code, 0, report)
+        self.prefix = BR.SERVER_PREFIX.format(version=RELEASE)
+
+    def build(self, out: Path, server: Path | None = None) -> dict:
+        args: list[object] = ["build", "--input", self.tmp / "payload", "--out", out]
+        if server is not None:
+            args += ["--server-dir", server]
+        code, report = run_build_release(*args)
+        self.assertEqual(code, 0, report)
+        self.assertFalse(any("docker-compose.yml" in w for w in report["warnings"]), report["warnings"])
+        return report
+
+    def members(self, report: dict) -> dict[str, tarfile.TarInfo]:
+        archive = Path(report["distDir"]) / BR.SERVER_ARCHIVE.format(version=RELEASE)
+        with tarfile.open(archive, "r:gz") as tar:
+            return {m.name: m for m in tar.getmembers()}
+
+    def test_repository_bundle_ships_exactly_the_four_files(self):
+        report = self.build(self.tmp / "out")
+        members = self.members(report)
+        expected = {self.prefix} | {f"{self.prefix}/{name}" for name in BUNDLE_FILES}
+        self.assertEqual(set(members), expected)
+        self.assertEqual(members[f"{self.prefix}/install-helen-server.sh"].mode, 0o755)
+        for name in ("docker-compose.yml", ".env.example", "README.md"):
+            self.assertEqual(members[f"{self.prefix}/{name}"].mode, 0o644)
+        code, verify = run_build_release("verify", "--dist", report["distDir"])
+        self.assertEqual(code, 0, verify)
+
+    def test_real_env_files_are_excluded_and_the_template_kept(self):
+        server = self.tmp / "server"
+        shutil.copytree(SERVER, server, ignore=lambda _dir, names: [n for n in names if n not in BUNDLE_FILES])
+        (server / ".env").write_bytes(filled_env().encode("utf-8"))
+        (server / ".env.4242.tmp").write_bytes(filled_env().encode("utf-8"))
+        (server / ".env.local").write_bytes(b"HELEN_TZ=UTC\n")
+        report = self.build(self.tmp / "out", server)
+        names = set(self.members(report))
+        for name in (".env", ".env.4242.tmp", ".env.local"):
+            self.assertNotIn(f"{self.prefix}/{name}", names)
+        self.assertIn(f"{self.prefix}/.env.example", names)
+        excluded = {item["path"]: item["reason"] for item in report["server"]["excluded"]}
+        self.assertEqual(excluded, {".env": "secret", ".env.local": "secret", ".env.4242.tmp": "transient"})
+
+    def test_shipped_files_are_byte_identical_lf_and_the_installer_runs(self):
+        if BASH is None:
+            self.fail("bash is required to run the packaged installer; install Git for Windows or bash")
+        report = self.build(self.tmp / "out")
+        archive = Path(report["distDir"]) / BR.SERVER_ARCHIVE.format(version=RELEASE)
+        unpacked = self.tmp / "unpacked"
+        with tarfile.open(archive, "r:gz") as tar:
+            tar.extractall(unpacked, filter="data")
+        bundle = unpacked / self.prefix
+        for name in BUNDLE_FILES:
+            with self.subTest(name=name):
+                shipped = (bundle / name).read_bytes()
+                self.assertEqual(shipped, (SERVER / name).read_bytes())
+                self.assertNotIn(b"\r", shipped)
+        write_program(self.tmp / "bin" / "fake-docker", FAKE_DOCKER)
+        env = {k: v for k, v in support.clean_env().items() if not k.startswith(("HELEN_", "FAKE_"))}
+        env.update(HELEN_DOCKER_BIN=bash_path(self.tmp / "bin" / "fake-docker"),
+                   FAKE_DOCKER_LOG=bash_path(self.tmp) + "/docker.log")
+        proc = subprocess.run([BASH, bash_path(bundle / "install-helen-server.sh"), "--env-file",
+                               bash_path(self.tmp) + "/conf/helen.env", "--data-dir", bash_path(self.tmp) + "/data",
+                               "--dry-run"], cwd=self.tmp, env=env, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=180, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("dry run: nothing was written", proc.stdout)
+        self.assertFalse((self.tmp / "conf").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,319 @@
+# Helen Server (Wave 3) - Docker Compose v2 stack.
+#
+# Profiles:
+#   core  CPU-only stack: web-portal, mcp-gateway, mnemonic-git-hub, update-feed
+#   gpu   NVIDIA extensions on top of core: ollama-router, gpu-switchboard, render-daemon
+#
+# Start it with install-helen-server.sh, or by hand:
+#   docker compose --env-file .env --profile core up -d
+#   docker compose --env-file .env --profile core --profile gpu up -d
+#
+# Every value comes from the .env file (documented in .env.example). Secrets have no defaults, so
+# the stack refuses to start until install-helen-server.sh has generated them. Published ports bind
+# to HELEN_BIND_ADDRESS (loopback unless you change it). Data lives in named volumes backed by
+# folders under HELEN_DATA_DIR. Only the gpu services reserve GPUs; core needs no GPU at all.
+#
+# Image contract for every Helen image: runs as the non-root HELEN_UID:HELEN_GID with a read-only
+# root filesystem, keeps state under /data, writes scratch files to /tmp, and answers
+# GET /healthz over HTTP on its container port (mnemonic-git-hub serves SSH on 2222 and health on
+# 8081, which is not published). curl is in each image for the healthcheck.
+
+name: helen-server
+
+services:
+  # --- core profile (CPU only) -------------------------------------------------------------------
+
+  web-portal:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/web-portal:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["core"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+      HELEN_PUBLIC_BASE_URL: "${HELEN_PUBLIC_BASE_URL:-http://127.0.0.1:8080}"
+      HELEN_MCP_GATEWAY_URL: "http://mcp-gateway:8765"
+      HELEN_MCP_GATEWAY_TOKEN: "${HELEN_MCP_GATEWAY_TOKEN:?run install-helen-server.sh or set HELEN_MCP_GATEWAY_TOKEN in .env}"
+      HELEN_WEB_SESSION_SECRET: "${HELEN_WEB_SESSION_SECRET:?run install-helen-server.sh or set HELEN_WEB_SESSION_SECRET in .env}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_WEB_PORT:-8080}:8080"
+    volumes:
+      - "web-portal-data:/data"
+    depends_on:
+      mcp-gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mcp-gateway:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/mcp-gateway:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["core"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+      HELEN_MCP_GATEWAY_TOKEN: "${HELEN_MCP_GATEWAY_TOKEN:?run install-helen-server.sh or set HELEN_MCP_GATEWAY_TOKEN in .env}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_MCP_PORT:-8765}:8765"
+    volumes:
+      - "mcp-gateway-data:/data"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8765/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  mnemonic-git-hub:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/mnemonic-git-hub:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["core"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_GIT_SSH_PORT:-2222}:2222"
+    volumes:
+      - "mnemonic-git-data:/data"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  update-feed:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/update-feed:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["core"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+      HELEN_UPDATE_FEED_PUBLISH_TOKEN: "${HELEN_UPDATE_FEED_PUBLISH_TOKEN:?run install-helen-server.sh or set HELEN_UPDATE_FEED_PUBLISH_TOKEN in .env}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_UPDATE_FEED_PORT:-8090}:8090"
+    volumes:
+      - "update-feed-data:/data"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8090/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # --- gpu profile (NVIDIA, optional) ------------------------------------------------------------
+
+  ollama-router:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/ollama-router:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["gpu"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+      HELEN_OLLAMA_ROUTER_TOKEN: "${HELEN_OLLAMA_ROUTER_TOKEN:?run install-helen-server.sh or set HELEN_OLLAMA_ROUTER_TOKEN in .env}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - "ollama-models:/data"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:11434/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  gpu-switchboard:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/gpu-switchboard:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["gpu"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+      HELEN_OLLAMA_ROUTER_URL: "http://ollama-router:11434"
+      HELEN_OLLAMA_ROUTER_TOKEN: "${HELEN_OLLAMA_ROUTER_TOKEN:?run install-helen-server.sh or set HELEN_OLLAMA_ROUTER_TOKEN in .env}"
+      HELEN_GPU_SWITCHBOARD_TOKEN: "${HELEN_GPU_SWITCHBOARD_TOKEN:?run install-helen-server.sh or set HELEN_GPU_SWITCHBOARD_TOKEN in .env}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_GPU_SWITCHBOARD_PORT:-8770}:8770"
+    volumes:
+      - "gpu-switchboard-data:/data"
+    depends_on:
+      ollama-router:
+        condition: service_healthy
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8770/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  render-daemon:
+    image: "${HELEN_IMAGE_PREFIX:-localhost/helen}/render-daemon:${HELEN_IMAGE_TAG:?set HELEN_IMAGE_TAG in .env}"
+    profiles: ["gpu"]
+    restart: unless-stopped
+    init: true
+    user: "${HELEN_UID:-10001}:${HELEN_GID:-10001}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      TZ: "${HELEN_TZ:-UTC}"
+      HELEN_LOG_LEVEL: "${HELEN_LOG_LEVEL:-info}"
+      HELEN_GPU_SWITCHBOARD_URL: "http://gpu-switchboard:8770"
+      HELEN_GPU_SWITCHBOARD_TOKEN: "${HELEN_GPU_SWITCHBOARD_TOKEN:?run install-helen-server.sh or set HELEN_GPU_SWITCHBOARD_TOKEN in .env}"
+      HELEN_RENDER_DAEMON_TOKEN: "${HELEN_RENDER_DAEMON_TOKEN:?run install-helen-server.sh or set HELEN_RENDER_DAEMON_TOKEN in .env}"
+    ports:
+      - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_RENDER_PORT:-8775}:8775"
+    volumes:
+      - "render-daemon-data:/data"
+    depends_on:
+      gpu-switchboard:
+        condition: service_healthy
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: ["gpu"]
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8775/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# Named volumes backed by folders under HELEN_DATA_DIR. install-helen-server.sh creates each folder
+# (owned by HELEN_UID:HELEN_GID) before the first start; "docker compose down -v" removes the
+# volume definitions but never the data in these folders.
+volumes:
+  web-portal-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/web-portal"
+  mcp-gateway-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/mcp-gateway"
+  mnemonic-git-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/mnemonic-git"
+  update-feed-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/update-feed"
+  ollama-models:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/ollama-models"
+  gpu-switchboard-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/gpu-switchboard"
+  render-daemon-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: "${HELEN_DATA_DIR:?set HELEN_DATA_DIR in .env}/render-daemon"
