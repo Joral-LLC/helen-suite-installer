@@ -8,16 +8,28 @@ Standard library only. Runs under the embedded runtime in isolated mode:
     python -I -B module_manager.py install --module ID --archive FILE.zip [--sha256 HEX]
     python -I -B module_manager.py upgrade --module ID --archive FILE.zip [--sha256 HEX]
     python -I -B module_manager.py remove --module ID
+    python -I -B module_manager.py register-bundled [--module ID]
+    python -I -B module_manager.py remove-all
 
 Common options: --install-root DIR (default %LOCALAPPDATA%\Helen), --manifest FILE (default
 <install root>\manifest.json), --dry-run (validate everything and print the plan; write nothing)
 and --json.
 
-Only the optional modules listed in manifest.json wave2OptionalModules are managed. Wave 1 Core
+register-bundled records a module folder that Helen-Suite-Setup.exe copied (a ticked Wave 2
+component) in installed-modules.json: the release archive digest from the manifest, plus the file
+tree the setup program placed, so status reports it as installed and checks its integrity. The
+setup program runs it once per ticked module. A manifest without a real digest for the module
+leaves the folder untracked. remove-all is what the uninstaller runs: it removes every module the
+state file tracks (also modules added later with this tool, and modules a newer manifest no
+longer lists) and this tool's own leftover work folders. Folders it does not track are left alone.
+
+Only the optional modules listed in manifest.json wave2OptionalModules are installed. A module the
+state file still tracks after a newer manifest retired it can still be removed. Wave 1 Core
 component ids and Core folder names are refused outright. Nothing outside
 <install root>\modules\<module id> and <install root>\State\installed-modules.json (plus its .bak
-copy) is ever written, moved or deleted, so the launcher, operating layer, MnemonicVault, GutLayer,
-runtime and the user's vaults under State stay exactly as they were.
+copy and the installed-modules.lock file) is ever written, moved or deleted, so the launcher,
+operating layer, MnemonicVault, GutLayer, runtime and the user's vaults under State stay exactly as
+they were.
 
 Safety rules:
   * The archive's SHA-256 must equal the expected digest (64 lower-case hex characters) before a
@@ -31,6 +43,14 @@ Safety rules:
     and then replaced atomically. A failure part-way through restores the previous module folder,
     the state file and its backup.
   * A malformed installed-modules.json stops every command before anything is written.
+  * Every command that writes holds an exclusive cross-process lock on
+    State\installed-modules.lock (msvcrt.locking on Windows, fcntl.flock elsewhere) from the
+    moment it reloads the state file until its commit or rollback has finished. A second module
+    manager waits a few seconds and then stops without changing anything.
+  * The install root, State and modules folders, the module folder and the state and lock files
+    must not be symbolic links, junctions or other reparse points.
+  * An upgrade with the archive that is already installed still checks the module's file tree; a
+    module whose files no longer match the recorded tree is reinstalled from the archive.
   * A virus scanner or the search indexer can hold a freshly written file for a moment. Windows
     then refuses the rename or delete with "access denied" or "sharing violation"; only those
     two errors are retried briefly. Every other error stops the command at once.
@@ -43,7 +63,9 @@ Exit codes (the same convention as first_run_wizard.py and the tools/ checkers):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
+import errno
 import hashlib
 import hmac
 import json
@@ -61,7 +83,12 @@ import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 TOOL = "helen-module-manager"
 VERSION = "0.1.0"
@@ -69,12 +96,13 @@ EXIT_OK = 0
 EXIT_ERROR = 1  # usage or I/O error
 EXIT_REFUSED = 2  # validation, checksum or safety refusal
 
-COMMANDS = ("list", "status", "install", "upgrade", "remove")
+COMMANDS = ("list", "status", "install", "upgrade", "remove", "register-bundled", "remove-all")
 MANIFEST_SCHEMA = "helen.installer.manifest/1"
 STATE_SCHEMA = "helen.installed-modules/1"
 MANIFEST_FILENAME = "manifest.json"
 STATE_DIRNAME = "State"
 STATE_FILENAME = "installed-modules.json"
+LOCK_FILENAME = "installed-modules.lock"
 MODULES_DIRNAME = "modules"
 DIGEST_PLACEHOLDER = "REPLACE_IN_CI"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -95,6 +123,12 @@ RETRY_MAX_DELAY = 0.25  # worst case about 0.8 s in total before the error is ra
 _ON_WINDOWS = os.name == "nt"
 _sleep = time.sleep
 
+# How long a writing command waits for another module manager to release the state lock.
+LOCK_ATTEMPTS = 50
+LOCK_DELAY = 0.1  # seconds between attempts; about 5 s in total
+_LOCK_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK,
+                               getattr(errno, "EDEADLOCK", errno.EDEADLK), errno.EDEADLK})
+
 # Wave 1 Core ids that are protected even if a manifest forgets to list them.
 REQUIRED_CORE_IDS = ("desktop-launcher", "operating-layer", "mnemonic-vault", "gut-layer")
 # Top-level folders of an install (layout contract shared with helen-suite.iss and the First-Run
@@ -105,9 +139,12 @@ CORE_FOLDERS = ("launcher", "ui", "operating-layer", "mnemonic-vault", "gut-laye
 WORK_PREFIXES = (".staging-", ".old-", ".failed-", ".removing-")
 
 STATE_ENTRY_KEYS = ("sha256", "treeSha256", "files", "bytes", "releaseVersion", "installedAt", "action")
-STATE_ACTIONS = ("install", "upgrade")
+# "bundled": copied by Helen-Suite-Setup.exe and recorded with register-bundled.
+STATE_ACTIONS = ("install", "upgrade", "bundled")
 
 _ID_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# Work folder names this tool creates: <prefix><module id>-<12 hex characters>.
+_WORK_NAME_RE = re.compile(r"\.(?P<kind>staging|old|failed|removing)-(?P<id>[a-z0-9]+(?:-[a-z0-9]+)*)-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 _MAX_ID_LENGTH = 64
@@ -174,6 +211,10 @@ class ConflictError(RefusedError):
     code = "conflict"
 
 
+class LockedError(RefusedError):
+    code = "locked"
+
+
 # ---------------------------------------------------------------------------
 # Environment and paths
 # ---------------------------------------------------------------------------
@@ -233,6 +274,72 @@ def _is_link(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def check_install_folders(root: Path) -> None:
+    """Refuse an install root, State folder or modules folder that is a link, a junction or a file.
+    Every state and module write goes through these three folders, so none of them may redirect
+    it somewhere else."""
+    for folder, label in ((root, "install folder"), (root / STATE_DIRNAME, "State folder"),
+                          (root / MODULES_DIRNAME, "modules folder")):
+        if _is_link(folder):
+            raise TargetError(f"{label} {folder} is a symbolic link or junction; refused")
+        if os.path.lexists(folder) and not folder.is_dir():
+            raise TargetError(f"{label} {folder} is not a folder; refused")
+
+
+def _try_lock(fd: int) -> bool:
+    """Take the exclusive lock on fd without waiting. False while another process holds it."""
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in _LOCK_BUSY_ERRNOS:
+            return False
+        raise
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def state_lock(root: Path) -> Iterator[Path]:
+    """Hold the exclusive cross-process lock on installed-modules.lock in the State folder.
+
+    The lock file is kept between runs: deleting it while another process waits on it would let
+    two processes lock two different files."""
+    check_install_folders(root)
+    state_dir = root / STATE_DIRNAME
+    state_dir.mkdir(exist_ok=True)
+    path = state_dir / LOCK_FILENAME
+    if _is_link(path):
+        raise TargetError(f"{path} is a symbolic link or junction; refused")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        for attempt in range(LOCK_ATTEMPTS):
+            if _try_lock(fd):
+                break
+            if attempt + 1 < LOCK_ATTEMPTS:
+                _sleep(LOCK_DELAY)
+        else:
+            raise LockedError(f"another Helen module manager is changing modules under {root} (lock {path}); "
+                              "nothing was changed. Run the command again when it has finished")
+        try:
+            yield path
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _is_core_name(value: str) -> bool:
@@ -381,14 +488,19 @@ def load_catalog(path: Path) -> Catalog:
     return Catalog(path, release, frozenset(core_ids), modules)
 
 
-def resolve_module(catalog: Catalog, module_id: str) -> ModuleSpec:
+def resolve_module(catalog: Catalog, module_id: str, tracked: Mapping[str, Any] | None = None) -> ModuleSpec:
+    """The manifest entry for module_id. With tracked (the state file's modules), a module a newer
+    manifest no longer lists but the state file still tracks resolves to a retired entry, so it
+    can be inspected and removed; it can never be installed."""
     if catalog.is_core(module_id):
         raise CoreProtectedError(f"{module_id!r} is part of Wave 1 Core; the module manager never installs, "
                                  "upgrades or removes Wave 1 Core")
-    if not _valid_id(module_id) or module_id not in catalog.modules:
-        choices = ", ".join(catalog.modules)
-        raise UnknownModuleError(f"{module_id!r} is not an optional module in {catalog.path}; choose from {choices}")
-    return catalog.modules[module_id]
+    if _valid_id(module_id) and module_id in catalog.modules:
+        return catalog.modules[module_id]
+    if tracked is not None and _valid_id(module_id) and module_id in tracked:
+        return ModuleSpec(module_id, module_id, False, None, "retired")
+    choices = ", ".join(catalog.modules)
+    raise UnknownModuleError(f"{module_id!r} is not an optional module in {catalog.path}; choose from {choices}")
 
 
 def expected_digest(spec: ModuleSpec, given: str | None) -> str:
@@ -915,6 +1027,8 @@ def validate_options(opts: Options) -> None:
                                  "upgrades or removes Wave 1 Core")
     if opts.command in ("install", "upgrade", "remove") and not opts.module:
         raise UsageError(f"{opts.command} needs --module ID")
+    if opts.command == "remove-all" and opts.module:
+        raise UsageError("remove-all does not take --module; use remove --module ID for one module")
     if opts.command in ("install", "upgrade") and not opts.archive:
         raise UsageError(f"{opts.command} needs --archive FILE.zip")
     if opts.command not in ("install", "upgrade") and (opts.archive or opts.sha256 is not None):
@@ -925,8 +1039,33 @@ def open_context(opts: Options, env: Mapping[str, str]) -> Context:
     root = validate_install_root(opts.install_root if opts.install_root is not None else default_install_root(env))
     manifest = Path(opts.manifest).absolute() if opts.manifest is not None else root / MANIFEST_FILENAME
     catalog = load_catalog(manifest)
+    check_install_folders(root)
     state = load_state(root / STATE_DIRNAME / STATE_FILENAME, catalog)
     return Context(root, catalog, state)
+
+
+@contextlib.contextmanager
+def locked_state(ctx: Context) -> Iterator[None]:
+    """Hold the state lock and reload installed-modules.json under it. If another process changed
+    the state file after this command first read it, stop before anything is written: every
+    decision so far was made on the older file."""
+    with state_lock(ctx.root):
+        fresh = load_state(ctx.state.path, ctx.catalog)
+        if fresh.raw != ctx.state.raw:
+            raise ConflictError(f"{ctx.state.path} was changed by another module manager while this command was "
+                                "checking its input; nothing was changed. Run the command again")
+        yield
+
+
+def _tree_matches(ctx: Context, module_id: str) -> bool:
+    """True when the module is tracked, its folder is a real folder and its files match the
+    recorded tree."""
+    entry = ctx.state.modules.get(module_id)
+    folder = ctx.module_dir(module_id)
+    if entry is None or _is_link(folder) or not folder.is_dir():
+        return False
+    tree, _, _ = tree_digest(folder)
+    return hmac.compare_digest(tree, entry["treeSha256"])
 
 
 def check_targets(ctx: Context, module_id: str) -> Path:
@@ -980,11 +1119,42 @@ def _status_row(ctx: Context, module_id: str, name: str | None) -> dict[str, Any
     return row
 
 
+def describe_leftover(ctx: Context, child: Path) -> dict[str, Any]:
+    """Classify a work folder an interrupted operation left in the modules folder.
+
+    .staging- and .failed- folders only ever hold a copy unpacked from an archive, so they are
+    safe to delete. An .old- or .removing- folder holds the previous copy of a module: after a
+    rollback that did not finish it can be the only copy, so it is called safe to delete only
+    when that module is installed again and its files match the recorded tree."""
+    match = _WORK_NAME_RE.fullmatch(child.name)
+    kind = match.group("kind") if match else "unknown"
+    module_id = match.group("id") if match else None
+    row: dict[str, Any] = {"path": str(child), "kind": kind, "module": module_id, "safeToDelete": False}
+    if kind in ("staging", "failed"):
+        row["safeToDelete"] = True
+        row["note"] = (f"leftover from an interrupted module operation: {child}; it holds only files unpacked from "
+                       "an archive, so it is safe to delete")
+    elif module_id is not None and ctx.presence(module_id) == "installed" and _tree_matches(ctx, module_id):
+        row["safeToDelete"] = True
+        row["note"] = (f"previous copy of {module_id} left by an interrupted operation: {child}; {module_id} is "
+                       "installed and its files match the recorded tree, so this copy can be deleted")
+    else:
+        target = module_id or "a module"
+        row["note"] = (f"{child} may hold the only copy of {target} after a rollback that did not finish; do not "
+                       f"delete it. Check 'status --module {target}' first: move this folder back to "
+                       f"{ctx.modules_dir / target} or reinstall the module, and only then delete it")
+    return row
+
+
 def run_status(ctx: Context, opts: Options) -> dict[str, Any]:
     rows = []
+    leftovers: list[dict[str, Any]] = []
     if opts.module:
-        spec = resolve_module(ctx.catalog, opts.module)
-        rows.append(_status_row(ctx, spec.id, spec.name))
+        spec = resolve_module(ctx.catalog, opts.module, ctx.state.modules)
+        row = _status_row(ctx, spec.id, None if spec.digest_note == "retired" else spec.name)
+        if spec.digest_note == "retired":
+            row["status"] = "not-in-manifest"
+        rows.append(row)
     else:
         for spec in ctx.catalog.modules.values():
             if ctx.presence(spec.id) != "absent":
@@ -997,11 +1167,14 @@ def run_status(ctx: Context, opts: Options) -> dict[str, Any]:
             known = set(ctx.catalog.modules) | set(ctx.state.modules)
             for child in sorted(ctx.modules_dir.iterdir()):
                 if child.name.startswith(WORK_PREFIXES):
-                    ctx.warnings.append(f"leftover from an interrupted module operation: {child} (safe to delete)")
+                    leftover = describe_leftover(ctx, child)
+                    leftovers.append(leftover)
+                    ctx.warnings.append(leftover["note"])
                 elif child.name not in known:
                     ctx.warnings.append(f"folder not listed in the manifest: {child}")
     report = _base_report("status", ctx, opts.dry_run)
     report["modules"] = rows
+    report["leftovers"] = leftovers
     return report
 
 
@@ -1038,15 +1211,37 @@ def run_install(ctx: Context, opts: Options, upgrade: bool) -> dict[str, Any]:
         "files": plan.files, "bytes": plan.bytes,
     }
     report["module"] = module
+    repair = False
     if upgrade and presence == "installed" and previous and previous["sha256"] == expected:
-        module["result"] = "unchanged"
-        return report
+        # Same archive: still compare the files on disk with the tree recorded at install time.
+        if _tree_matches(ctx, spec.id):
+            module.update(result="unchanged", integrity="ok")
+            return report
+        repair = True
+        module["integrity"] = "modified"
+        ctx.warnings.append(f"the files under {final} no longer match the tree recorded for this archive; they are "
+                            "reinstalled from the archive")
     if opts.dry_run:
-        module["result"] = f"would-{action}"
+        module["result"] = "would-repair" if repair else f"would-{action}"
         return report
     if not ctx.root.is_dir():
         raise IOFailure(f"install root not found: {ctx.root}; install Helen Core first")
 
+    with locked_state(ctx):
+        # The folder may have changed while the archive was checked; decide again under the lock.
+        final = check_targets(ctx, spec.id)
+        if not upgrade and os.path.lexists(final):
+            raise ConflictError(f"{spec.id!r} appeared in {final} while the archive was checked; use 'upgrade'")
+        if upgrade and ctx.presence(spec.id) == "absent":
+            raise ConflictError(f"{spec.id!r} was removed while the archive was checked; use 'install'")
+        files, total = _install_locked(ctx, spec, expected, archive, final, action)
+    module.update(files=files, bytes=total, result="repaired" if repair else ("upgraded" if upgrade else "installed"))
+    return report
+
+
+def _install_locked(ctx: Context, spec: ModuleSpec, expected: str, archive: Path, final: Path,
+                    action: str) -> tuple[int, int]:
+    """Stage, unpack, swap in and record one module. The caller holds the state lock."""
     txn = Transaction()
     tag = secrets.token_hex(6)
     staging = ctx.modules_dir / f".staging-{spec.id}-{tag}"
@@ -1078,12 +1273,12 @@ def run_install(ctx: Context, opts: Options, upgrade: bool) -> dict[str, Any]:
     for problem in [*txn.commit(), _rmtree_quiet(staging)]:
         if problem:
             ctx.warnings.append(f"cleanup: {problem}")
-    module.update(files=files, bytes=total, result="upgraded" if upgrade else "installed")
-    return report
+    return files, total
 
 
 def run_remove(ctx: Context, opts: Options) -> dict[str, Any]:
-    spec = resolve_module(ctx.catalog, opts.module or "")
+    spec = resolve_module(ctx.catalog, opts.module or "", ctx.state.modules)
+    retired = spec.digest_note == "retired"
     final = check_targets(ctx, spec.id)
     presence = ctx.presence(spec.id)
     if presence == "absent":
@@ -1091,33 +1286,167 @@ def run_remove(ctx: Context, opts: Options) -> dict[str, Any]:
     previous = ctx.state.modules.get(spec.id)
     report = _base_report("remove", ctx, opts.dry_run)
     module: dict[str, Any] = {
-        "id": spec.id, "name": spec.name, "path": str(final), "previousStatus": presence,
+        "id": spec.id, "name": None if retired else spec.name, "path": str(final), "previousStatus": presence,
+        "inManifest": not retired,
         "sha256": previous["sha256"] if previous else None,
         "files": previous["files"] if previous else None, "bytes": previous["bytes"] if previous else None,
     }
     report["module"] = module
+    if retired:
+        ctx.warnings.append(f"{spec.id!r} is no longer listed in {ctx.catalog.path}; removing the copy the state "
+                            "file still tracks")
     if opts.dry_run:
         module["result"] = "would-remove"
         return report
 
-    txn = Transaction()
-    doomed = ctx.modules_dir / f".removing-{spec.id}-{secrets.token_hex(6)}"
-    try:
-        if os.path.lexists(final):
-            _replace(final, doomed)
-            txn.undo(lambda: _replace(doomed, final))
-            txn.on_commit(lambda: _rmtree(doomed))
-        if previous is not None:
-            write_state(txn, ctx.state, {k: v for k, v in ctx.state.modules.items() if k != spec.id})
-    except BaseException as exc:
-        converted = _with_rollback_note(exc, txn.rollback())
-        if converted is None:
-            raise
-        raise converted from exc
-    for problem in txn.commit():
-        ctx.warnings.append(f"the module is unregistered but some files are still in use; delete {doomed} by "
-                            f"hand ({problem})")
+    with locked_state(ctx):
+        final = check_targets(ctx, spec.id)
+        txn = Transaction()
+        doomed = ctx.modules_dir / f".removing-{spec.id}-{secrets.token_hex(6)}"
+        try:
+            if os.path.lexists(final):
+                _replace(final, doomed)
+                txn.undo(lambda: _replace(doomed, final))
+                txn.on_commit(lambda: _rmtree(doomed))
+            if previous is not None:
+                write_state(txn, ctx.state, {k: v for k, v in ctx.state.modules.items() if k != spec.id})
+        except BaseException as exc:
+            converted = _with_rollback_note(exc, txn.rollback())
+            if converted is None:
+                raise
+            raise converted from exc
+        for problem in txn.commit():
+            ctx.warnings.append(f"the module is unregistered but some files are still in use; delete {doomed} by "
+                                f"hand ({problem})")
     module["result"] = "removed"
+    return report
+
+
+def run_register_bundled(ctx: Context, opts: Options) -> dict[str, Any]:
+    """Record module folders Helen-Suite-Setup.exe copied. Each gets the manifest's archive digest
+    and the file tree that is on disk now, so status can tell later whether it was changed."""
+    explicit = bool(opts.module)
+    specs = [resolve_module(ctx.catalog, opts.module or "")] if explicit else list(ctx.catalog.modules.values())
+    rows: list[dict[str, Any]] = []
+    wanted: list[ModuleSpec] = []
+    for spec in specs:
+        folder = check_targets(ctx, spec.id)
+        presence = ctx.presence(spec.id)
+        row: dict[str, Any] = {"id": spec.id, "name": spec.name, "path": str(folder), "previousStatus": presence,
+                               "sha256": spec.sha256}
+        rows.append(row)
+        if presence in ("absent", "missing"):
+            if explicit:
+                raise ConflictError(f"{spec.id!r} is not in {folder}; the setup program did not copy it, so there "
+                                    "is nothing to register")
+            row["result"] = "not-present"
+            continue
+        if spec.sha256 is None:
+            if explicit:
+                raise ChecksumError(f"the manifest has no real SHA-256 for {spec.id!r} ({spec.digest_note}); the "
+                                    "copied folder stays untracked")
+            ctx.warnings.append(f"{spec.id}: the manifest has no real SHA-256 ({spec.digest_note}); left untracked")
+            row["result"] = "skipped"
+            continue
+        wanted.append(spec)
+        row["result"] = "pending"
+
+    report = _base_report("register-bundled", ctx, opts.dry_run)
+    report["modules"] = rows
+    if not wanted:
+        return report
+
+    def record() -> dict[str, dict[str, Any]]:
+        modules = dict(ctx.state.modules)
+        by_id = {row["id"]: row for row in rows}
+        for spec in wanted:
+            row = by_id[spec.id]
+            tree, files, total = tree_digest(check_targets(ctx, spec.id))
+            row.update(files=files, bytes=total, treeSha256=tree)
+            previous = modules.get(spec.id)
+            if previous and previous["sha256"] == spec.sha256 and hmac.compare_digest(previous["treeSha256"], tree):
+                row["result"] = "unchanged"
+                continue
+            row["result"] = "would-register" if opts.dry_run else "registered"
+            modules[spec.id] = {
+                "sha256": spec.sha256, "treeSha256": tree, "files": files, "bytes": total,
+                "releaseVersion": ctx.catalog.release_version, "installedAt": utc_stamp(), "action": "bundled",
+            }
+        return modules
+
+    if opts.dry_run:
+        record()
+        return report
+    with locked_state(ctx):
+        modules = record()
+        if modules != ctx.state.modules:
+            txn = Transaction()
+            try:
+                write_state(txn, ctx.state, modules)
+            except BaseException as exc:
+                converted = _with_rollback_note(exc, txn.rollback())
+                if converted is None:
+                    raise
+                raise converted from exc
+            txn.commit()
+    return report
+
+
+def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
+    """Uninstall cleanup: remove every tracked module (retired ones too), unregister it, and delete
+    this tool's own work folders. A tracked module folder that is a link is unregistered but left in
+    place; untracked folders are never touched."""
+    rows: list[dict[str, Any]] = []
+    for module_id in sorted(ctx.state.modules):
+        folder = ctx.module_dir(module_id)
+        row: dict[str, Any] = {"id": module_id, "path": str(folder), "previousStatus": ctx.presence(module_id),
+                               "inManifest": module_id in ctx.catalog.modules}
+        if _is_link(folder):
+            row["result"] = "unregistered-link-left"
+            ctx.warnings.append(f"{folder} is a link or junction; it was unregistered and left in place (delete the "
+                                "link by hand)")
+        elif os.path.lexists(folder) and not folder.is_dir():
+            row["result"] = "unregistered-file-left"
+            ctx.warnings.append(f"{folder} is not a folder; it was unregistered and left in place")
+        elif os.path.lexists(folder):
+            row["result"] = "would-remove" if opts.dry_run else "removed"
+        else:
+            row["result"] = "would-unregister" if opts.dry_run else "unregistered"
+        rows.append(row)
+    work = []
+    if ctx.modules_dir.is_dir():
+        work = [child for child in sorted(ctx.modules_dir.iterdir())
+                if child.name.startswith(WORK_PREFIXES) and not _is_link(child) and child.is_dir()]
+    report = _base_report("remove-all", ctx, opts.dry_run)
+    report["modules"] = rows
+    report["workFolders"] = [str(child) for child in work]
+    if opts.dry_run or (not rows and not work):
+        return report
+
+    with locked_state(ctx):
+        txn = Transaction()
+        doomed: list[Path] = []
+        try:
+            for row in rows:
+                if row["result"] != "removed":
+                    continue
+                final = Path(row["path"])
+                target = ctx.modules_dir / f".removing-{row['id']}-{secrets.token_hex(6)}"
+                _replace(final, target)
+                txn.undo(lambda f=final, t=target: _replace(t, f))
+                doomed.append(target)
+            if rows:
+                write_state(txn, ctx.state, {})
+        except BaseException as exc:
+            converted = _with_rollback_note(exc, txn.rollback())
+            if converted is None:
+                raise
+            raise converted from exc
+        txn.commit()
+        for folder in [*doomed, *work]:
+            problem = _rmtree_quiet(folder)
+            if problem:
+                ctx.warnings.append(f"cleanup: {problem}; delete it by hand")
     return report
 
 
@@ -1131,6 +1460,10 @@ def run(opts: Options, env: Mapping[str, str]) -> dict[str, Any]:
             return run_status(ctx, opts)
         if opts.command == "remove":
             return run_remove(ctx, opts)
+        if opts.command == "register-bundled":
+            return run_register_bundled(ctx, opts)
+        if opts.command == "remove-all":
+            return run_remove_all(ctx, opts)
         return run_install(ctx, opts, upgrade=opts.command == "upgrade")
     except OSError as exc:
         raise IOFailure(f"{exc.strerror or exc}") from exc
@@ -1162,11 +1495,20 @@ def render_text(report: dict[str, Any]) -> str:
             lines.append(f"  {row['id']:18} {row['status']:16} {row['integrity']:10} {detail}")
         if not report["modules"]:
             lines.append("  No optional modules are installed.")
+    elif action in ("register-bundled", "remove-all"):
+        verb = "Registered" if action == "register-bundled" else "Removed"
+        lines.append(f"{verb} optional modules under {report['installRoot']}"
+                     + (" (dry run; nothing was written)" if report["dryRun"] else ""))
+        for row in report["modules"]:
+            lines.append(f"  {row['id']:18} {row['result']}")
+        if not report["modules"]:
+            lines.append("  No optional modules are tracked.")
     else:
         module = report["module"]
         result = module["result"]
         if result == "unchanged":
-            lines.append(f"{module['id']} already matches sha256 {module['sha256']}; nothing was changed.")
+            lines.append(f"{module['id']} already matches sha256 {module['sha256']} and its files are intact; nothing "
+                         "was changed.")
         elif result.startswith("would-"):
             lines.append(f"Dry run: would {result[6:]} {module['id']} in {module['path']}; nothing was written.")
         else:
@@ -1200,7 +1542,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--install-root", help="Helen install folder (default: %%LOCALAPPDATA%%\\Helen).")
     parser.add_argument("--manifest", metavar="FILE", help="Release manifest (default: manifest.json in the "
                                                            "install folder).")
-    parser.add_argument("--module", metavar="ID", help="Optional module id from wave2OptionalModules.")
+    parser.add_argument("--module", metavar="ID", help="Optional module id from wave2OptionalModules (remove and "
+                                                       "status also accept a retired id the state file tracks).")
     parser.add_argument("--archive", metavar="ZIP", help="Module archive for install or upgrade.")
     parser.add_argument("--sha256", metavar="HEX", help="Expected archive SHA-256 (64 lower-case hex); needed when "
                                                         "the manifest holds a placeholder.")

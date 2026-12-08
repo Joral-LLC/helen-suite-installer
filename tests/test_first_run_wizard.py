@@ -13,6 +13,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -38,7 +40,59 @@ HOST = "".join(["p", "o", "wer", "s", "hell"])  # the banned scripting host
 SHORT_HOST = "".join(["p", "w", "sh"])
 EXT = "".join([".", "p", "s1"])
 HELEN_NAMES = ("helen", "mnemonic-vault", "gut-layer")
-ALLOWED_ENTRY_ENV = {"HELEN_HOME", "HELEN_STATE_DIR", "HELEN_MODE", "HELEN_SERVER_URL"}
+ALLOWED_ENTRY_ENV = {"HELEN_HOME", "HELEN_STATE_DIR", "HELEN_MODE", "HELEN_SERVER_URL", "HELEN_WIRED_BY"}
+UNC_PREFIX = BS + BS  # assembled so this file holds no literal network path
+
+
+def make_link(link: Path, target: Path) -> None:
+    """A directory junction on Windows (no privilege needed), a symbolic link elsewhere."""
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _ADVAPI = ctypes.WinDLL("advapi32", use_last_error=True)
+    _ADVAPI.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)]
+    _ADVAPI.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    _ADVAPI.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.ULONG)]
+    _ADVAPI.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+    _ADVAPI.GetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+    _ADVAPI.GetFileSecurityW.restype = wintypes.BOOL
+    _ADVAPI.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    _ADVAPI.SetFileSecurityW.restype = wintypes.BOOL
+
+    def set_sddl_dacl(path: Path, sddl: str) -> None:
+        descriptor = ctypes.c_void_p()
+        size = wintypes.ULONG()
+        if not _ADVAPI.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(descriptor),
+                                                                            ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not _ADVAPI.SetFileSecurityW(str(path), 4 | 0x80000000, descriptor):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            ctypes.windll.kernel32.LocalFree(descriptor)
+
+    def get_sddl_dacl(path: Path) -> str:
+        needed = wintypes.DWORD(0)
+        _ADVAPI.GetFileSecurityW(str(path), 4, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not _ADVAPI.GetFileSecurityW(str(path), 4, buffer, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        text = wintypes.LPWSTR()
+        if not _ADVAPI.ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer, 1, 4, ctypes.byref(text), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return text.value
 
 
 def sha256(data: bytes) -> str:
@@ -441,11 +495,18 @@ class OrgPackTests(unittest.TestCase):
                 self.assertIn("SHA-256 mismatch", report["error"]["message"])
                 self.assertEqual(self.box.tree(), before)
 
-    def test_sha256_must_be_exact_lower_case_hex(self):
+    def test_sha256_must_be_64_hex_digits_in_either_case(self):
         data = b"{}"
         path = self.pack_file("org.json", data)
         good = sha256(data)
-        for bad in (good.upper(), good[:-1], good + "0", "g" * 64, " " + good, ""):
+        for accepted in (good.upper(), good[:32].upper() + good[32:]):
+            with self.subTest(accepted=accepted):
+                code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", accepted, "--providers",
+                                              "none", "--dry-run")
+                self.assertEqual(code, 0, report)
+                self.assertEqual(report["orgPack"]["sha256"], good)  # stored in lower case
+        self.assertEqual(WIZ.validate_sha256(good.upper()), good)
+        for bad in (good[:-1], good + "0", "g" * 64, " " + good, good + " ", ""):
             with self.subTest(bad=bad):
                 code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", bad, "--providers", "none",
                                               "--dry-run")
@@ -520,13 +581,297 @@ class OrgPackTests(unittest.TestCase):
         self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
         self.assertIn("SHA-256 mismatch", report["error"]["message"])
 
-    def test_redirect_away_from_https_is_refused(self):
+    def test_redirects_stay_on_https_and_the_same_host(self):
         handler = WIZ._HttpsOnlyRedirects()
         request = urllib.request.Request("https://packs.example.com/org.zip")
-        with self.assertRaises(WIZ.OrgPackError):
-            handler.redirect_request(request, None, 302, "Found", {}, "http://packs.example.com/org.zip")
-        moved = handler.redirect_request(request, None, 302, "Found", {}, "https://cdn.example.com/org.zip")
-        self.assertEqual(moved.full_url, "https://cdn.example.com/org.zip")
+        refused = {
+            "plain http": ("http://packs.example.com/org.zip", "away from https"),
+            "another host": ("https://cdn.example.com/org.zip", "another host"),
+            "look-alike host": ("https://packs.example.com.evil.example/org.zip", "another host"),
+            "another port": ("https://packs.example.com:8443/org.zip", "another host"),
+            "user info": ("https://" + "user" + "@" + "packs.example.com/org.zip", "user name"),
+            "malformed host": ("https://[packs.example.com/org.zip", "malformed"),
+        }
+        for label, (target, message) in refused.items():
+            with self.subTest(label):
+                with self.assertRaises(WIZ.OrgPackError) as caught:
+                    handler.redirect_request(request, None, 302, "Found", {}, target)
+                self.assertIn(message, str(caught.exception))
+        for target in ("https://packs.example.com/v2/org.zip", "https://PACKS.example.com:443/org.zip"):
+            with self.subTest(target):
+                moved = handler.redirect_request(request, None, 302, "Found", {}, target)
+                self.assertEqual(moved.full_url, target)
+
+    def test_a_cross_host_redirect_stops_the_download_before_the_digest_check(self):
+        class RedirectingOpener:
+            def __init__(self) -> None:
+                self.handler = WIZ._HttpsOnlyRedirects()
+
+            def open(self, request, timeout=None):
+                self.handler.redirect_request(request, None, 302, "Found", {}, "https://cdn.example.com/org.zip")
+                raise AssertionError("the redirect should have been refused")
+
+        before = self.box.tree()
+        code, report = self.box.setup("--org-pack", "https://packs.example.com/org.zip", "--org-pack-sha256",
+                                      sha256(b"x"), "--providers", "none", opener=RedirectingOpener())
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("another host", report["error"]["message"])
+        self.assertEqual(self.box.tree(), before)
+
+    def test_corrupt_zip_members_are_refused_before_any_write(self):
+        good = make_zip({"org-pack.json": b'{"name": "Example Org"}', "skills/readme.md": b"# Skills, intact\n"})
+        cases = {
+            "corrupt data member": good.replace(b"# Skills, intact", b"# Skills, broken"),
+            "corrupt manifest member": good.replace(b"Example Org", b"Example Orc"),
+        }
+        for label, data in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(data, good)
+                path = self.pack_file("org.zip", data)
+                before = self.box.tree()
+                code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(data),
+                                              "--providers", "none")
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+                self.assertIn("corrupt", report["error"]["message"])
+                self.assertEqual(self.box.tree(), before)
+                self.assertFalse(self.box.state_dir.exists())
+
+    def test_declared_size_must_match_the_member(self):
+        data = make_zip({"org-pack.json": b"{}", "notes.txt": b"0123456789"})
+        info = zipfile.ZipFile(io.BytesIO(data)).getinfo("notes.txt")
+        for declared in (4, 20):
+            with self.subTest(declared=declared):
+                info.file_size = declared
+                with zipfile.ZipFile(io.BytesIO(data)) as archive, self.assertRaises(WIZ.OrgPackError) as caught:
+                    WIZ._read_member(archive, info)
+                self.assertIn("notes.txt", str(caught.exception))
+
+    def test_network_and_device_paths_are_refused_before_they_are_opened(self):
+        sources = {
+            "unc": win("", "", "packserver", "share", "org.zip"),
+            "unc with forward slashes": "//packserver/share/org.zip",
+            "extended unc": win("", "", "?", "UNC", "packserver", "share", "org.zip"),
+            "device namespace": win("", "", ".", DRIVE, "packs", "org.zip"),
+        }
+        real_lstat, real_stat = os.lstat, os.stat
+
+        def guard(real):
+            def call(path, *args, **kwargs):
+                text = os.fspath(path) if not isinstance(path, int) else ""
+                if text.replace("/", BS).startswith(UNC_PREFIX):
+                    raise AssertionError(f"a network or device path was touched: {text}")
+                return real(path, *args, **kwargs)
+            return call
+
+        for label, source in sources.items():
+            with self.subTest(label):
+                with mock.patch("os.lstat", side_effect=guard(real_lstat)), \
+                        mock.patch("os.stat", side_effect=guard(real_stat)):
+                    code, report = self.box.setup("--org-pack", source, "--org-pack-sha256", sha256(b"x"),
+                                                  "--providers", "none", "--dry-run")
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+                self.assertIn("local disk", report["error"]["message"])
+
+    def test_mapped_network_drives_and_links_to_shares_are_refused(self):
+        data = b"{}"
+        path = self.pack_file("org.json", data)
+        with mock.patch.object(WIZ, "_drive_is_remote", return_value=True):
+            code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(data), "--providers",
+                                          "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("mapped network drive", report["error"]["message"])
+
+        remote = UNC_PREFIX + win("packserver", "share")
+        with mock.patch.object(WIZ, "_is_link_path", side_effect=lambda p: Path(p) == self.packs), \
+                mock.patch.object(WIZ, "_read_link", return_value=remote) as read_link:
+            code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(data), "--providers",
+                                          "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("local disk", report["error"]["message"])
+        read_link.assert_called_once()
+
+        with mock.patch.object(WIZ, "_is_link_path", return_value=True), \
+                mock.patch.object(WIZ, "_read_link", side_effect=lambda p: str(p)):
+            code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(data), "--providers",
+                                          "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("too many links", report["error"]["message"])
+
+    def test_a_link_to_a_local_folder_is_followed_and_accepted(self):
+        data = b'{"name": "Example Org"}'
+        self.pack_file("org.json", data)
+        link = self.box.base / "pack-link"
+        make_link(link, self.packs)
+        code, report = self.box.setup("--org-pack", link / "org.json", "--org-pack-sha256", sha256(data),
+                                      "--providers", "none", "--dry-run")
+        self.assertEqual(code, 0, report)
+        if os.name == "nt":  # an extended-length path to a local drive is not a network path
+            extended = win("", "", "?", str(self.packs / "org.json"))
+            code, report = self.box.setup("--org-pack", extended, "--org-pack-sha256", sha256(data),
+                                          "--providers", "none", "--dry-run")
+            self.assertEqual(code, 0, report)
+        else:
+            self.assertFalse(WIZ._drive_is_remote(str(self.packs / "org.json")))
+
+    def test_malformed_bracketed_pack_urls_are_refused(self):
+        for url in ("https://[packs.example.com/org.zip", "https://[::1/org.zip", "https://[not-an-ip]/org.zip",
+                    "https://packs.example.com:99999/org.zip"):
+            with self.subTest(url):
+                code, report = self.box.setup("--org-pack", url, "--org-pack-sha256", sha256(b"x"), "--providers",
+                                              "none", "--dry-run", opener=FakeOpener(b"x"))
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+                self.assertIn("not a valid URL", report["error"]["message"])
+
+
+class OrgPackPolicyTests(unittest.TestCase):
+    """The orgPack block of <install root>\\manifest.json is the release's policy."""
+
+    PINNED_URL = "https://packs.example.com/org.zip"
+
+    def setUp(self) -> None:
+        self.box = Sandbox(self)
+        self.data = make_zip({"org-pack.json": b'{"name": "Example Org"}'})
+        self.local = self.box.base / "packs" / "org.zip"
+        self.box.write(self.local, self.data)
+
+    def policy(self, required: bool = False, url: str | None = None, digest: str | None = None) -> None:
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        manifest["orgPack"] = {"required": required, "sourceUrl": url, "sha256": digest}
+        self.box.write(self.box.install_root / "manifest.json", json.dumps(manifest, indent=2))
+
+    def test_the_repository_manifest_sets_no_policy(self):
+        self.box.write(self.box.install_root / "manifest.json", MANIFEST.read_bytes())
+        self.assertEqual(WIZ.load_org_pack_policy(self.box.install_root), WIZ.OrgPackPolicy(False, None, None))
+        self.assertEqual(WIZ.load_org_pack_policy(self.box.base / "no-manifest-here"), WIZ.OrgPackPolicy())
+
+    def test_a_required_pack_cannot_be_skipped(self):
+        self.policy(required=True)
+        before = self.box.tree()
+        code, report = self.box.setup("--providers", "none")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("requires an Org Pack", report["error"]["message"])
+        self.assertEqual(self.box.tree(), before)
+        code, report = self.box.setup("--org-pack", self.local, "--org-pack-sha256", sha256(self.data),
+                                      "--providers", "none")
+        self.assertEqual(code, 0, report)
+
+    def test_a_pinned_digest_is_the_default_and_must_match(self):
+        self.policy(digest=sha256(self.data))
+        code, report = self.box.setup("--org-pack", self.local, "--providers", "none", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["orgPack"]["sha256"], sha256(self.data))
+        code, report = self.box.setup("--org-pack", self.local, "--org-pack-sha256", sha256(self.data).upper(),
+                                      "--providers", "none", "--dry-run")
+        self.assertEqual(code, 0, report)
+        code, report = self.box.setup("--org-pack", self.local, "--org-pack-sha256", sha256(b"other"),
+                                      "--providers", "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("pinned in manifest.json", report["error"]["message"])
+
+    def test_a_pinned_url_is_the_default_and_must_match(self):
+        self.policy(url=self.PINNED_URL)
+        opener = FakeOpener(self.data)
+        code, report = self.box.setup("--org-pack-sha256", sha256(self.data), "--providers", "none",
+                                      opener=opener)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(opener.requested, [self.PINNED_URL])
+        same = FakeOpener(self.data)  # same URL written differently
+        code, report = self.box.setup("--org-pack", "https://PACKS.example.com:443/org.zip", "--org-pack-sha256",
+                                      sha256(self.data), "--providers", "none", "--dry-run", opener=same)
+        self.assertEqual(code, 0, report)
+        other = FakeOpener(self.data)
+        code, report = self.box.setup("--org-pack", "https://mirror.example.com/org.zip", "--org-pack-sha256",
+                                      sha256(self.data), "--providers", "none", "--dry-run", opener=other)
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("pinned in manifest.json", report["error"]["message"])
+        self.assertEqual(other.requested, [])
+
+    def test_a_local_copy_needs_a_pinned_digest_when_the_url_is_pinned(self):
+        self.policy(url=self.PINNED_URL)
+        code, report = self.box.setup("--org-pack", self.local, "--org-pack-sha256", sha256(self.data),
+                                      "--providers", "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.assertIn("also pins its SHA-256", report["error"]["message"])
+        self.policy(url=self.PINNED_URL, digest=sha256(self.data))
+        code, report = self.box.setup("--org-pack", self.local, "--providers", "none", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["orgPack"]["source"], "file")
+
+    def test_a_malformed_policy_is_refused(self):
+        cases = {
+            "required not a boolean": {"required": "yes", "sourceUrl": None, "sha256": None},
+            "http url": {"required": False, "sourceUrl": "http://packs.example.com/org.zip", "sha256": None},
+            "short digest": {"required": False, "sourceUrl": None, "sha256": "ab" * 10},
+            "not an object": [],
+        }
+        for label, block in cases.items():
+            with self.subTest(label):
+                manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+                manifest["orgPack"] = block
+                self.box.write(self.box.install_root / "manifest.json", json.dumps(manifest))
+                code, report = self.box.setup("--providers", "none", "--dry-run")
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+        self.box.write(self.box.install_root / "manifest.json", "{ not json")
+        code, report = self.box.setup("--providers", "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
+
+
+class ConfinementTests(unittest.TestCase):
+    """No link or junction between the install root and a State or Org Pack target."""
+
+    def setUp(self) -> None:
+        self.box = Sandbox(self)
+        self.elsewhere = self.box.base / "elsewhere"
+        self.elsewhere.mkdir()
+
+    def assert_refused(self, *argv: object) -> dict:
+        code, report = self.box.setup("--providers", "none", *argv)
+        self.assertEqual((code, report["error"]["code"]), (2, "unsafe-path"), report)
+        self.assertIn("symbolic link or junction", report["error"]["message"])
+        self.assertEqual(list(self.elsewhere.iterdir()), [])
+        return report
+
+    def test_a_linked_state_folder_is_refused(self):
+        make_link(self.box.state_dir, self.elsewhere)
+        self.assert_refused()
+        self.assert_refused("--dry-run")
+
+    def test_a_linked_folder_inside_state_is_refused(self):
+        make_link(self.box.state_dir / "gut-layer", self.elsewhere)
+        self.assert_refused()
+
+    def test_a_linked_org_pack_folder_is_refused(self):
+        data = b'{"name": "Example Org"}'
+        path = self.box.base / "packs" / "org.json"
+        self.box.write(path, data)
+        make_link(self.box.state_dir / "org-pack", self.elsewhere)
+        self.assert_refused("--org-pack", path, "--org-pack-sha256", sha256(data))
+
+    def test_a_linked_install_root_is_refused(self):
+        make_link(self.box.install_root, self.elsewhere)
+        self.assert_refused()
+
+    def test_a_link_that_appears_after_planning_is_caught_before_writing(self):
+        real = WIZ.Transaction.mkdirs
+        planted: list[Path] = []
+
+        def mkdirs(txn, path):
+            if not planted:
+                planted.append(path)
+                make_link(self.box.state_dir / "mnemonic-vault", self.elsewhere)
+            return real(txn, path)
+
+        with mock.patch.object(WIZ.Transaction, "mkdirs", mkdirs):
+            code, report = self.box.setup("--providers", "none")
+        self.assertEqual((code, report["error"]["code"]), (2, "unsafe-path"), report)
+        self.assertEqual(list(self.elsewhere.iterdir()), [])
+
+    def test_check_confined_unit(self):
+        root = self.box.base / "root"
+        root.mkdir()
+        WIZ.check_confined(root, root / "State" / "x.json")  # nothing exists yet: fine
+        with self.assertRaises(WIZ.UnsafePathError):
+            WIZ.check_confined(root, self.box.base / "outside.json")
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +888,8 @@ class SeatMergeTests(unittest.TestCase):
         self.assertEqual(entry["args"][:2], ["-I", "-B"])
         self.assertTrue(entry["args"][2].startswith(root) and entry["args"][2].endswith("mcp_server.py"))
         self.assertLessEqual(set(entry["env"]), ALLOWED_ENTRY_ENV)
+        self.assertEqual(entry["env"]["HELEN_WIRED_BY"], WIZ.OWNER_ENV_VALUE)
+        self.assertEqual(entry["env"]["HELEN_HOME"], root)
 
     def test_claude_merge_preserves_existing_servers_and_settings(self):
         original = {
@@ -654,6 +1001,91 @@ class SeatMergeTests(unittest.TestCase):
         code, report = self.box.run("--unwire", "--non-interactive")
         self.assertEqual([s["status"] for s in report["seats"]], ["unchanged"] * 3)
 
+    def test_ownership_needs_the_marker_and_exact_paths(self):
+        root = self.box.install_root
+        own = WIZ.seat_entry(WIZ.PROVIDERS["gemini"],
+                             WIZ.mcp_server_specs(root, root / "State", "local-only", None)["helen"])
+        self.assertTrue(WIZ.owned_by_install(own, root, "helen"))
+        unmarked = json.loads(json.dumps(own))
+        del unmarked["env"]["HELEN_WIRED_BY"]
+        other_home = json.loads(json.dumps(own))
+        other_home["env"]["HELEN_HOME"] = str(self.box.base / "Other Helen")
+        other_script = json.loads(json.dumps(own))
+        other_script["args"][-1] = str(root / "launcher" / "other_server.py")
+        other_command = json.loads(json.dumps(own))
+        other_command["command"] = str(root / "launcher" / "HelenLauncher.exe")
+        wrong_marker = json.loads(json.dumps(own))
+        wrong_marker["env"]["HELEN_WIRED_BY"] = "someone-else"
+        for label, entry, name in (("no marker", unmarked, "helen"), ("other HELEN_HOME", other_home, "helen"),
+                                   ("other script", other_script, "helen"), ("other program", other_command, "helen"),
+                                   ("other marker", wrong_marker, "helen"), ("other server name", own, "gut-layer"),
+                                   ("not an object", "helen", "helen"), ("no env", {"command": own["command"]}, "helen")):
+            with self.subTest(label):
+                self.assertFalse(WIZ.owned_by_install(entry, root, name))
+        if os.name == "nt":  # Windows paths compare without regard to case
+            upper = json.loads(json.dumps(own))
+            upper["command"] = upper["command"].upper()
+            self.assertTrue(WIZ.owned_by_install(upper, root, "helen"))
+
+    def test_an_unmarked_entry_on_this_install_path_is_kept_and_never_unwired(self):
+        root = self.box.install_root
+        spec = WIZ.mcp_server_specs(root, root / "State", "local-only", None)["helen"]
+        lookalike = {"command": spec["command"], "args": list(spec["args"]), "env": {"HELEN_HOME": str(root)}}
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": lookalike}}))
+        code, report = self.box.setup("--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["seats"][0]["kept"], ["helen"])
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], lookalike)
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        servers = self.box.load("gemini")["mcpServers"]
+        self.assertEqual(servers, {"helen": lookalike})  # our two entries went, the look-alike stayed
+
+    def test_numbers_keep_their_exact_digits(self):
+        text = ('{"temperature": 0.10000000000000000555, "scale": 1.0E2, "tiny": -5e-324, '
+                '"count": 123456789012345678901234567890, "list": [1.50, 2]}')
+        self.box.write(self.box.config("gemini"), text)
+        code, report = self.box.setup("--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        new_text = self.box.config("gemini").read_text(encoding="utf-8")
+        for literal in ("0.10000000000000000555", "1.0E2", "-5e-324", "123456789012345678901234567890", "1.50"):
+            self.assertIn(literal, new_text)
+        self.assertEqual(json.loads(new_text)["list"], [1.5, 2])
+        toml_text = 'temperature = 0.10000000000000000555\nratio = 1.0e2\n'
+        self.box.write(self.box.config("codex"), toml_text)
+        code, report = self.box.setup("--providers", "codex")
+        self.assertEqual(code, 0, report)
+        self.assertTrue(self.box.config("codex").read_text(encoding="utf-8").startswith(toml_text))
+
+    def test_json_writer_matches_the_standard_layout(self):
+        value = {"a": [1, {"b": None, "c": True, "d": False}], "e": "ü\"\n", "f": {}, "g": [], "h": 2.5}
+        self.assertEqual(WIZ.json_bytes(value), (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode())
+        self.assertTrue(WIZ.json_bytes({}, bom=True).startswith(b"\xef\xbb\xbf"))
+        with self.assertRaises(WIZ.SeatConfigError):
+            WIZ.json_bytes({"x": float("nan")})
+        with self.assertRaises(WIZ.SeatConfigError):
+            WIZ.json_bytes({"x": object()})
+
+    def test_unwire_cleans_every_seat_it_can_and_reports_the_rest(self):
+        self.assertEqual(self.box.setup("--providers", "all")[0], 0)
+        broken = self.box.write(self.box.config("gemini"), '{"mcpServers": ')
+        code, report = self.box.run("--unwire", "--non-interactive")
+        self.assertEqual(code, 2, report)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"]["code"], "seat-config")
+        self.assertIn("1 of 3", report["error"]["message"])
+        rows = {s["provider"]: s for s in report["seats"]}
+        self.assertEqual({p: s["status"] for p, s in rows.items()},
+                         {"claude": "removed", "codex": "removed", "gemini": "failed"})
+        self.assertEqual(rows["gemini"]["error"]["code"], "seat-config")
+        self.assertIsNone(rows["claude"]["error"])
+        self.assertEqual(self.box.load("claude")["mcpServers"], {})
+        self.assertEqual(self.box.load("codex").get("mcp_servers", {}), {})
+        self.assertEqual(self.box.config("gemini").read_bytes(), broken)
+        text = WIZ.render_text(report)
+        self.assertIn("finished with problems", text)
+        self.assertIn("not valid JSON", text)
+
 
 # ---------------------------------------------------------------------------
 # Fail closed: malformed configs, partial writes, rollback
@@ -729,6 +1161,71 @@ class FailClosedTests(unittest.TestCase):
             backup = box.base / rel
             self.assertIn(".bak-", backup.name)
             self.assertEqual(backup.read_bytes(), claude_raw if backup.name.startswith(".claude") else gemini_raw)
+
+    def test_rollback_never_overwrites_a_concurrent_edit(self):
+        box = Sandbox(self)
+        box.write(box.config("claude"), json.dumps({"mcpServers": {"other": {"command": "node"}}}))
+        gemini_raw = box.write(box.config("gemini"), json.dumps({"theme": "dark"}))
+        edited = b'{"edited": "by another program"}'
+        real_write = WIZ.atomic_write
+
+        def flaky(path, data):
+            if Path(path) == box.config("gemini"):
+                box.config("claude").write_bytes(edited)  # someone edits claude after the wizard wrote it
+                raise OSError(28, "No space left on device")
+            return real_write(path, data)
+
+        with mock.patch.object(WIZ, "atomic_write", side_effect=flaky):
+            code, report = box.setup("--providers", "claude,gemini")
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        message = report["error"]["message"]
+        self.assertIn("rollback was incomplete", message)
+        self.assertIn("changed by another program", message)
+        self.assertIn(str(box.config("claude")), message)
+        self.assertEqual(box.config("claude").read_bytes(), edited)
+        self.assertEqual(box.config("gemini").read_bytes(), gemini_raw)
+        self.assertFalse((box.state_dir / "helen-config.json").exists())  # the other undo steps still ran
+
+    def test_rollback_of_a_created_file_keeps_a_concurrent_edit(self):
+        box = Sandbox(self)
+        path = box.base / "fresh.json"
+        txn = WIZ.Transaction("20260101T000000Z")
+        txn.write(WIZ.PlannedWrite(path, None, b"{}\n", "test"))
+        path.write_bytes(b'{"mine": true}\n')
+        problems = txn.rollback()
+        self.assertEqual(len(problems), 1)
+        self.assertIn("changed by another program", problems[0])
+        self.assertEqual(path.read_bytes(), b'{"mine": true}\n')
+        txn = WIZ.Transaction("20260101T000000Z")
+        txn.write(WIZ.PlannedWrite(path, b'{"mine": true}\n', b"{}\n", "test"))
+        self.assertEqual(txn.rollback(), [])
+        self.assertEqual(path.read_bytes(), b'{"mine": true}\n')
+
+    def test_access_rules_survive_the_rewrite_and_reach_the_backup(self):
+        box = Sandbox(self)
+        config = box.config("gemini")
+        box.write(config, json.dumps({"theme": "dark"}))
+        if os.name == "nt":
+            locked = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+            set_sddl_dacl(config, locked)
+            self.assertEqual(get_sddl_dacl(config), locked)
+        else:
+            config.chmod(0o600)
+        code, report = box.setup("--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        backup = Path(report["seats"][0]["backup"])
+        if os.name == "nt":
+            self.assertEqual(get_sddl_dacl(config), locked)
+            self.assertEqual(get_sddl_dacl(backup), locked)
+            inheriting = box.config("claude")
+            box.write(inheriting, "{}")
+            expected = get_sddl_dacl(inheriting)
+            self.assertFalse(expected.startswith("D:P"))
+            self.assertEqual(box.setup("--providers", "claude")[0], 0)
+            self.assertEqual(get_sddl_dacl(inheriting), expected)
+        else:
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -963,6 +1460,38 @@ class InteractiveTests(unittest.TestCase):
         self.assertEqual((report["mode"], report["serverUrl"]), ("server", "https://helen.example.com"))
         self.assertEqual([s["provider"] for s in report["seats"]], ["claude"])
 
+    def test_enter_keeps_the_server_url_given_on_the_command_line(self):
+        preset = "https://preset.example.com"
+        ask = scripted("", "2", "", "", "none", "y")
+        code, report = self.box.run("--server-url", preset, ask=ask)
+        self.assertEqual(code, 0, report)
+        self.assertEqual((report["mode"], report["serverUrl"]), ("server", preset))
+        self.assertIn(f"[{preset}]", ask.prompts[2])
+        ask = scripted("", "2", "https://typed.example.com", "", "none", "y")
+        code, report = self.box.run("--server-url", preset, ask=ask)
+        self.assertEqual((code, report["serverUrl"]), (0, "https://typed.example.com"), report)
+
+    def test_local_only_sets_a_command_line_server_url_aside(self):
+        code, report = self.box.run("--server-url", "https://preset.example.com",
+                                    ask=scripted("", "1", "", "none", "y"))
+        self.assertEqual(code, 0, report)
+        self.assertEqual((report["mode"], report["serverUrl"]), ("local-only", None))
+
+    def test_guided_setup_offers_the_pinned_org_pack(self):
+        data = make_zip({"org-pack.json": b'{"name": "Example Org"}'})
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        manifest["orgPack"] = {"required": True, "sourceUrl": "https://packs.example.com/org.zip",
+                               "sha256": sha256(data)}
+        self.box.write(self.box.install_root / "manifest.json", json.dumps(manifest))
+        opener = FakeOpener(data)
+        ask = scripted("", "1", "", "none", "y")
+        code, report = self.box.run(ask=ask, opener=opener)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(len(ask.prompts), 5)  # no digest prompt: manifest.json pins it
+        self.assertIn("[https://packs.example.com/org.zip]", ask.prompts[2])
+        self.assertEqual(opener.requested, ["https://packs.example.com/org.zip"])
+        self.assertEqual(report["orgPack"]["sha256"], sha256(data))
+
     def test_guided_setup_can_be_cancelled(self):
         before = self.box.tree()
         code, report = self.box.run(ask=scripted("", "1", "", "none", "n"))
@@ -1020,6 +1549,84 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual(report["error"]["code"], "usage")
         self.assertIn("--non-interactive", report["error"]["message"])
         self.assertFalse(self.box.install_root.exists())
+
+
+STUB_WIZARD = """import json, os, sys
+open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ran.flag"), "w").close()
+print(json.dumps({"argv": sys.argv[1:], "isolated": sys.flags.isolated}))
+sys.exit(7)
+"""
+
+
+class CmdLauncherTests(unittest.TestCase):
+    """Run-First-Run-Wizard.cmd for real through cmd.exe, in a folder whose name has a space."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="helen-cmd-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "Helen Suite Test"
+        self.wizard_dir = self.root / "wizard"
+        self.wizard_dir.mkdir(parents=True)
+        self.launcher = self.wizard_dir / CMD_FILE.name
+        self.launcher.write_bytes(CMD_FILE.read_bytes())
+        (self.wizard_dir / "first_run_wizard.py").write_text(STUB_WIZARD, encoding="utf-8")
+        self.flag = self.wizard_dir / "ran.flag"
+        # The base installation (not a virtual environment's redirector) holds a self-contained python.exe.
+        self.python_home = Path(sys.base_prefix).resolve()
+        # A real python is on PATH, so a fallback to it would be visible.
+        self.env = {"PATH": os.pathsep.join([str(self.python_home),
+                                             str(Path(os.environ.get("SYSTEMROOT", BS)) / "System32")])}
+        for key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP"):
+            if key in os.environ:
+                self.env[key] = os.environ[key]
+
+    def bundle_runtime(self) -> None:
+        """runtime\\python\\python.exe: a junction to the base installation running the tests."""
+        make_link(self.root / "runtime" / "python", self.python_home)
+        self.assertTrue((self.root / "runtime" / "python" / "python.exe").is_file())
+
+    def run_cmd(self, *args: str) -> subprocess.CompletedProcess:
+        inner = subprocess.list2cmdline([str(self.launcher), *args])
+        return subprocess.run(f'cmd.exe /d /s /c "{inner}"', env=self.env, capture_output=True, text=True,
+                              timeout=120, check=False)
+
+    def test_launcher_behaviour(self):
+        if os.name != "nt":
+            # cmd.exe exists only on Windows; elsewhere hold the launcher to the same contract by text.
+            self.assertIn('if not exist "%HELEN_PYTHON%" goto :no_python', CMD_FILE.read_text(encoding="ascii"))
+            self.assertNotIn("goto :fallback", CMD_FILE.read_text(encoding="ascii"))
+            return
+
+        # 1. The bundled runtime is missing: exit 1, a clear message, and no other python is run.
+        proc = self.run_cmd("--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("bundled Python runtime is missing", proc.stderr)
+        self.assertIn("No other Python is used", proc.stderr)
+        self.assertFalse(self.flag.exists())
+
+        # 2. With the runtime: isolated mode, the install root derived from the launcher's folder,
+        #    caller arguments passed through intact, and the wizard's exit code returned.
+        self.bundle_runtime()
+        proc = self.run_cmd("--json", "two words")
+        self.assertEqual(proc.returncode, 7, proc.stdout + proc.stderr)
+        seen = json.loads(proc.stdout)
+        self.assertEqual(seen["isolated"], 1)
+        self.assertEqual(seen["argv"], ["--install-root", str(self.root), "--json", "two words"])
+
+        # 3. An explicit --install-root from the caller comes last, so it wins.
+        other = str(self.root.parent / "Other Root")
+        proc = self.run_cmd("--install-root", other)
+        argv = json.loads(proc.stdout)["argv"]
+        self.assertEqual(argv, ["--install-root", str(self.root), "--install-root", other])
+        self.assertEqual(WIZ.build_parser().parse_args(argv).install_root, other)
+
+        # 4. The wizard file is missing: exit 1 without starting python.
+        (self.wizard_dir / "first_run_wizard.py").unlink()
+        self.flag.unlink()
+        proc = self.run_cmd()
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("first_run_wizard.py is missing", proc.stderr)
+        self.assertFalse(self.flag.exists())
 
 
 # ---------------------------------------------------------------------------
@@ -1083,6 +1690,19 @@ class StaticInstallerTests(unittest.TestCase):
         self.assertTrue(keys["UninstallFilesDir"].startswith("{app}"))
         self.assertNotRegex(keys["AppId"], r"[{}]|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}")
         self.assertEqual(self.manifest["runtime"]["windowsInstallRoot"], win("%LOCALAPPDATA%", "Helen"))
+        # No /ALLUSERS or command-line override to an administrator install.
+        self.assertNotIn("PrivilegesRequiredOverridesAllowed", keys)
+        self.assertNotIn("PrivilegesRequiredOverridesAllowed", self.iss)
+
+    def test_license_is_shown_and_is_mit(self):
+        license_file = self.setup_keys["LicenseFile"]
+        self.assertEqual(license_file, win("..", "..", "LICENSE"))
+        path = (ISS_FILE.parent / license_file.replace(BS, "/")).resolve()
+        self.assertEqual(path, support.REPO_ROOT / "LICENSE")
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("MIT License"))
+        self.assertIn("Permission is hereby granted, free of charge", text)
+        self.assertIn('THE SOFTWARE IS PROVIDED "AS IS"', text)
 
     def test_wave1_core_components_are_fixed_and_have_payloads(self):
         core = self.components["core"]
@@ -1154,27 +1774,114 @@ class StaticInstallerTests(unittest.TestCase):
         self.assertIn("skipifsilent", flags)
         self.assertNotIn("unchecked", flags)
         self.assertTrue(wizard[0]["Description"])
+        args = self.parse(WIZ.build_parser(), wizard[0]["Parameters"])
+        self.assertEqual(args.install_root, self.APP)
+        self.assertTrue(args.pause_on_exit)
+
+    APP = str(Path(tempfile.gettempdir()) / "Helen App")
+
+    def parse(self, parser, parameters: str, script: str | None = None):
+        """Parse an Inno Parameters value the way the program would see it, with {app} filled in."""
+        quoted = re.findall(r'"([^"]*)"|(\S+)', parameters)
+        argv = [(a or b).replace("{app}", self.APP) for a, b in quoted]
+        if script is not None:
+            self.assertEqual(argv[:3], ["-I", "-B", self.APP + BS + script])
+            argv = argv[3:]
+        return parser.parse_args(argv)
+
+    def test_start_menu_shortcut_passes_the_install_root(self):
+        icons = [iss_params(line) for line in self.sections["icons"]]
+        wizard = [i for i in icons if i["Filename"] == win("{app}", "wizard", "Run-First-Run-Wizard.cmd")]
+        self.assertEqual(len(wizard), 1)
+        args = self.parse(WIZ.build_parser(), wizard[0]["Parameters"])
+        self.assertEqual(args.install_root, self.APP)
+
+    def test_bundled_modules_are_registered_with_the_module_manager(self):
+        runs = [iss_params(line) for line in self.sections["run"]]
+        python = win("{app}", "runtime", "python", "python.exe")
+        register = [r for r in runs if r["Filename"] == python]
+        modules = self.manifest["wave2OptionalModules"]
+        self.assertEqual(len(register), len(modules))
+        wizard_index = next(i for i, r in enumerate(runs) if r["Filename"].endswith("Run-First-Run-Wizard.cmd"))
+        self.assertTrue(all(runs.index(r) < wizard_index for r in register))
+        for module, run in zip(modules, register):
+            with self.subTest(module["id"]):
+                args = self.parse(MM.build_parser(), run["Parameters"], script=win("wizard", "module_manager.py"))
+                self.assertEqual((args.command, args.module, args.install_root),
+                                 ("register-bundled", module["id"], self.APP))
+                self.assertEqual(run["Components"], self.file_for(win("{app}", "modules", module["id"]))["Components"])
+                flags = run["Flags"].split()
+                self.assertIn("waituntilterminated", flags)
+                self.assertIn("runhidden", flags)
+                self.assertNotIn("postinstall", flags)
+                self.assertNotIn("shellexec", flags)
+
+    def test_every_program_the_installer_runs_is_one_it_installs(self):
+        """[Run], [UninstallRun] and [Icons] may start only files that [Files] installs, and the
+        bundled runtime must be one build_release.py requires in the staged payload."""
+        installed = set()
+        for entry in self.files:
+            source = entry["Source"]
+            if source.endswith(BS + "*"):
+                installed.add(entry["DestDir"] + BS)  # a staged folder: anything below it
+            else:
+                installed.add(entry["DestDir"] + BS + entry.get("DestName", source.rsplit(BS, 1)[-1]))
+        launched = []
+        for section in ("run", "uninstallrun", "icons"):
+            for line in self.sections[section]:
+                params = iss_params(line)
+                if params["Filename"].startswith("{app}"):
+                    launched.append(params["Filename"])
+                for script in re.findall(r'""(\{app\}[^"]+\.py)""', line):
+                    launched.append(script)
+        self.assertTrue(launched)
+        for path in launched:
+            with self.subTest(path):
+                self.assertTrue(path in installed or any(path.startswith(d) for d in installed if d.endswith(BS)),
+                                path)
+        self.assertIn("runtime/python/python.exe", support.build_release().REQUIRED_STAGE_FILES)
 
     def test_uninstall_removes_runtime_and_keeps_user_data_unless_confirmed(self):
-        names = {iss_params(line)["Name"] for line in self.sections["uninstalldelete"]}
+        entries = [iss_params(line) for line in self.sections["uninstalldelete"]]
+        names = {e["Name"] for e in entries}
         state = win("{app}", "State")
         self.assertFalse([n for n in names if n.startswith(state)])
         for folder in ("runtime", "launcher", "ui", "operating-layer", "mnemonic-vault", "gut-layer", "wizard",
                        "modules", "logs", "cache"):
             self.assertIn(win("{app}", folder), names)
+        # Nothing is deleted recursively by name: user files in logs, cache or modules are not swept.
+        self.assertEqual({e["Type"] for e in entries}, {"dirifempty"})
+        self.assertNotIn("filesandordirs", self.iss)
         dirs = {p["Name"]: p for p in map(iss_params, self.sections["dirs"])}
         self.assertIn("uninsneveruninstall", dirs[state]["Flags"].split())
         code = "\n".join(self.sections["code"])
         for token in ("usUninstall", "usPostUninstall", "UninstallSilent", "MB_DEFBUTTON2", "IDYES",
-                      "/PURGEUSERDATA", "DelTree", "{app}" + BS + "State"):
+                      "/PURGEUSERDATA", "DelTree", "{app}" + BS + "State", "'.helen-owned'", "IsReparsePoint",
+                      "ssInstall", "ssPostInstall", "FolderForeign"):
             self.assertIn(token, code)
-        unwire = [iss_params(line) for line in self.sections["uninstallrun"]]
-        self.assertEqual(len(unwire), 1)
-        self.assertEqual(unwire[0]["Filename"], win("{app}", "wizard", "Run-First-Run-Wizard.cmd"))
-        self.assertTrue(unwire[0]["RunOnceId"])
-        params = unwire[0]["Parameters"].replace('"{app}"', "APP").split()
-        args = WIZ.build_parser().parse_args([p if p != "APP" else str(Path(tempfile.gettempdir())) for p in params])
+        for folder in ("runtime", "launcher", "ui", "operating-layer", "mnemonic-vault", "gut-layer", "wizard",
+                       "logs", "cache"):
+            self.assertIn(f"'{folder}'", code)
+        self.assertNotIn("'modules'", code)
+        self.assertNotIn("'State'", code)
+
+    def test_uninstall_runs_unwire_and_module_cleanup_before_removing_files(self):
+        runs = [iss_params(line) for line in self.sections["uninstallrun"]]
+        self.assertEqual(len(runs), 2)
+        unwire, remove_all = runs
+        self.assertEqual(unwire["Filename"], win("{app}", "wizard", "Run-First-Run-Wizard.cmd"))
+        args = self.parse(WIZ.build_parser(), unwire["Parameters"])
         self.assertTrue(args.unwire and args.non_interactive)
+        self.assertEqual(args.install_root, self.APP)
+        self.assertEqual(remove_all["Filename"], win("{app}", "runtime", "python", "python.exe"))
+        args = self.parse(MM.build_parser(), remove_all["Parameters"], script=win("wizard", "module_manager.py"))
+        self.assertEqual((args.command, args.install_root, args.module), ("remove-all", self.APP, None))
+        self.assertEqual(len({r["RunOnceId"] for r in runs}), 2)
+        for run in runs:
+            flags = run["Flags"].split()
+            self.assertIn("waituntilterminated", flags)
+            self.assertIn("runhidden", flags)
+            self.assertNotIn("nowait", flags)
 
     def test_local_sources_exist(self):
         define = re.search(r'#define ManifestFile "([^"]+)"', self.iss)
@@ -1196,8 +1903,12 @@ class StaticInstallerTests(unittest.TestCase):
         self.assertTrue(any(line.lower().startswith("setlocal") for line in lines))
         self.assertIn('set "HELEN_WIZARD=%~dp0first_run_wizard.py"', lines)
         self.assertIn('set "HELEN_PYTHON=' + win("%~dp0..", "runtime", "python", "python.exe") + '"', lines)
-        self.assertIn('"%HELEN_PYTHON%" -I -B "%HELEN_WIZARD%" %*', lines)
-        self.assertIn('python -I -B "%HELEN_WIZARD%" %*', lines)
+        self.assertIn('for %%I in ("%~dp0..") do set "HELEN_ROOT=%%~fI"', lines)
+        self.assertIn('"%HELEN_PYTHON%" -I -B "%HELEN_WIZARD%" --install-root "%HELEN_ROOT%" %*', lines)
+        # Only the bundled runtime: no fallback to whatever python is on PATH.
+        code_lines = [line.lower() for line in lines if line and not line.lower().startswith("rem ")]
+        self.assertFalse([line for line in code_lines if re.match(r"(python|py|where)\b", line)], code_lines)
+        self.assertEqual(sum(" -i -b " in line for line in code_lines), 1)
         self.assertIn("endlocal & exit /b %ERRORLEVEL%", lines)
         targets = set(re.findall(r"goto\s+:(\w+)", self.cmd, re.IGNORECASE))
         labels = set(re.findall(r"^:(\w+)", self.cmd, re.MULTILINE))

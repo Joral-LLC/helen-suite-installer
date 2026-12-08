@@ -11,20 +11,34 @@ Standard library only. Runs under the embedded runtime in isolated mode:
 Steps:
   1. Choose the install root (default %LOCALAPPDATA%\Helen) and initialise <root>\State with
      MnemonicVault and GutLayer settings for Local-Only mode (no server) or Server mode (https only).
-  2. Optionally load an Org Pack (https URL or local .zip/.json). Its SHA-256 is checked before
-     any byte of it is parsed or extracted; zip entries that would land outside the target folder
-     are refused.
+     No folder or file from the install root down to a State or Org Pack target may be a symbolic
+     link, junction or other reparse point.
+  2. Optionally load an Org Pack (https URL or local .zip/.json). The orgPack block of
+     <root>\manifest.json is the release's policy: "required" makes a pack mandatory, and a pinned
+     "sourceUrl" or "sha256" is used as the default and must match what the user passes. The
+     pack's SHA-256 (upper- or lower-case hex) is checked before any byte of it is parsed or
+     extracted. A download that is redirected to another host or away from https is refused, and
+     a local pack on a network share (a UNC path, a mapped network drive or a link to one) is
+     refused before it is opened. Zip entries that would land outside the target folder, and
+     entries that fail their CRC check, are refused.
   3. Detect the Claude Code, Codex and Gemini CLIs, print the vendors' official install steps for
      missing ones, and merge the helen, mnemonic-vault and gut-layer MCP server entries into each
-     selected seat config. Other servers and settings are kept exactly as they were.
+     selected seat config. Other servers and settings are kept exactly as they were, numbers
+     included (a JSON number is written back with its original digits). An entry counts as this
+     install's own only when it carries the HELEN_WIRED_BY marker and its program, script and
+     HELEN_HOME paths match this install root exactly.
 
 The wizard never bundles, downloads or runs vendor CLIs and never reads or stores API keys,
 OAuth tokens or passwords; users sign in to their own vendor accounts. Every write is planned
 and validated first. Existing files are copied to <file>.bak-<UTC stamp> before an atomic
-replace, and a failure part-way through rolls back every change made in the same run. A virus
-scanner or the search indexer can hold a file that was just written for a moment; Windows then
-refuses the rename or delete with "access denied" or "sharing violation", so those two errors
-are retried briefly. Every other error stops the run at once.
+replace; the backup and the replacement keep the original file's access rules (the Windows DACL,
+or the POSIX mode bits). A failure part-way through rolls back every change made in the same run,
+except a file another program changed after the wizard wrote it: that file is left as it is and
+named in the error. --unwire handles each AI seat on its own, so one malformed seat config does
+not stop the others from being cleaned. A virus scanner or the search indexer can hold a file
+that was just written for a moment; Windows then refuses the rename or delete with "access
+denied" or "sharing violation", so those two errors are retried briefly. Every other error stops
+the run at once.
 
 Exit codes (the same convention as module_manager.py and the tools/ checkers):
   0  success
@@ -56,10 +70,15 @@ import tomllib
 import urllib.error
 import urllib.request
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
 
 TOOL = "helen-first-run-wizard"
 VERSION = "0.1.0"
@@ -78,11 +97,14 @@ _sleep = time.sleep
 
 MODES = ("local-only", "server")
 STATE_DIRNAME = "State"
+MANIFEST_FILENAME = "manifest.json"
 CONFIG_SCHEMA = "helen.desktop.config/1"
-SHA256_RE = re.compile(r"[0-9a-f]{64}")
+SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")  # either case; stored and compared in lower case
+MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ORG_PACK_BYTES = 64 * 1024 * 1024
 MAX_ORG_PACK_UNPACKED_BYTES = 256 * 1024 * 1024
 MAX_ORG_PACK_ENTRIES = 5000
+MAX_LINK_HOPS = 8
 DOWNLOAD_TIMEOUT_SECONDS = 60
 ORG_PACK_MANIFEST = "org-pack.json"
 
@@ -94,6 +116,13 @@ MCP_ENTRYPOINTS = {
     "mnemonic-vault": ("mnemonic-vault", "mcp_server.py"),
     "gut-layer": ("gut-layer", "mcp_server.py"),
 }
+# Written into the env of every MCP entry this wizard creates. Together with exact path matches it
+# marks the entry as this install's own (see owned_by_install).
+OWNER_ENV_KEY = "HELEN_WIRED_BY"
+OWNER_ENV_VALUE = TOOL
+
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_DRIVE_REMOTE = 4  # GetDriveTypeW: a mapped network drive
 
 _WINDOWS_RESERVED_NAMES = frozenset(
     {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
@@ -145,6 +174,10 @@ class SeatConfigError(RefusedError):
 
 class CancelledError(RefusedError):
     code = "cancelled"
+
+
+class UnsafePathError(RefusedError):
+    code = "unsafe-path"
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +297,40 @@ def _within(child: str, root: str) -> bool:
         return False
 
 
+def _same_path(a: Any, b: str | os.PathLike[str]) -> bool:
+    if not isinstance(a, str) or not a or "\x00" in a:
+        return False
+    try:
+        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(os.fspath(b)))
+    except ValueError:
+        return False
+
+
+def _is_link(path: Path) -> bool:
+    """True for symbolic links and for Windows junctions or other reparse points."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def check_confined(root: Path, target: Path) -> None:
+    """Refuse when the install root, or any existing folder or file between it and target, is a
+    symbolic link, junction or other reparse point. Nothing below a missing folder can exist yet."""
+    if not _within(str(target), str(root)):
+        raise UnsafePathError(f"{target} is outside the install folder {root}; refused")
+    probe = root
+    for part in (None, *target.relative_to(root).parts):
+        if part is not None:
+            probe = probe / part
+        if _is_link(probe):
+            raise UnsafePathError(f"{probe} is a symbolic link or junction; Helen never writes through one under "
+                                  f"{root}. Nothing was changed")
+        if not os.path.lexists(probe):
+            return
+
+
 # ---------------------------------------------------------------------------
 # CLI detection (presence only; vendor programs are never executed)
 # ---------------------------------------------------------------------------
@@ -348,23 +415,24 @@ def validate_server_url(raw: str | None, allow_insecure_local: bool = False) -> 
     text = (raw or "").strip()
     if not text:
         raise InsecureUrlError("server mode needs a server URL (https://...)")
-    if any(ch.isspace() or ord(ch) < 0x20 for ch in text):
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         raise InsecureUrlError("server URL contains spaces or control characters")
-    parts = urlsplit(text)
+    try:
+        # urlsplit refuses a malformed bracketed host such as https://[::1 or https://[name]/.
+        parts = urlsplit(text)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise InsecureUrlError(f"server URL is not a valid URL ({exc})") from exc
     scheme = parts.scheme.lower()
     if scheme not in ("https", "http"):
         raise InsecureUrlError("server URL must start with https://")
     if "@" in parts.netloc:
         raise InsecureUrlError("server URL must not contain a user name or password")
-    host = parts.hostname
     if not host:
         raise InsecureUrlError("server URL has no host name")
     if parts.query or parts.fragment:
         raise InsecureUrlError("server URL must not carry a query string or fragment; tokens are never stored")
-    try:
-        port = parts.port
-    except ValueError as exc:
-        raise InsecureUrlError("server URL has an invalid port") from exc
     if scheme == "http":
         if not allow_insecure_local:
             raise InsecureUrlError("http:// is refused; use https:// (--allow-insecure-local permits http only for a "
@@ -394,26 +462,79 @@ def _reject_constant(name: str) -> Any:
     raise ValueError(f"non-standard JSON value {name}")
 
 
-def _finite_float(text: str) -> float:
+@dataclass(frozen=True)
+class JsonNumber:
+    """A JSON number with a fraction or an exponent, kept as the text it was written with.
+
+    float() would turn 0.10000000000000000555 into 0.1 and 1.0E2 into 100.0, so a seat config the
+    wizard rewrites would change numbers it never meant to touch. Two JsonNumbers are equal when
+    their text is equal."""
+
+    text: str
+
+
+def _json_number(text: str) -> JsonNumber:
     value = float(text)
     if math.isinf(value) or math.isnan(value):
         raise ValueError(f"number out of range: {text}")
-    return value
+    return JsonNumber(text)
 
 
 def parse_json_object(data: bytes, label: str, error: type[WizardError] = SeatConfigError) -> dict[str, Any]:
     try:
         value = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_keys,
-                           parse_constant=_reject_constant, parse_float=_finite_float)
-    except (UnicodeDecodeError, ValueError) as exc:
+                           parse_constant=_reject_constant, parse_float=_json_number)
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise error(f"{label} is not valid JSON ({exc}); nothing was changed") from exc
     if not isinstance(value, dict):
         raise error(f"{label} must contain a JSON object; nothing was changed")
     return value
 
 
+def _encode_json(value: Any, level: int, out: list[str]) -> None:
+    """Same layout as json.dumps(indent=2, ensure_ascii=False), plus JsonNumber written verbatim."""
+    if isinstance(value, JsonNumber):
+        out.append(value.text)
+    elif value is None:
+        out.append("null")
+    elif value is True:
+        out.append("true")
+    elif value is False:
+        out.append("false")
+    elif isinstance(value, str):
+        out.append(json.dumps(value, ensure_ascii=False))
+    elif isinstance(value, int):
+        out.append(int.__repr__(value))
+    elif isinstance(value, float):
+        if math.isinf(value) or math.isnan(value):
+            raise SeatConfigError(f"cannot write the number {value!r} as JSON")
+        out.append(float.__repr__(value))
+    elif isinstance(value, (dict, list, tuple)):
+        if not value:
+            out.append("{}" if isinstance(value, dict) else "[]")
+            return
+        inner = "\n" + "  " * (level + 1)
+        out.append("{" if isinstance(value, dict) else "[")
+        items = value.items() if isinstance(value, dict) else enumerate(value)
+        for index, (key, item) in enumerate(items):
+            out.append(("," if index else "") + inner)
+            if isinstance(value, dict):
+                if not isinstance(key, str):
+                    raise SeatConfigError(f"cannot write the JSON key {key!r}")
+                out.append(json.dumps(key, ensure_ascii=False) + ": ")
+            _encode_json(item, level + 1, out)
+        out.append("\n" + "  " * level + ("}" if isinstance(value, dict) else "]"))
+    else:
+        raise SeatConfigError(f"cannot write {type(value).__name__} values as JSON")
+
+
 def json_bytes(value: Any, bom: bool = False) -> bytes:
-    text = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+    out: list[str] = []
+    try:
+        _encode_json(value, 0, out)
+    except RecursionError as exc:
+        raise SeatConfigError("the JSON is nested too deeply to rewrite safely; nothing was changed") from exc
+    text = "".join(out) + "\n"
     return (codecs.BOM_UTF8 if bom else b"") + text.encode("utf-8")
 
 
@@ -446,17 +567,131 @@ class OrgPack:
         return value
 
 
+def _url_origin(url: str) -> tuple[str, str, int]:
+    """(scheme, host, port) of an absolute URL; raises ValueError for a malformed one."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    port = parts.port
+    host = (parts.hostname or "").lower()
+    return scheme, host, port if port is not None else (443 if scheme == "https" else 80)
+
+
 class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to https on the same host and port. Anything else would make the
+    workstation contact a host nobody pinned before the pack's digest is even checked."""
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlsplit(newurl).scheme.lower() != "https":
+        try:
+            new_scheme, new_host, new_port = _url_origin(newurl)
+            _, old_host, old_port = _url_origin(req.full_url)
+        except ValueError as exc:
+            raise OrgPackError(f"Org Pack download was redirected to a malformed URL ({exc}); refused") from exc
+        if new_scheme != "https":
             raise OrgPackError("Org Pack download was redirected away from https://; refused")
+        if "@" in urlsplit(newurl).netloc:
+            raise OrgPackError("Org Pack download was redirected to a URL with a user name or password; refused")
+        if (new_host, new_port) != (old_host, old_port):
+            raise OrgPackError(f"Org Pack download was redirected from {old_host} to another host ({new_host}); "
+                               "refused. Pin the final download URL instead")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def validate_sha256(value: str | None) -> str:
+    """64 hexadecimal characters in either case; returned in lower case."""
     if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
-        raise OrgPackError("--org-pack-sha256 must be exactly 64 lower-case hexadecimal characters")
-    return value
+        raise OrgPackError("--org-pack-sha256 must be exactly 64 hexadecimal characters")
+    return value.lower()
+
+
+def canonical_https_url(text: str, label: str = "Org Pack URL") -> str:
+    """Check an https URL (host, no user name or password, valid port, no spaces) and return it
+    with the scheme and host in lower case and the default port dropped, for comparison."""
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise OrgPackError(f"{label} must not contain spaces or control characters")
+    try:
+        parts = urlsplit(text)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise OrgPackError(f"{label} is not a valid URL ({exc})") from exc
+    if parts.scheme.lower() != "https":
+        raise OrgPackError(f"{label} must use https:// (pass a local pack as a file path, not a file:// URL)")
+    if "@" in parts.netloc or not host:
+        raise OrgPackError(f"{label} must name a host and must not contain a user name or password")
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and port != 443:
+        netloc += f":{port}"
+    query = f"?{parts.query}" if parts.query else ""
+    return f"https://{netloc}{parts.path or '/'}{query}"
+
+
+def _is_remote_text(text: str) -> bool:
+    """True for a UNC path (two leading slashes or backslashes), an extended-length UNC path and
+    every device-namespace path. An extended-length path to a drive letter is local."""
+    s = text.replace("/", "\\")
+    if s.startswith(("\\\\?\\", "\\\\.\\")):
+        rest = s[4:]
+        return not (s[2] == "?" and len(rest) >= 3 and rest[1] == ":" and rest[2] == "\\")
+    return s.startswith("\\\\")
+
+
+def _drive_is_remote(path: str) -> bool:
+    """True when path is on a mapped network drive (Windows only; asks no server)."""
+    if os.name != "nt":
+        return False
+    drive = os.path.splitdrive(path)[0]
+    if drive.startswith("\\\\?\\"):
+        drive = drive[4:]
+    if len(drive) != 2 or drive[1] != ":":
+        return False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetDriveTypeW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetDriveTypeW.restype = wintypes.UINT
+    return kernel32.GetDriveTypeW(drive + "\\") == _DRIVE_REMOTE
+
+
+def _is_link_path(path: Path) -> bool:
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def _read_link(path: Path) -> str:
+    return os.readlink(path)
+
+
+def check_local_pack_path(text: str, hops: int = 0) -> Path:
+    """Refuse a local pack path that reaches a network share, before anything there is opened.
+
+    The raw text must not be a UNC or device path, its drive must not be a mapped network drive,
+    and every folder on the way is examined without following links: a link or junction is read
+    (os.readlink, which contacts no server) and its target is checked the same way."""
+    if hops > MAX_LINK_HOPS:
+        raise OrgPackError("Org Pack file path goes through too many links; refused")
+    if _is_remote_text(text):
+        raise OrgPackError("Org Pack file must be on a local disk; network (UNC) and device paths are refused. "
+                           "Copy the pack to a local folder first")
+    path = Path(os.path.abspath(text))
+    if _drive_is_remote(str(path)):
+        raise OrgPackError(f"Org Pack file {path} is on a mapped network drive; copy it to a local folder first")
+    probe = Path(path.anchor)
+    parts = path.parts[1:]
+    for index, part in enumerate(parts):
+        probe = probe / part
+        try:
+            os.lstat(probe)
+        except FileNotFoundError:
+            return path
+        except OSError as exc:
+            raise IOFailure(f"cannot read Org Pack path {probe}: {exc.strerror or exc}") from exc
+        if _is_link_path(probe):
+            try:
+                target = _read_link(probe)
+            except OSError as exc:
+                raise OrgPackError(f"Org Pack path {probe} is a link Helen cannot read; refused") from exc
+            if not _is_remote_text(target) and not os.path.isabs(target):
+                target = os.path.join(str(probe.parent), target)
+            check_local_pack_path(os.path.join(target, *parts[index + 1:]), hops + 1)
+            return path
+    return path
 
 
 def _download(url: str, opener: Any = None) -> bytes:
@@ -482,26 +717,16 @@ def read_org_pack_source(source: str, opener: Any = None) -> tuple[bytes, str, s
     if "://" in text:
         # Same contract as tools/validate_manifest.py for orgPack.sourceUrl: https only, a host
         # name, no user name or password, a valid port. A local pack is a file path, never file://.
-        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
-            raise OrgPackError("Org Pack URL must not contain spaces or control characters")
-        try:
-            parts = urlsplit(text)
-            _ = parts.port  # raises ValueError for a malformed port
-        except ValueError as exc:
-            raise OrgPackError("Org Pack URL is not a valid URL") from exc
-        if parts.scheme.lower() != "https":
-            raise OrgPackError("Org Pack URL must use https:// (pass a local pack as a file path, not a file:// URL)")
-        if "@" in parts.netloc or not parts.hostname:
-            raise OrgPackError("Org Pack URL must name a host and must not contain a user name or password")
+        canonical_https_url(text)
         data = _download(text, opener)
-        suffix = PurePosixPath(parts.path).suffix.lower()
+        suffix = PurePosixPath(urlsplit(text).path).suffix.lower()
         if suffix in (".zip", ".json"):
             return data, suffix[1:], "url"
         return data, "zip" if data.startswith(b"PK\x03\x04") else "json", "url"
-    path = Path(text)
-    suffix = path.suffix.lower()
+    suffix = Path(text).suffix.lower()
     if suffix not in (".zip", ".json"):
         raise OrgPackError("Org Pack file must be a .zip or .json file")
+    path = check_local_pack_path(text)  # before the first access to the file itself
     try:
         if not path.is_file():
             raise IOFailure(f"Org Pack file not found: {path}")
@@ -572,15 +797,39 @@ def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]]
             raise OrgPackError("Org Pack zip uses one name for both a file and a folder; refused")
         manifest = None
         for info, rel in members:
-            if rel.casefold() == ORG_PACK_MANIFEST and not info.is_dir():
-                if info.file_size > MAX_ORG_PACK_BYTES:
-                    raise OrgPackError("Org Pack manifest is too large")
-                try:
-                    raw = archive.read(info)
-                except (zipfile.BadZipFile, OSError, ValueError) as exc:
-                    raise OrgPackError(f"Org Pack manifest cannot be read ({exc})") from exc
+            if info.is_dir():
+                continue
+            # Every member is read once here (CRC and declared size checked) so a corrupt or
+            # unsupported member stops the run before a single file is written.
+            raw = _read_member(archive, info)
+            if rel.casefold() == ORG_PACK_MANIFEST:
                 manifest = parse_json_object(raw, "Org Pack " + ORG_PACK_MANIFEST, OrgPackError)
     return members, manifest
+
+
+_ZIP_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError, RuntimeError,
+                    NotImplementedError)
+
+
+def _read_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    """Read one member completely, refusing more bytes than declared, fewer, or a bad CRC."""
+    chunks: list[bytes] = []
+    remaining = info.file_size
+    try:
+        with archive.open(info) as source:
+            while chunk := source.read(min(1 << 20, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise OrgPackError(f"Org Pack zip entry is larger than declared: {info.filename!r}")
+                chunks.append(chunk)
+    except OrgPackError:
+        raise
+    except _ZIP_READ_ERRORS as exc:
+        raise OrgPackError(f"Org Pack zip entry {info.filename!r} is corrupt or cannot be unpacked ({exc}); "
+                           "refused") from exc
+    if remaining:
+        raise OrgPackError(f"Org Pack zip entry is shorter than declared: {info.filename!r}")
+    return b"".join(chunks)
 
 
 def load_org_pack(source: str, expected_sha256: str | None, opener: Any = None) -> OrgPack:
@@ -600,6 +849,87 @@ def load_org_pack(source: str, expected_sha256: str | None, opener: Any = None) 
 
 def org_pack_dir(state_dir: Path, pack: OrgPack) -> Path:
     return state_dir / "org-pack" / pack.sha256[:16]
+
+
+@dataclass(frozen=True)
+class OrgPackPolicy:
+    """The orgPack block of the release manifest.json that the installer put in the install root."""
+
+    required: bool = False
+    source_url: str | None = None
+    sha256: str | None = None
+
+
+def load_org_pack_policy(install_root: Path) -> OrgPackPolicy:
+    """Read the release policy. No manifest.json means no policy (a developer checkout); a
+    manifest that is present but unreadable, oversized, a link or malformed is refused."""
+    path = install_root / MANIFEST_FILENAME
+    label = f"release manifest {path}"
+    check_confined(install_root, path)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return OrgPackPolicy()
+    except OSError as exc:
+        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise OrgPackError(f"{label} is not a regular file; refused")
+    if info.st_size > MAX_MANIFEST_BYTES:
+        raise OrgPackError(f"{label} is larger than {MAX_MANIFEST_BYTES} bytes; refused")
+    raw = read_bytes_or_none(path)
+    if raw is None:
+        return OrgPackPolicy()
+    block = parse_json_object(raw, label, OrgPackError).get("orgPack")
+    if block is None:
+        return OrgPackPolicy()
+    if not isinstance(block, dict):
+        raise OrgPackError(f"{label}: orgPack must be an object; refused")
+    required = block.get("required", False)
+    if not isinstance(required, bool):
+        raise OrgPackError(f"{label}: orgPack.required must be true or false; refused")
+    url = block.get("sourceUrl")
+    if url is not None:
+        if not isinstance(url, str):
+            raise OrgPackError(f"{label}: orgPack.sourceUrl must be a string or null; refused")
+        canonical_https_url(url, f"{label}: orgPack.sourceUrl")
+    sha = block.get("sha256")
+    if sha is not None:
+        if not isinstance(sha, str) or not SHA256_RE.fullmatch(sha):
+            raise OrgPackError(f"{label}: orgPack.sha256 must be 64 hexadecimal characters or null; refused")
+        sha = sha.lower()
+    return OrgPackPolicy(required, url, sha)
+
+
+def resolve_org_pack(policy: OrgPackPolicy, source: str | None,
+                     sha256: str | None) -> tuple[str | None, str | None]:
+    """Apply the release policy to what the user passed and return the (source, digest) to load.
+
+    A pinned URL or digest is the default and must match what the user passes. Under a pinned
+    URL a local copy is accepted only when the digest is pinned too, so it holds the same bytes."""
+    source = (source or "").strip() or None
+    sha256 = sha256 or None  # never trimmed: a digest must be given exactly
+    if source is None:
+        source = policy.source_url
+        if source is None:
+            if policy.required:
+                raise OrgPackError("this Helen release requires an Org Pack; pass --org-pack and --org-pack-sha256 "
+                                   "from your administrator")
+            if sha256:
+                raise UsageError("--org-pack-sha256 was given without --org-pack")
+            return None, None
+    if policy.sha256 is not None:
+        if sha256 is not None and validate_sha256(sha256) != policy.sha256:
+            raise OrgPackError("--org-pack-sha256 differs from the SHA-256 pinned in manifest.json; refused")
+        sha256 = policy.sha256
+    if policy.source_url is not None:
+        if "://" in source:
+            pinned = canonical_https_url(policy.source_url, "pinned Org Pack URL")
+            if canonical_https_url(source) != pinned:
+                raise OrgPackError(f"Org Pack URL differs from the one pinned in manifest.json ({pinned}); refused")
+        elif policy.sha256 is None:
+            raise OrgPackError("this release pins the Org Pack URL; a local copy is accepted only when manifest.json "
+                               "also pins its SHA-256")
+    return source, sha256
 
 
 # ---------------------------------------------------------------------------
@@ -646,16 +976,70 @@ def replace_path(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> No
     retry_transient(os.replace, src, dst)
 
 
+_DACL_SECURITY_INFORMATION = 0x00000004
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000
+_SE_DACL_PROTECTED = 0x1000
+_advapi32_lib: Any = None
+
+
+def _advapi32() -> Any:
+    global _advapi32_lib
+    if _advapi32_lib is None:
+        lib = ctypes.WinDLL("advapi32", use_last_error=True)
+        lib.GetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+        lib.GetFileSecurityW.restype = wintypes.BOOL
+        lib.SetFileSecurityW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+        lib.SetFileSecurityW.restype = wintypes.BOOL
+        lib.GetSecurityDescriptorControl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.WORD),
+                                                     ctypes.POINTER(wintypes.DWORD)]
+        lib.GetSecurityDescriptorControl.restype = wintypes.BOOL
+        _advapi32_lib = lib
+    return _advapi32_lib
+
+
+def _win_error(what: str, path: Any) -> OSError:
+    code = ctypes.get_last_error()
+    return OSError(None, f"{what} failed ({ctypes.FormatError(code).strip()})", str(path), code)
+
+
+def copy_access_rules(src: Path, dst: str | os.PathLike[str]) -> None:
+    """Give dst the access rules of src: the whole Windows DACL (protected or inheriting, exactly
+    as src has it), or the POSIX mode bits. A file the user locked down stays locked down after
+    the wizard rewrites it, and its backup is no more open than the original."""
+    if os.name != "nt":
+        shutil.copymode(src, dst)
+        return
+    lib = _advapi32()
+    needed = wintypes.DWORD(0)
+    lib.GetFileSecurityW(str(src), _DACL_SECURITY_INFORMATION, None, 0, ctypes.byref(needed))
+    if not needed.value:
+        raise _win_error("reading the access rules", src)
+    descriptor = ctypes.create_string_buffer(needed.value)
+    if not lib.GetFileSecurityW(str(src), _DACL_SECURITY_INFORMATION, descriptor, needed, ctypes.byref(needed)):
+        raise _win_error("reading the access rules", src)
+    control = wintypes.WORD(0)
+    revision = wintypes.DWORD(0)
+    if not lib.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+        raise _win_error("reading the access rules", src)
+    flags = _DACL_SECURITY_INFORMATION | (_PROTECTED_DACL_SECURITY_INFORMATION if control.value & _SE_DACL_PROTECTED
+                                          else _UNPROTECTED_DACL_SECURITY_INFORMATION)
+    if not lib.SetFileSecurityW(os.fspath(dst), flags, descriptor):
+        raise _win_error("copying the access rules", dst)
+
+
 def atomic_write(path: Path, data: bytes) -> None:
-    """Write next to the target, flush to disk, then replace in one step."""
+    """Write next to the target, flush to disk, copy the target's access rules, then replace in
+    one step."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".helen-tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if os.name != "nt" and path.exists():  # keep POSIX permission bits; Windows ACLs are inherited
-            shutil.copymode(path, tmp)
+        if path.exists():
+            copy_access_rules(path, tmp)
         replace_path(tmp, path)
     except BaseException:
         try:
@@ -674,10 +1058,16 @@ def write_backup(path: Path, data: bytes, stamp: str) -> Path:
             fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         except FileExistsError:
             continue
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if os.name == "nt":  # POSIX keeps 0600, which is never more open than the original
+                copy_access_rules(path, candidate)
+        except BaseException:
+            _unlink_quiet(candidate)
+            raise
         return candidate
     raise SeatConfigError(f"cannot choose a free backup name for {path}")
 
@@ -710,8 +1100,26 @@ class PlannedWrite:
         return "unchanged" if self.original == self.new else "updated"
 
 
+def _restore_if_ours(path: Path, written: bytes, original: bytes | None) -> None:
+    """Undo one write, but only while the file still holds exactly what the wizard wrote.
+
+    The bytes are compared (not a timestamp, which a copy or a coarse file system can keep), so an
+    edit another program made since the write is never overwritten or deleted."""
+    current = read_bytes_or_none(path)
+    if current is None and original is None:
+        return
+    if current is None or hashlib.sha256(current).digest() != hashlib.sha256(written).digest():
+        raise SeatConfigError(f"{path} was changed by another program after the wizard wrote it; it was left "
+                              "as it is")
+    if original is None:
+        _unlink_quiet(path)
+    else:
+        atomic_write(path, original)
+
+
 class Transaction:
-    """Applies planned writes in order; rollback() undoes every change it made."""
+    """Applies planned writes in order; rollback() undoes every change it made, except a file that
+    another program changed in the meantime, which it leaves alone and reports."""
 
     def __init__(self, stamp: str) -> None:
         self.stamp = stamp
@@ -740,10 +1148,7 @@ class Transaction:
         if planned.original is not None:
             self.backups[planned.path] = write_backup(planned.path, planned.original, self.stamp)
         atomic_write(planned.path, planned.new)
-        if planned.original is None:
-            self._undo.append(lambda p=planned.path: _unlink_quiet(p))
-        else:
-            self._undo.append(lambda p=planned.path, data=planned.original: atomic_write(p, data))
+        self._undo.append(lambda p=planned.path, new=planned.new, old=planned.original: _restore_if_ours(p, new, old))
 
     def swap_in_dir(self, staging: Path, final: Path) -> None:
         old = None
@@ -771,7 +1176,7 @@ class Transaction:
         for undo in reversed(self._undo):
             try:
                 undo()
-            except OSError as exc:
+            except (OSError, WizardError) as exc:
                 problems.append(str(exc))
         self._undo.clear()
         self._on_commit.clear()
@@ -804,17 +1209,12 @@ def extract_org_pack(pack: OrgPack, state_dir: Path, txn: Transaction) -> Path:
                         target.mkdir(parents=True, exist_ok=True)
                         continue
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    remaining = info.file_size
-                    with archive.open(info) as src, open(target, "xb") as dst:
-                        while True:
-                            chunk = src.read(min(1 << 20, remaining + 1))
-                            if not chunk:
-                                break
-                            remaining -= len(chunk)
-                            if remaining < 0:
-                                raise OrgPackError(f"Org Pack zip entry is larger than declared: {info.filename!r}")
-                            dst.write(chunk)
+                    with open(target, "xb") as dst:
+                        dst.write(_read_member(archive, info))
         txn.swap_in_dir(staging, final)
+    except zipfile.BadZipFile as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise OrgPackError(f"Org Pack zip cannot be unpacked ({exc}); refused") from exc
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -830,6 +1230,7 @@ def mcp_server_specs(install_root: Path, state_dir: Path, mode: str, server_url:
     env = {"HELEN_HOME": str(install_root), "HELEN_STATE_DIR": str(state_dir), "HELEN_MODE": mode}
     if server_url:
         env["HELEN_SERVER_URL"] = server_url
+    env[OWNER_ENV_KEY] = OWNER_ENV_VALUE
     python = str(runtime_python(install_root))
     specs: dict[str, dict] = {}
     for name in HELEN_SERVER_NAMES:
@@ -844,12 +1245,23 @@ def seat_entry(provider: Provider, spec: dict) -> dict:
     return copy.deepcopy(spec)
 
 
-def owned_by_install(entry: Any, install_root: Path) -> bool:
-    """True when an existing entry launches a program inside this install root."""
-    if not isinstance(entry, dict):
+def owned_by_install(entry: Any, install_root: Path, name: str) -> bool:
+    """True only for an entry this wizard wrote for this install root: it carries the
+    HELEN_WIRED_BY marker, HELEN_HOME is this root, the command is this root's bundled Python and
+    the arguments name this root's entry script for the server. A path match alone is not
+    enough; another tool may launch something from the same folder."""
+    if not isinstance(entry, dict) or name not in MCP_ENTRYPOINTS:
         return False
-    command = entry.get("command")
-    return isinstance(command, str) and bool(command) and _within(command, str(install_root))
+    env = entry.get("env")
+    if not isinstance(env, dict) or env.get(OWNER_ENV_KEY) != OWNER_ENV_VALUE:
+        return False
+    if not _same_path(env.get("HELEN_HOME"), install_root):
+        return False
+    if not _same_path(entry.get("command"), runtime_python(install_root)):
+        return False
+    folder, script = MCP_ENTRYPOINTS[name]
+    args = entry.get("args")
+    return isinstance(args, list) and any(_same_path(arg, install_root / folder / script) for arg in args)
 
 
 @dataclass
@@ -880,7 +1292,7 @@ def _decide(servers: dict[str, Any], wanted: dict[str, dict], install_root: Path
             existing = servers[name]
             if existing == entry:
                 continue
-            if not replace_existing and not owned_by_install(existing, install_root):
+            if not replace_existing and not owned_by_install(existing, install_root, name):
                 kept.append(name)
                 continue
         to_write[name] = entry
@@ -894,7 +1306,8 @@ def _plan_json(provider: Provider, path: Path, original: bytes | None, wanted: d
     bom = original is not None and original.startswith(codecs.BOM_UTF8)
     servers = _servers_table(data, provider.servers_key, label)
     if wanted is None:  # unwire
-        doomed = [name for name in HELEN_SERVER_NAMES if name in servers and owned_by_install(servers[name], install_root)]
+        doomed = [name for name in HELEN_SERVER_NAMES
+                  if name in servers and owned_by_install(servers[name], install_root, name)]
         if not doomed:
             return None, []
         new_servers = {k: v for k, v in servers.items() if k not in doomed}
@@ -1025,7 +1438,8 @@ def _plan_toml(provider: Provider, path: Path, original: bytes | None, wanted: d
     bom = original is not None and original.startswith(codecs.BOM_UTF8)
     try:
         text = original.decode("utf-8-sig") if original is not None else ""
-        data = tomllib.loads(text)
+        # Floats stay as their text so the round-trip check below compares exact digits.
+        data = tomllib.loads(text, parse_float=str)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise SeatConfigError(f"{label} is not valid TOML ({exc}); nothing was changed") from exc
     servers = _servers_table(data, provider.servers_key, label)
@@ -1033,7 +1447,8 @@ def _plan_toml(provider: Provider, path: Path, original: bytes | None, wanted: d
     expected_servers = expected.setdefault("mcp_servers", {})
     kept: list[str] = []
     if wanted is None:  # unwire
-        doomed = {name for name in HELEN_SERVER_NAMES if name in servers and owned_by_install(servers[name], install_root)}
+        doomed = {name for name in HELEN_SERVER_NAMES
+                  if name in servers and owned_by_install(servers[name], install_root, name)}
         if not doomed:
             return None, []
         for name in doomed:
@@ -1052,7 +1467,7 @@ def _plan_toml(provider: Provider, path: Path, original: bytes | None, wanted: d
             body += newline
         new_text = body + newline.join(_toml_table(name, entry, newline) for name, entry in to_write.items())
     try:
-        reparsed = tomllib.loads(new_text)
+        reparsed = tomllib.loads(new_text, parse_float=str)
     except tomllib.TOMLDecodeError as exc:
         raise SeatConfigError(f"{label}: this TOML layout cannot be updated safely ({exc}); nothing was "
                               "changed") from exc
@@ -1149,7 +1564,7 @@ def _seat_report(seats: Sequence[SeatPlan], txn: Transaction | None) -> list[dic
         rows.append({
             "provider": seat.provider.id, "name": seat.provider.name, "configPath": str(seat.config_path),
             "format": seat.provider.config_format, "status": seat.status,
-            "backup": str(backup) if backup else None, "kept": list(seat.kept),
+            "backup": str(backup) if backup else None, "kept": list(seat.kept), "error": None,
         })
     return rows
 
@@ -1178,11 +1593,11 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
     state_dir = root / STATE_DIRNAME
     if opts.mode not in MODES:
         raise UsageError(f"unknown mode {opts.mode!r}; choose local-only or server")
-    if opts.org_pack_sha256 and not opts.org_pack:
-        raise UsageError("--org-pack-sha256 was given without --org-pack")
     if opts.server_url and opts.mode != "server":
         raise UsageError("--server-url is only used with --mode server")
-    pack = load_org_pack(opts.org_pack, opts.org_pack_sha256, opener) if opts.org_pack else None
+    check_confined(root, state_dir)
+    source, digest = resolve_org_pack(load_org_pack_policy(root), opts.org_pack, opts.org_pack_sha256)
+    pack = load_org_pack(source, digest, opener) if source else None
     server_url = None
     if opts.mode == "server":
         server_url = validate_server_url(opts.server_url or (pack.server_url if pack else None),
@@ -1192,6 +1607,11 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
     specs = mcp_server_specs(root, state_dir, opts.mode, server_url)
     seats = [plan_seat(pid, env, specs, root, opts.replace_existing) for pid in providers]
     state_writes = plan_state_files(root, state_dir, opts.mode, server_url, pack, seats)
+    targets = [w.path for w in state_writes]
+    if pack is not None:
+        targets.append(org_pack_dir(state_dir, pack))
+    for target in targets:
+        check_confined(root, target)
 
     warnings = []
     for name, (folder, script) in MCP_ENTRYPOINTS.items():
@@ -1208,10 +1628,18 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
         txn = Transaction(utc_stamp())
 
         def prepare() -> None:
+            # Checked again right before the first write: no link or junction may have appeared
+            # between the install root and any State or Org Pack target since planning.
+            for target in targets:
+                check_confined(root, target)
             for folder in (state_dir, state_dir / "mnemonic-vault" / "vault", state_dir / "gut-layer"):
+                check_confined(root, folder)
                 txn.mkdirs(folder)
             if pack is not None:
+                check_confined(root, org_pack_dir(state_dir, pack).parent)
                 extract_org_pack(pack, state_dir, txn)
+            for target in targets:
+                check_confined(root, target)
 
         _apply([*state_writes, *(s.write for s in seats if s.write is not None)], txn, prepare)
 
@@ -1232,17 +1660,39 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
     }
 
 
-def run_unwire(install_root: Path, providers: Sequence[str], env: Mapping[str, str], dry_run: bool) -> dict:
+def run_unwire(install_root: Path, providers: Sequence[str], env: Mapping[str, str],
+               dry_run: bool) -> tuple[dict, int]:
+    """Remove this install's entries seat by seat. A seat whose config cannot be read, parsed or
+    written is reported and rolled back on its own; the other seats are still cleaned."""
     root = validate_install_root(install_root)
-    seats = [plan_seat(pid, env, None, root) for pid in providers]
-    txn = None
-    if not dry_run:
-        txn = Transaction(utc_stamp())
-        _apply([s.write for s in seats if s.write is not None], txn)
-    return {
-        "tool": TOOL, "version": VERSION, "ok": True, "action": "unwire", "dryRun": dry_run,
-        "installRoot": str(root), "seats": _seat_report(seats, txn), "warnings": [], "error": None,
+    rows: list[dict] = []
+    failed: list[WizardError] = []
+    for pid in providers:
+        provider = PROVIDERS[pid]
+        try:
+            seat = plan_seat(pid, env, None, root)
+            txn = None
+            if not dry_run and seat.write is not None:
+                txn = Transaction(utc_stamp())
+                _apply([seat.write], txn)
+            rows.extend(_seat_report([seat], txn))
+        except WizardError as exc:
+            failed.append(exc)
+            rows.append({
+                "provider": pid, "name": provider.name, "configPath": str(seat_config_path(pid, env)),
+                "format": provider.config_format, "status": "failed", "backup": None, "kept": [],
+                "error": {"code": exc.code, "message": str(exc)},
+            })
+    error = None
+    if failed:
+        error = {"code": failed[0].code,
+                 "message": f"{len(failed)} of {len(rows)} AI seat config(s) could not be cleaned; every other seat "
+                            "was handled"}
+    report = {
+        "tool": TOOL, "version": VERSION, "ok": not failed, "action": "unwire", "dryRun": dry_run,
+        "installRoot": str(root), "seats": rows, "warnings": [], "error": error,
     }
+    return report, failed[0].exit_code if failed else EXIT_OK
 
 
 def failure_report(exc: WizardError) -> dict:
@@ -1320,19 +1770,42 @@ def _interactive(args: argparse.Namespace, env: Mapping[str, str], ask: Callable
 
     mode = _retry(ask, say, "Mode: 1) Local-only (no server needed)  2) Connect to a Helen server  "
                             f"[{'1' if default_mode == 'local-only' else '2'}]: ", pick_mode)
-    server_url = args.server_url
+    server_url = None
     if mode == "server":
-        server_url = _retry(
-            ask, say, "Server URL (https://...), or press Enter to take it from an Org Pack: ",
-            lambda a: validate_server_url(a, args.allow_insecure_local) if a else None)
+        preset = args.server_url
+
+        def pick_url(answer: str) -> str | None:
+            # Enter keeps the --server-url given on the command line (or defers to the Org Pack).
+            chosen = answer or preset
+            return validate_server_url(chosen, args.allow_insecure_local) if chosen else None
+
+        url_prompt = (f"Server URL [{preset}]: " if preset
+                      else "Server URL (https://...), or press Enter to take it from an Org Pack: ")
+        server_url = _retry(ask, say, url_prompt, pick_url)
+    elif args.server_url:
+        say("  Local-only mode does not use the --server-url value; it was set aside.")
+    policy = load_org_pack_policy(root)
     org_pack = args.org_pack
     if org_pack is None:
-        prompt = "Org Pack URL or .zip/.json file" + (" (required without a server URL): " if mode == "server"
-                                                       and not server_url else " (press Enter to skip): ")
-        org_pack = ask(prompt).strip() or None
+        if policy.source_url:
+            pack_prompt = f"Org Pack URL or .zip/.json file [{policy.source_url}]: "
+        elif policy.required:
+            pack_prompt = "Org Pack URL or .zip/.json file (required by this release): "
+        elif mode == "server" and not server_url:
+            pack_prompt = "Org Pack URL or .zip/.json file (required without a server URL): "
+        else:
+            pack_prompt = "Org Pack URL or .zip/.json file (press Enter to skip): "
+
+        def pick_pack(answer: str) -> str | None:
+            chosen = answer or policy.source_url
+            if not chosen and policy.required:
+                raise OrgPackError("this Helen release requires an Org Pack")
+            return chosen or None
+
+        org_pack = _retry(ask, say, pack_prompt, pick_pack)
     sha = args.org_pack_sha256
-    if org_pack and not sha:
-        sha = _retry(ask, say, "Org Pack SHA-256 (64 lower-case hex characters): ", validate_sha256)
+    if org_pack and not sha and policy.sha256 is None:
+        sha = _retry(ask, say, "Org Pack SHA-256 (64 hexadecimal characters): ", validate_sha256)
     if mode == "server" and not server_url and not org_pack:
         raise InsecureUrlError("server mode needs a server URL or an Org Pack that names one")
 
@@ -1372,13 +1845,15 @@ def _interactive(args: argparse.Namespace, env: Mapping[str, str], ask: Callable
 # ---------------------------------------------------------------------------
 
 def render_text(report: dict) -> str:
-    if not report["ok"]:
+    if not report["ok"] and "seats" not in report:
         error = report["error"]
         tail = "" if error["code"] == "cancelled" else "\nNothing was left half-written."
         return f"Helen setup stopped: {error['message']}{tail}"
     lines: list[str] = []
     if report["action"] == "unwire":
         lines.append("Helen MCP entries" + (" that would be removed (dry run):" if report["dryRun"] else " removed:"))
+        if not report["ok"]:
+            lines.insert(0, f"Helen unwire finished with problems: {report['error']['message']}.")
     else:
         lines.append("Helen setup plan (dry run; nothing was written)" if report["dryRun"] else "Helen setup complete")
         lines.append(f"  Install folder : {report['installRoot']}")
@@ -1395,6 +1870,8 @@ def render_text(report: dict) -> str:
         text = f"  {seat['name']:18} {seat['status']:9} {seat['configPath']}"
         if seat["backup"]:
             text += f"  (backup: {seat['backup']})"
+        if seat.get("error"):
+            text += f"\n      {seat['error']['message']}"
         lines.append(text)
     if not report["seats"]:
         lines.append("  No AI seats selected.")
@@ -1446,7 +1923,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-insecure-local", action="store_true",
                         help="Allow http:// only for a localhost, 127.0.0.1 or ::1 test server.")
     parser.add_argument("--org-pack", metavar="URL_OR_FILE", help="Org Pack: https:// URL or local .zip/.json file.")
-    parser.add_argument("--org-pack-sha256", metavar="HEX", help="Expected Org Pack SHA-256 (64 lower-case hex).")
+    parser.add_argument("--org-pack-sha256", metavar="HEX",
+                        help="Expected Org Pack SHA-256 (64 hexadecimal characters, either case).")
     parser.add_argument("--providers", type=_providers_arg, metavar="LIST",
                         help="AI seats to wire: claude,codex,gemini (comma list), all, none, or detected (default).")
     parser.add_argument("--replace-existing", action="store_true",
@@ -1474,7 +1952,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
         if args.unwire:
             root = args.install_root if args.install_root is not None else default_install_root(environ)
             providers = list(PROVIDER_ORDER) if args.providers is None else args.providers
-            report = run_unwire(root, providers, environ, args.dry_run)
+            report, code = run_unwire(root, providers, environ, args.dry_run)
         else:
             if args.non_interactive:
                 opts = Options(

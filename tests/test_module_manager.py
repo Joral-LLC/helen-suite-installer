@@ -12,6 +12,9 @@ import hashlib
 import io
 import json
 import os
+import re
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -25,6 +28,7 @@ import support
 MM = support.module_manager()
 SCAN = support.scanner()
 MANAGER_PY = support.WINDOWS_DIR / "module_manager.py"
+ISS_FILE = support.WINDOWS_DIR / "helen-suite.iss"
 THIS_FILE = Path(__file__).resolve()
 MANIFEST = support.REPO_ROOT / "manifest.json"
 
@@ -35,7 +39,10 @@ SHORT_HOST = "".join(["p", "w", "sh"])
 EXT = "".join([".", "p", "s1"])
 CORE_IDS = ("desktop-launcher", "operating-layer", "mnemonic-vault", "gut-layer")
 MODULE_IDS = ("3d-engine", "2d-engine", "cad-bridge", "expense-reporter", "task-driver")
-STATE_NAMES = ("installed-modules.json", "installed-modules.json.bak")
+# The module manager's own files under State: the state file, its backup and the lock file. The
+# lock file is created on the first write and then kept for good (see LockTests).
+STATE_NAMES = ("installed-modules.json", "installed-modules.json.bak", "installed-modules.lock")
+TAG = "a1b2c3d4e5f6"  # the 12 hex characters the module manager appends to its work folder names
 
 CORE_FILES = {
     "launcher/mcp_server.py": b"# helen launcher entry point\n",
@@ -122,6 +129,10 @@ class Box:
     def state_file(self) -> Path:
         return self.root / "State" / "installed-modules.json"
 
+    @property
+    def lock_file(self) -> Path:
+        return self.root / "State" / MM.LOCK_FILENAME
+
     def archive(self, name: str, entries: dict[str, bytes], **kwargs) -> tuple[Path, str]:
         data = make_zip(entries, **kwargs)
         return self.put(self.downloads / name, data), sha256(data)
@@ -153,15 +164,22 @@ class Box:
         return self.run(command, "--module", module, "--archive", path, "--sha256", digest)
 
     def files(self) -> dict[str, str]:
-        """Every file under the sandbox, as relative path -> SHA-256."""
-        return {p.relative_to(self.base).as_posix(): sha256(p.read_bytes())
-                for p in sorted(self.base.rglob("*")) if p.is_file()}
+        """Every file under the sandbox, as relative path -> SHA-256. The lock file is recorded by
+        size only: while another process holds it, Windows refuses to read the locked byte."""
+        found = {}
+        for path in sorted(self.base.rglob("*")):
+            if path.is_file():
+                rel = path.relative_to(self.base).as_posix()
+                found[rel] = (f"lock:{path.stat().st_size}" if path.name == MM.LOCK_FILENAME
+                              else sha256(path.read_bytes()))
+        return found
 
     def tree(self) -> set[str]:
         return {p.relative_to(self.base).as_posix() + ("/" if p.is_dir() else "") for p in self.base.rglob("*")}
 
     def protected(self) -> dict[str, bytes]:
-        """Wave 1 Core and user State files: everything outside modules except the module state file."""
+        """Wave 1 Core and user State files: everything outside modules except the module manager's
+        own state, backup and lock files (STATE_NAMES)."""
         found = {}
         for path in sorted(self.root.rglob("*")):
             rel = path.relative_to(self.root)
@@ -179,9 +197,53 @@ class Box:
             return []
         return sorted(p.name for p in self.modules.iterdir() if p.name.startswith("."))
 
+    def lock_is_free(self) -> bool:
+        """True when no process holds the state lock. Opens its own handle, as a second module
+        manager would, so a lock held anywhere (this process included) is seen."""
+        fd = os.open(self.lock_file, os.O_RDWR | getattr(os, "O_BINARY", 0))
+        try:
+            if not MM._try_lock(fd):
+                return False
+            MM._unlock(fd)
+            return True
+        finally:
+            os.close(fd)
+
+    def write_manifest(self, path: Path | None = None, drop: tuple[str, ...] = (), **digests: str) -> Path:
+        """Write a manifest (by default the install's own manifest.json) with real digests for the
+        given module ids and without the dropped module ids."""
+        doc = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        doc["wave2OptionalModules"] = [m for m in doc["wave2OptionalModules"] if m["id"] not in drop]
+        for item in doc["wave2OptionalModules"]:
+            key = item["id"].replace("-", "_")
+            if key in digests:
+                item["sha256"] = digests[key]
+        return self.put(path or self.root / "manifest.json", json.dumps(doc, indent=2).encode("utf-8"))
+
+    def place(self, module: str, entries: dict[str, bytes]) -> Path:
+        """Copy a module folder the way Helen-Suite-Setup.exe does: plain files, no archive."""
+        folder = self.modules / module
+        for name, data in expected_files(entries).items():
+            self.put(folder / name, data)
+        return folder
+
 
 def expected_files(entries: dict[str, bytes]) -> dict[str, bytes]:
     return {name: data for name, data in entries.items() if not name.endswith("/")}
+
+
+def make_dir_link(target: Path, link: Path) -> None:
+    """A junction on Windows (needs no extra privilege, unlike a symbolic link); a symlink elsewhere."""
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def tree_of(folder: Path) -> dict[str, bytes]:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
 
 
 # ---------------------------------------------------------------------------
@@ -276,6 +338,10 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(state["modules"]["3d-engine"]["action"], "install")
         self.assertEqual(state["modules"]["3d-engine"]["files"], len(expected_files(V1)))
         self.assertEqual(box.protected(), protected)
+        # The first write creates the lock file; it stays empty and is released when the command ends.
+        self.assertEqual(box.lock_file.read_bytes(), b"")
+        self.assertTrue(box.lock_is_free())
+        lock_identity = os.stat(box.lock_file).st_ino
 
         self.assertEqual(box.install("2d-engine", OTHER, "vector.zip")[0], 0)
         other_files = box.module_files("2d-engine")
@@ -309,6 +375,12 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(json.loads(box.state_file.read_text(encoding="utf-8"))["modules"], {})
         self.assertEqual(list(box.modules.iterdir()), [])
         self.assertEqual(box.protected(), protected)
+        # The same lock file served every command: it was never deleted and created again.
+        self.assertEqual(os.stat(box.lock_file).st_ino, lock_identity)
+        self.assertEqual(box.lock_file.read_bytes(), b"")
+        self.assertTrue(box.lock_is_free())
+        self.assertEqual(sorted(p.name for p in box.state_file.parent.iterdir() if p.is_file()),
+                         sorted(STATE_NAMES + ("helen-config.json",)))
 
     def test_pinned_manifest_digest_is_used_and_must_agree_with_sha256(self):
         path, digest = self.box.archive("engine.zip", V1)
@@ -380,19 +452,70 @@ class ChecksumTests(unittest.TestCase):
     def setUp(self) -> None:
         self.box = Box(self)
 
-    def test_sha256_mismatch_is_refused_with_zero_files_written(self):
-        path, digest = self.box.archive("engine.zip", V1)
+    def assert_mismatch_refused(self, command: str, archive: Path, *extra: object, fragment: str = "mismatch") -> None:
         before_files, before_tree = self.box.files(), self.box.tree()
-        for command in ("install", "upgrade"):
-            with self.subTest(command):
-                code, report = self.box.run(command, "--module", "3d-engine", "--archive", path,
-                                            "--sha256", sha256(b"tampered" + path.read_bytes()))
-                self.assertEqual(code, 2, report)
-                if command == "install":
-                    self.assertEqual(report["error"]["code"], "checksum")
-                    self.assertIn("mismatch", report["error"]["message"])
-                self.assertEqual(self.box.files(), before_files)
-                self.assertEqual(self.box.tree(), before_tree)
+        code, report = self.box.run(command, "--module", "3d-engine", "--archive", archive, *extra)
+        self.assertEqual((code, report["action"], report["error"]["code"]), (2, command, "checksum"), report)
+        self.assertIn(fragment, report["error"]["message"])
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+
+    def test_sha256_mismatch_is_refused_with_zero_files_written(self):
+        path, _ = self.box.archive("engine.zip", V1)
+        self.assert_mismatch_refused("install", path, "--sha256", sha256(b"tampered" + path.read_bytes()))
+        self.assertFalse(self.box.modules.exists())
+        self.assertFalse(self.box.lock_file.exists())
+
+    def test_upgrade_of_an_installed_module_refuses_a_mismatched_archive(self):
+        """[P2] The upgrade path itself: the module is installed, so the refusal must come from the
+        checksum check and not from the 'not installed' conflict."""
+        self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        state_before = self.box.state_file.read_bytes()
+        v2, v2_digest = self.box.archive("engine-v2.zip", V2)
+        self.assert_mismatch_refused("upgrade", v2, "--sha256", sha256(b"tampered" + v2.read_bytes()))
+
+        # A pinned manifest digest that the archive does not match, with no --sha256 at all.
+        manifest = self.box.pinned_manifest(**{"3d_engine": v2_digest})
+        tampered, _ = self.box.archive("engine-v2-tampered.zip", {**V2, "bin/adapter.py": b"print('evil')\n"})
+        self.assert_mismatch_refused("upgrade", tampered, "--manifest", manifest)
+        # The right digest on the command line but a manifest that pins another one.
+        self.assert_mismatch_refused("upgrade", tampered, "--manifest", manifest, "--sha256",
+                                     sha256(tampered.read_bytes()), fragment="disagrees")
+
+        self.assertEqual(self.box.module_files("3d-engine"), expected_files(V1))
+        self.assertEqual(self.box.state_file.read_bytes(), state_before)
+        self.assertFalse((self.box.state_file.parent / "installed-modules.json.bak").exists())
+        self.assertEqual(self.box.work_folders(), [])
+
+    def test_upgrade_archive_changed_after_verification_is_refused_and_rolled_back(self):
+        """The archive is hashed again while it is copied into staging, so swapping its bytes after
+        the first check is caught under the lock and everything is rolled back."""
+        self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        v2, v2_digest = self.box.archive("engine-v2.zip", V2)
+        swapped = make_zip({**V2, "bin/adapter.py": b"print('swapped after the check')\n"})
+        real = MM.inspect_archive
+        calls: list[Path] = []
+
+        def inspect_then_swap(path):
+            plan = real(path)
+            calls.append(Path(path))
+            if len(calls) == 1:
+                Path(path).write_bytes(swapped)
+            return plan
+
+        before_files, before_tree = self.box.files(), self.box.tree()
+        with mock.patch.object(MM, "inspect_archive", side_effect=inspect_then_swap):
+            code, report = self.box.run("upgrade", "--module", "3d-engine", "--archive", v2, "--sha256", v2_digest)
+        self.assertEqual((code, report["error"]["code"]), (2, "checksum"), report)
+        self.assertIn("changed after it was verified", report["error"]["message"])
+        self.assertIn("every change was rolled back", report["error"]["message"])
+        self.assertEqual(len(calls), 1)  # stopped before the staged copy was unpacked
+        before_files["downloads/engine-v2.zip"] = sha256(swapped)
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+        self.assertEqual(self.box.module_files("3d-engine"), expected_files(V1))
+        self.assertEqual(self.box.work_folders(), [])
+        self.assertTrue(self.box.lock_is_free())
 
     def test_placeholder_or_missing_manifest_digest_is_refused(self):
         path, _ = self.box.archive("engine.zip", V1)
@@ -545,13 +668,7 @@ class CoreProtectionTests(unittest.TestCase):
     def test_module_folder_that_is_a_link_or_junction_is_refused(self):
         target = self.box.put(self.box.base / "elsewhere" / "keep.txt", b"outside the install\n").parent
         self.box.modules.mkdir()
-        link = self.box.modules / "3d-engine"
-        if os.name == "nt":
-            import _winapi  # junctions need no extra privilege, unlike symbolic links
-
-            _winapi.CreateJunction(str(target), str(link))
-        else:
-            os.symlink(target, link, target_is_directory=True)
+        make_dir_link(target, self.box.modules / "3d-engine")
         path, digest = self.box.archive("engine.zip", V1)
         before = self.box.files()
         for args in (("remove",), ("upgrade", "--archive", path, "--sha256", digest)):
@@ -898,6 +1015,744 @@ class DryRunAndPathTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Same-archive upgrade: the installed file tree is checked again
+# ---------------------------------------------------------------------------
+
+class SameArchiveRepairTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Box(self)
+        self.path, self.digest = self.box.archive("engine.zip", V1)
+        self.assertEqual(self.command("install")[0], 0)
+        self.entry = json.loads(self.box.state_file.read_text(encoding="utf-8"))["modules"]["3d-engine"]
+
+    def command(self, name: str, *extra: str) -> tuple[int, dict]:
+        return self.box.run(name, "--module", "3d-engine", "--archive", self.path, "--sha256", self.digest, *extra)
+
+    def test_intact_module_is_reported_unchanged_with_its_integrity(self):
+        before = self.box.files()
+        code, report = self.command("upgrade")
+        self.assertEqual(code, 0, report)
+        self.assertEqual((report["module"]["result"], report["module"]["integrity"]), ("unchanged", "ok"))
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(self.box.files(), before)
+
+    def test_changed_installed_files_are_not_masked_as_unchanged(self):
+        folder = self.box.modules / "3d-engine"
+        tamperings = {
+            "modified file": lambda: (folder / "bin" / "adapter.py").write_bytes(b"print('tampered')\n"),
+            "deleted file": lambda: (folder / "module.json").unlink(),
+            "added file": lambda: self.box.put(folder / "bin" / "dropped.py", b"print('extra')\n"),
+            "emptied folder": lambda: (MM._rmtree(folder), folder.mkdir()),
+        }
+        for label, tamper in tamperings.items():
+            with self.subTest(label):
+                tamper()
+                code, report = self.box.run("status", "--module", "3d-engine")
+                self.assertEqual(report["modules"][0]["integrity"], "modified", report)
+                code, report = self.command("upgrade")
+                self.assertEqual(code, 0, report)
+                self.assertEqual((report["module"]["result"], report["module"]["integrity"]), ("repaired", "modified"))
+                self.assertTrue(any("no longer match" in w for w in report["warnings"]), report["warnings"])
+                self.assertEqual(self.box.module_files("3d-engine"), expected_files(V1))
+                entry = json.loads(self.box.state_file.read_text(encoding="utf-8"))["modules"]["3d-engine"]
+                self.assertEqual((entry["sha256"], entry["treeSha256"], entry["action"]),
+                                 (self.digest, self.entry["treeSha256"], "upgrade"))
+                self.assertEqual(self.box.work_folders(), [])
+                code, report = self.box.run("status", "--module", "3d-engine")
+                self.assertEqual(report["modules"][0]["integrity"], "ok", report)
+
+    def test_dry_run_reports_the_repair_and_writes_nothing(self):
+        (self.box.modules / "3d-engine" / "bin" / "adapter.py").write_bytes(b"print('tampered')\n")
+        before_files, before_tree = self.box.files(), self.box.tree()
+        code, report = self.command("upgrade", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual((report["module"]["result"], report["module"]["integrity"]), ("would-repair", "modified"))
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+
+    def test_human_output_says_the_files_are_intact(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = MM.main(["upgrade", "--module", "3d-engine", "--archive", str(self.path), "--sha256", self.digest,
+                            "--install-root", str(self.box.root)], env=self.box.env)
+        self.assertEqual(code, 0)
+        self.assertIn("its files are intact; nothing was changed", out.getvalue())
+
+
+# ---------------------------------------------------------------------------
+# Cross-process state lock
+# ---------------------------------------------------------------------------
+
+HOLDER = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import module_manager
+with module_manager.state_lock(Path(sys.argv[2])):
+    print("locked", flush=True)
+    sys.stdin.readline()
+print("released", flush=True)
+"""
+
+
+class LockHolder:
+    """A second Python process (isolated mode) that holds the state lock until release()."""
+
+    def __init__(self, test: unittest.TestCase, root: Path) -> None:
+        self.released = False
+        self.proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", HOLDER, str(support.WINDOWS_DIR), str(root)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            env=support.clean_env())
+        test.addCleanup(self.close)
+        line = self.proc.stdout.readline().strip()
+        if line != "locked":
+            self.close()
+            raise AssertionError(f"the lock holder did not take the lock: {line!r}")
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        self.proc.stdin.write("\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline().strip()
+        self.proc.wait(timeout=60)
+        if line != "released":
+            raise AssertionError(f"the lock holder did not release the lock: {line!r}")
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=60)
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
+class LockTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Box(self)
+        self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        self.v2, self.v2_digest = self.box.archive("engine-v2.zip", V2)
+        self.other, self.other_digest = self.box.archive("vector.zip", OTHER)
+        self.box.place("cad-bridge", OTHER)
+        self.box.write_manifest(cad_bridge=sha256(b"cad-bridge release archive"))
+        # Waiting for the lock costs no time here; every other pause still really waits.
+        pause = mock.patch.object(MM, "_sleep", side_effect=lambda d: None if d == MM.LOCK_DELAY else time.sleep(d))
+        self.pause = pause.start()
+        self.addCleanup(pause.stop)
+
+    def lock_waits(self) -> int:
+        return sum(1 for c in self.pause.call_args_list if c.args == (MM.LOCK_DELAY,))
+
+    def writing_commands(self) -> list[tuple[object, ...]]:
+        return [
+            ("install", "--module", "2d-engine", "--archive", self.other, "--sha256", self.other_digest),
+            ("upgrade", "--module", "3d-engine", "--archive", self.v2, "--sha256", self.v2_digest),
+            ("remove", "--module", "3d-engine"),
+            ("register-bundled", "--module", "cad-bridge"),
+            ("remove-all",),
+        ]
+
+    def test_lock_held_by_a_second_process_stops_every_writer_unchanged(self):
+        holder = LockHolder(self, self.box.root)
+        before_files, before_tree = self.box.files(), self.box.tree()
+        for args in self.writing_commands():
+            with self.subTest(args[0]):
+                self.pause.reset_mock()
+                code, report = self.box.run(*args)
+                self.assertEqual((code, report["error"]["code"]), (2, "locked"), report)
+                self.assertIn("another Helen module manager", report["error"]["message"])
+                self.assertIn("nothing was changed", report["error"]["message"])
+                self.assertEqual(self.lock_waits(), MM.LOCK_ATTEMPTS - 1)
+                self.assertEqual(self.box.files(), before_files)
+                self.assertEqual(self.box.tree(), before_tree)
+        # Reading and dry runs never take the lock, so they still work.
+        for args in (("list",), ("status",), ("remove", "--module", "3d-engine", "--dry-run"),
+                     ("upgrade", "--module", "3d-engine", "--archive", self.v2, "--sha256", self.v2_digest,
+                      "--dry-run")):
+            with self.subTest(args):
+                self.assertEqual(self.box.run(*args)[0], 0)
+        self.assertEqual(self.box.files(), before_files)
+        holder.release()
+        code, report = self.box.run("upgrade", "--module", "3d-engine", "--archive", self.v2, "--sha256", self.v2_digest)
+        self.assertEqual((code, report["module"]["result"]), (0, "upgraded"), report)
+        self.assertTrue(self.box.lock_is_free())
+
+    def test_a_writer_waits_for_a_short_lock_and_then_goes_ahead(self):
+        holder = LockHolder(self, self.box.root)
+        self.pause.side_effect = lambda d: holder.release() if d == MM.LOCK_DELAY else time.sleep(d)
+        code, report = self.box.run("upgrade", "--module", "3d-engine", "--archive", self.v2, "--sha256", self.v2_digest)
+        self.assertEqual((code, report["module"]["result"]), (0, "upgraded"), report)
+        self.assertEqual(self.lock_waits(), 1)
+        self.assertEqual(self.box.module_files("3d-engine"), expected_files(V2))
+        self.assertTrue(self.box.lock_is_free())
+
+    def test_the_lock_is_held_from_the_state_reload_until_the_commit(self):
+        real_load, real_write = MM.load_state, MM.write_state
+        seen: list[tuple[str, bool]] = []
+
+        def load(path, catalog):
+            seen.append(("load", self.box.lock_is_free()))
+            return real_load(path, catalog)
+
+        def write(txn, state, modules):
+            seen.append(("write", self.box.lock_is_free()))
+            return real_write(txn, state, modules)
+
+        with mock.patch.object(MM, "load_state", side_effect=load), \
+                mock.patch.object(MM, "write_state", side_effect=write):
+            for args in self.writing_commands():
+                with self.subTest(args[0]):
+                    seen.clear()
+                    code, report = self.box.run(*args)
+                    self.assertEqual(code, 0, report)
+                    self.assertEqual(seen, [("load", True), ("load", False), ("write", False)])
+                    self.assertTrue(self.box.lock_is_free())
+        self.assertEqual(list(self.box.modules.iterdir()), [])
+
+    def test_the_lock_file_is_kept_and_released_after_success_refusal_and_rollback(self):
+        identity = os.stat(self.box.lock_file).st_ino
+        self.assertEqual(self.box.run("remove", "--module", "3d-engine")[0], 0)
+        code, report = self.box.run("install", "--module", "2d-engine", "--archive", self.other, "--sha256",
+                                    sha256(b"wrong"))
+        self.assertEqual((code, report["error"]["code"]), (2, "checksum"), report)
+        with mock.patch.object(MM, "atomic_write", side_effect=OSError(28, "No space left on device")):
+            code, report = self.box.run("install", "--module", "2d-engine", "--archive", self.other, "--sha256",
+                                        self.other_digest)
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        self.assertEqual(self.box.run("remove-all")[0], 0)
+        self.assertEqual(os.stat(self.box.lock_file).st_ino, identity)
+        self.assertEqual(self.box.lock_file.read_bytes(), b"")
+        self.assertTrue(self.box.lock_is_free())
+
+    def test_a_state_file_changed_before_the_lock_was_taken_stops_the_command(self):
+        real_lock = MM.state_lock
+        original = self.box.state_file.read_bytes()
+        written: list[bytes] = []
+
+        @contextlib.contextmanager
+        def other_manager_commits_first(root):
+            doc = json.loads(self.box.state_file.read_text(encoding="utf-8"))
+            doc["modules"]["task-driver"] = dict(doc["modules"]["3d-engine"])
+            written.append((json.dumps(doc, indent=2) + "\n").encode("utf-8"))
+            self.box.state_file.write_bytes(written[-1])
+            with real_lock(root) as path:
+                yield path
+
+        for args in self.writing_commands():
+            with self.subTest(args[0]):
+                self.box.state_file.write_bytes(original)
+                modules_before = tree_of(self.box.modules)
+                with mock.patch.object(MM, "state_lock", other_manager_commits_first):
+                    code, report = self.box.run(*args)
+                self.assertEqual((code, report["error"]["code"]), (2, "conflict"), report)
+                self.assertIn("changed by another module manager", report["error"]["message"])
+                self.assertEqual(tree_of(self.box.modules), modules_before)
+                self.assertEqual(self.box.state_file.read_bytes(), written[-1])
+                self.assertFalse(self.box.state_file.with_name("installed-modules.json.bak").exists())
+                self.assertTrue(self.box.lock_is_free())
+
+    def test_a_lock_file_that_is_a_link_is_refused(self):
+        self.box.lock_file.unlink()
+        elsewhere = self.box.base / "elsewhere"
+        elsewhere.mkdir()
+        make_dir_link(elsewhere, self.box.lock_file)
+        before_files, before_tree = self.box.files(), self.box.tree()
+        for args in self.writing_commands():
+            with self.subTest(args[0]):
+                code, report = self.box.run(*args)
+                self.assertEqual((code, report["error"]["code"]), (2, "unsafe-target"), report)
+                self.assertIn(MM.LOCK_FILENAME, report["error"]["message"])
+                self.assertEqual(self.box.files(), before_files)
+                self.assertEqual(self.box.tree(), before_tree)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+
+# ---------------------------------------------------------------------------
+# Install root, State and modules folders that are links
+# ---------------------------------------------------------------------------
+
+class InstallFolderLinkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Box(self)
+        self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        self.v2, self.v2_digest = self.box.archive("engine-v2.zip", V2)
+        self.box.write_manifest(cad_bridge=sha256(b"cad-bridge release archive"))
+        self.elsewhere = self.box.base / "elsewhere"
+
+    def commands(self) -> list[tuple[object, ...]]:
+        return [("list",), ("status",), ("status", "--module", "3d-engine"),
+                ("install", "--module", "2d-engine", "--archive", self.v2, "--sha256", self.v2_digest),
+                ("upgrade", "--module", "3d-engine", "--archive", self.v2, "--sha256", self.v2_digest),
+                ("remove", "--module", "3d-engine"), ("register-bundled",), ("remove-all",),
+                ("remove", "--module", "3d-engine", "--dry-run")]
+
+    def assert_every_command_refused(self, fragment: str, root: Path | None = None) -> None:
+        before_files, before_tree = self.box.files(), self.box.tree()
+        outside = tree_of(self.elsewhere)
+        for args in self.commands():
+            with self.subTest(args):
+                extra = ("--install-root", root) if root is not None else ()
+                code, report = self.box.run(*args, *extra, root=root is None)
+                self.assertEqual((code, report["error"]["code"]), (2, "unsafe-target"), report)
+                self.assertIn(fragment, report["error"]["message"])
+                self.assertEqual(self.box.files(), before_files)
+                self.assertEqual(self.box.tree(), before_tree)
+                self.assertEqual(tree_of(self.elsewhere), outside)
+
+    def test_state_folder_that_is_a_link_is_refused(self):
+        os.replace(self.box.root / "State", self.elsewhere)
+        make_dir_link(self.elsewhere, self.box.root / "State")
+        names_before = sorted(p.name for p in self.elsewhere.iterdir())
+        self.assert_every_command_refused("State folder")
+        # No lock, state or backup file was created or changed through the link.
+        self.assertEqual(sorted(p.name for p in self.elsewhere.iterdir()), names_before)
+
+    def test_state_folder_that_is_a_file_is_refused(self):
+        os.replace(self.box.root / "State", self.elsewhere)
+        self.box.put(self.box.root / "State", b"not a folder\n")
+        self.assert_every_command_refused("not a folder")
+
+    def test_modules_folder_that_is_a_link_is_refused(self):
+        os.replace(self.box.modules, self.elsewhere)
+        make_dir_link(self.elsewhere, self.box.modules)
+        self.assert_every_command_refused("modules folder")
+        self.assertEqual(tree_of(self.elsewhere / "3d-engine"), expected_files(V1))
+
+    def test_install_root_that_is_a_link_is_refused(self):
+        self.elsewhere.mkdir()
+        link = self.box.base / "HelenLink"
+        make_dir_link(self.box.root, link)
+        self.assert_every_command_refused("install folder", root=link)
+
+
+# ---------------------------------------------------------------------------
+# Work folders left by an interrupted operation
+# ---------------------------------------------------------------------------
+
+class LeftoverReportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Box(self)
+        self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+
+    def leftovers(self) -> dict[str, dict]:
+        code, report = self.box.run("status")
+        self.assertEqual(code, 0, report)
+        for row in report["leftovers"]:
+            self.assertIn(row["note"], report["warnings"])
+        return {Path(row["path"]).name: row for row in report["leftovers"]}
+
+    def test_work_folders_are_labelled_by_what_they_may_hold(self):
+        expected = {
+            f".staging-2d-engine-{TAG}": ("staging", "2d-engine", True),
+            f".failed-3d-engine-{TAG}": ("failed", "3d-engine", True),
+            f".old-3d-engine-{TAG}": ("old", "3d-engine", True),
+            f".removing-3d-engine-{TAG}": ("removing", "3d-engine", True),
+            f".old-2d-engine-{TAG}": ("old", "2d-engine", False),
+            f".removing-cad-bridge-{TAG}": ("removing", "cad-bridge", False),
+            ".old-hand-made": ("unknown", None, False),
+        }
+        for name in expected:
+            self.box.put(self.box.modules / name / "module.json", b"{}")
+        rows = self.leftovers()
+        self.assertEqual({n: (r["kind"], r["module"], r["safeToDelete"]) for n, r in rows.items()}, expected)
+        for name, row in rows.items():
+            with self.subTest(name):
+                self.assertIn(str(self.box.modules / name), row["note"])
+                if row["safeToDelete"]:
+                    self.assertNotIn("do not delete", row["note"])
+                else:
+                    self.assertIn("do not delete", row["note"])
+        # Once the installed copy no longer matches its recorded tree, its previous copies may be
+        # the only good ones left, so they are no longer called safe to delete.
+        (self.box.modules / "3d-engine" / "bin" / "adapter.py").write_bytes(b"tampered\n")
+        rows = self.leftovers()
+        self.assertFalse(rows[f".old-3d-engine-{TAG}"]["safeToDelete"])
+        self.assertFalse(rows[f".removing-3d-engine-{TAG}"]["safeToDelete"])
+        self.assertTrue(rows[f".failed-3d-engine-{TAG}"]["safeToDelete"])
+
+    def test_previous_copy_left_by_an_incomplete_rollback_is_kept_and_labelled(self):
+        v2, v2_digest = self.box.archive("engine-v2.zip", V2)
+        state_before = self.box.state_file.read_bytes()
+        real_write, real_replace = MM.atomic_write, os.replace
+
+        def flaky_write(path, data):
+            if Path(path).name == "installed-modules.json":
+                raise OSError(28, "No space left on device")
+            return real_write(path, data)
+
+        def replace(src, dst):  # putting the previous copy back fails for good
+            if Path(src).name.startswith(".old-3d-engine-"):
+                raise OSError(5, "Input/output error")
+            return real_replace(src, dst)
+
+        with mock.patch.object(MM, "atomic_write", side_effect=flaky_write), \
+                mock.patch("os.replace", side_effect=replace):
+            code, report = self.box.run("upgrade", "--module", "3d-engine", "--archive", v2, "--sha256", v2_digest)
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        self.assertIn("rollback was incomplete", report["error"]["message"])
+        self.assertEqual(self.box.state_file.read_bytes(), state_before)
+        self.assertFalse((self.box.modules / "3d-engine").exists())
+        work = self.box.work_folders()
+        self.assertEqual(len(work), 1, work)
+        old = work[0]
+        self.assertRegex(old, r"^\.old-3d-engine-[0-9a-f]{12}$")
+        self.assertEqual(tree_of(self.box.modules / old), expected_files(V1))
+        self.assertTrue(self.box.lock_is_free())
+
+        code, report = self.box.run("status", "--module", "3d-engine")
+        self.assertEqual(report["modules"][0]["status"], "missing", report)
+        rows = self.leftovers()
+        self.assertEqual(list(rows), [old])
+        row = rows[old]
+        self.assertEqual((row["kind"], row["module"], row["safeToDelete"]), ("old", "3d-engine", False))
+        self.assertIn("do not delete", row["note"])
+        self.assertIn(str(self.box.modules / "3d-engine"), row["note"])
+
+        # Following the note: move the copy back; the module is intact and nothing is left over.
+        os.replace(self.box.modules / old, self.box.modules / "3d-engine")
+        code, report = self.box.run("status")
+        self.assertEqual([(r["id"], r["integrity"]) for r in report["modules"]], [("3d-engine", "ok")])
+        self.assertEqual(report["leftovers"], [])
+
+
+# ---------------------------------------------------------------------------
+# Modules a newer manifest no longer lists
+# ---------------------------------------------------------------------------
+
+class RetiredModuleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Box(self)
+        self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        self.assertEqual(self.box.install("2d-engine", OTHER, "vector.zip")[0], 0)
+        self.newer = self.box.write_manifest(self.box.base / "newer-manifest.json", drop=("3d-engine",))
+
+    def run_newer(self, *args: object) -> tuple[int, dict]:
+        return self.box.run(*args, "--manifest", self.newer)
+
+    def test_status_reports_a_retired_module_as_not_in_manifest(self):
+        code, report = self.run_newer("status")
+        self.assertEqual(code, 0, report)
+        rows = {r["id"]: (r["status"], r["integrity"], r["name"]) for r in report["modules"]}
+        self.assertEqual(rows["3d-engine"], ("not-in-manifest", "ok", None))
+        self.assertEqual(rows["2d-engine"][:2], ("installed", "ok"))
+        code, report = self.run_newer("status", "--module", "3d-engine")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([(r["id"], r["status"]) for r in report["modules"]], [("3d-engine", "not-in-manifest")])
+        code, report = self.run_newer("list")
+        self.assertNotIn("3d-engine", [r["id"] for r in report["modules"]])
+
+    def test_a_retired_module_can_be_removed_but_never_installed(self):
+        path, digest = self.box.archive("engine-v2.zip", V2)
+        before_files, before_tree = self.box.files(), self.box.tree()
+        for args in (("install", "--module", "3d-engine", "--archive", path, "--sha256", digest),
+                     ("upgrade", "--module", "3d-engine", "--archive", path, "--sha256", digest),
+                     ("list", "--module", "3d-engine"), ("register-bundled", "--module", "3d-engine")):
+            with self.subTest(args[0]):
+                code, report = self.run_newer(*args)
+                self.assertEqual((code, report["error"]["code"]), (2, "unknown-module"), report)
+                self.assertEqual(self.box.files(), before_files)
+                self.assertEqual(self.box.tree(), before_tree)
+        code, report = self.run_newer("remove", "--module", "3d-engine", "--dry-run")
+        self.assertEqual((code, report["module"]["result"], report["module"]["inManifest"]), (0, "would-remove", False))
+        self.assertEqual(self.box.files(), before_files)
+
+        protected, other = self.box.protected(), self.box.module_files("2d-engine")
+        code, report = self.run_newer("remove", "--module", "3d-engine")
+        self.assertEqual(code, 0, report)
+        module = report["module"]
+        self.assertEqual((module["result"], module["inManifest"], module["name"], module["previousStatus"]),
+                         ("removed", False, None, "installed"))
+        self.assertTrue(any("no longer listed" in w for w in report["warnings"]), report["warnings"])
+        self.assertFalse((self.box.modules / "3d-engine").exists())
+        self.assertEqual(set(json.loads(self.box.state_file.read_text(encoding="utf-8"))["modules"]), {"2d-engine"})
+        self.assertEqual(self.box.module_files("2d-engine"), other)
+        self.assertEqual(self.box.protected(), protected)
+        self.assertEqual(self.box.work_folders(), [])
+        # Once it is no longer tracked, the retired id is unknown like any other.
+        code, report = self.run_newer("remove", "--module", "3d-engine")
+        self.assertEqual((code, report["error"]["code"]), (2, "unknown-module"), report)
+
+    def test_a_retired_module_whose_folder_is_gone_is_only_unregistered(self):
+        MM._rmtree(self.box.modules / "3d-engine")
+        code, report = self.run_newer("remove", "--module", "3d-engine")
+        self.assertEqual(code, 0, report)
+        self.assertEqual((report["module"]["result"], report["module"]["previousStatus"]), ("removed", "missing"))
+        self.assertEqual(set(json.loads(self.box.state_file.read_text(encoding="utf-8"))["modules"]), {"2d-engine"})
+
+    def test_remove_all_removes_retired_modules_too(self):
+        protected = self.box.protected()
+        code, report = self.run_newer("remove-all")
+        self.assertEqual(code, 0, report)
+        self.assertEqual({r["id"]: (r["result"], r["inManifest"]) for r in report["modules"]},
+                         {"2d-engine": ("removed", True), "3d-engine": ("removed", False)})
+        self.assertEqual(list(self.box.modules.iterdir()), [])
+        self.assertEqual(json.loads(self.box.state_file.read_text(encoding="utf-8"))["modules"], {})
+        self.assertEqual(self.box.protected(), protected)
+
+
+# ---------------------------------------------------------------------------
+# Helen-Suite-Setup.exe parity: the module_manager.py lines of helen-suite.iss, run for real
+# ---------------------------------------------------------------------------
+
+APP = "{app}"
+PYTHON_EXE = BS.join([APP, "runtime", "python", "python.exe"])
+MANAGER_SCRIPT = BS.join([APP, "wizard", "module_manager.py"])
+MODULES_DEST = BS.join([APP, "modules"]) + BS
+
+
+def iss_entries(section: str) -> list[dict[str, str]]:
+    """Parameter lines of one helen-suite.iss section (Inno doubles quotes inside quoted values)."""
+    entries: list[dict[str, str]] = []
+    current = None
+    for raw in ISS_FILE.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        header = re.fullmatch(r"\[([A-Za-z]+)\]", line)
+        if header:
+            current = header.group(1).lower()
+        elif current == section.lower():
+            params = {}
+            for match in re.finditer(r'\s*([A-Za-z]+):\s*("(?:[^"]|"")*"|[^;]*)\s*(?:;|$)', line):
+                value = match.group(2).strip()
+                params[match.group(1)] = value[1:-1].replace('""', '"') if value.startswith('"') else value
+            entries.append(params)
+    return entries
+
+
+def iss_tokens(parameters: str) -> list[str]:
+    return [quoted or bare for quoted, bare in re.findall(r'"([^"]*)"|(\S+)', parameters)]
+
+
+class SetupParityTests(unittest.TestCase):
+    """Copies module folders the way Helen-Suite-Setup.exe does for ticked Wave 2 components, then
+    runs the exact module_manager.py command lines of helen-suite.iss with {app} set to the sandbox."""
+
+    def setUp(self) -> None:
+        self.box = Box(self)
+        self.folders = {e["Components"]: e["DestDir"][len(MODULES_DEST):] for e in iss_entries("Files")
+                        if e["DestDir"].startswith(MODULES_DEST)}
+        self.register = [e for e in iss_entries("Run") if e["Filename"] == PYTHON_EXE]
+        self.cleanup = [e for e in iss_entries("UninstallRun") if e["Filename"] == PYTHON_EXE]
+        # CI writes the release manifest with real digests; setup installs it as {app}\manifest.json.
+        self.digests = {m.replace("-", "_"): sha256(f"{m} release archive".encode()) for m in MODULE_IDS}
+        self.box.write_manifest(**self.digests)
+        self.payloads = {"3d-engine": V1, "2d-engine": OTHER, "cad-bridge": {"bridge.py": b"BRIDGE = 1\n"},
+                         "expense-reporter": {"report.py": b"REPORT = 1\n"}, "task-driver": {"tasks.py": b"TASKS = 1\n"}}
+
+    def component(self, module_id: str) -> str:
+        return next(c for c, folder in self.folders.items() if folder == module_id)
+
+    def invoke(self, entry: dict[str, str]) -> tuple[int, dict]:
+        tokens = iss_tokens(entry["Parameters"])
+        self.assertEqual(tokens[:3], ["-I", "-B", MANAGER_SCRIPT])
+        argv = [t.replace(APP, str(self.box.root)) for t in tokens[3:]] + ["--json"]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = MM.main(argv, env=self.box.env)
+        return code, json.loads(out.getvalue())
+
+    def run_setup(self, *module_ids: str) -> list[tuple[int, dict]]:
+        """Inno copies the ticked components' folders, then runs only the [Run] lines whose
+        Components value is ticked."""
+        ticked = {self.component(m) for m in module_ids}
+        for module_id in module_ids:
+            self.box.place(module_id, self.payloads[module_id])
+        return [self.invoke(e) for e in self.register if e["Components"] in ticked]
+
+    def state(self) -> dict:
+        return json.loads(self.box.state_file.read_text(encoding="utf-8"))["modules"]
+
+    def test_every_module_component_registers_the_folder_its_files_entry_fills(self):
+        self.assertEqual(sorted(self.folders.values()), sorted(MODULE_IDS))
+        parser = MM.build_parser()
+        registered: dict[str, list] = {}
+        for entry in self.register:
+            registered.setdefault(entry["Components"], []).append(parser.parse_args(iss_tokens(entry["Parameters"])[3:]))
+            self.assertIn("waituntilterminated", entry["Flags"].split())
+        self.assertEqual(set(registered), set(self.folders))
+        for component, parsed in registered.items():
+            with self.subTest(component):
+                self.assertEqual(len(parsed), 1)
+                self.assertEqual((parsed[0].command, parsed[0].module, parsed[0].install_root),
+                                 ("register-bundled", self.folders[component], APP))
+        self.assertEqual(len(self.cleanup), 1)
+        args = parser.parse_args(iss_tokens(self.cleanup[0]["Parameters"])[3:])
+        self.assertEqual((args.command, args.module, args.install_root), ("remove-all", None, APP))
+        self.assertNotIn("Components", self.cleanup[0])  # runs on every uninstall, whatever was ticked
+        self.assertIn("waituntilterminated", self.cleanup[0]["Flags"].split())
+
+    def test_setup_registers_exactly_the_ticked_modules(self):
+        protected = self.box.protected()
+        results = self.run_setup("3d-engine", "cad-bridge")
+        self.assertEqual(len(results), 2)
+        for code, report in results:
+            self.assertEqual(code, 0, report)
+            self.assertEqual([r["result"] for r in report["modules"]], ["registered"])
+        state = self.state()
+        self.assertEqual(set(state), {"3d-engine", "cad-bridge"})
+        for module_id, entry in state.items():
+            self.assertEqual((entry["action"], entry["sha256"]), ("bundled", self.digests[module_id.replace("-", "_")]))
+            self.assertEqual(entry["files"], len(expected_files(self.payloads[module_id])))
+        code, report = self.box.run("status")
+        self.assertEqual({r["id"]: (r["status"], r["integrity"], r["action"]) for r in report["modules"]},
+                         {"3d-engine": ("installed", "ok", "bundled"), "cad-bridge": ("installed", "ok", "bundled")})
+        self.assertEqual(self.box.protected(), protected)
+        self.assertTrue(self.box.lock_is_free())
+
+        # Running setup again over the same install (a repair) writes neither the state file nor its backup.
+        backup = self.box.state_file.with_name("installed-modules.json.bak")
+        state_bytes, backup_bytes = self.box.state_file.read_bytes(), backup.read_bytes()
+        for code, report in self.run_setup("3d-engine", "cad-bridge"):
+            self.assertEqual((code, report["modules"][0]["result"]), (0, "unchanged"), report)
+        self.assertEqual((self.box.state_file.read_bytes(), backup.read_bytes()), (state_bytes, backup_bytes))
+
+        # A registered bundled module upgrades later from its release archive like any other.
+        path, digest = self.box.archive("engine-v2.zip", V2)
+        self.box.write_manifest(**{**self.digests, "3d_engine": digest})
+        code, report = self.box.run("upgrade", "--module", "3d-engine", "--archive", path)
+        self.assertEqual((code, report["module"]["result"], report["module"]["previousStatus"]),
+                         (0, "upgraded", "installed"), report)
+        self.assertEqual(self.box.module_files("3d-engine"), expected_files(V2))
+
+    def test_ticked_module_without_a_release_digest_stays_untracked(self):
+        self.box.write_manifest(**{**self.digests, "task_driver": MM.DIGEST_PLACEHOLDER})
+        [(code, report)] = self.run_setup("task-driver")
+        self.assertEqual((code, report["error"]["code"]), (2, "checksum"), report)
+        self.assertIn("stays untracked", report["error"]["message"])
+        self.assertFalse(self.box.state_file.exists())
+        self.assertFalse(self.box.lock_file.exists())
+        code, report = self.box.run("status")
+        self.assertEqual([(r["id"], r["status"]) for r in report["modules"]], [("task-driver", "untracked")])
+
+    def test_register_bundled_without_a_module_syncs_every_copied_folder(self):
+        self.box.write_manifest(**{**self.digests, "task_driver": MM.DIGEST_PLACEHOLDER})
+        self.box.place("3d-engine", V1)
+        self.box.place("task-driver", self.payloads["task-driver"])
+        code, report = self.box.run("register-bundled")
+        self.assertEqual(code, 0, report)
+        self.assertEqual({r["id"]: r["result"] for r in report["modules"]},
+                         {"3d-engine": "registered", "2d-engine": "not-present", "cad-bridge": "not-present",
+                          "expense-reporter": "not-present", "task-driver": "skipped"})
+        self.assertTrue(any(w.startswith("task-driver:") and "left untracked" in w for w in report["warnings"]))
+        self.assertEqual(set(self.state()), {"3d-engine"})
+        state_bytes = self.box.state_file.read_bytes()
+        code, report = self.box.run("register-bundled")
+        self.assertEqual({r["id"]: r["result"] for r in report["modules"]}["3d-engine"], "unchanged")
+        self.assertEqual(self.box.state_file.read_bytes(), state_bytes)
+
+        # A newer setup copied other files for the same release: a dry run only reports it, a real
+        # run records the new tree so status checks against what is on disk now.
+        self.box.put(self.box.modules / "3d-engine" / "bin" / "adapter.py", b"print('patched by setup')\n")
+        before_files, before_tree = self.box.files(), self.box.tree()
+        code, report = self.box.run("register-bundled", "--module", "3d-engine", "--dry-run")
+        self.assertEqual((code, report["modules"][0]["result"]), (0, "would-register"), report)
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+        code, report = self.box.run("register-bundled", "--module", "3d-engine")
+        self.assertEqual((code, report["modules"][0]["result"]), (0, "registered"), report)
+        self.assertEqual(self.box.state_file.with_name("installed-modules.json.bak").read_bytes(), state_bytes)
+        code, report = self.box.run("status", "--module", "3d-engine")
+        self.assertEqual((report["modules"][0]["integrity"], report["modules"][0]["action"]), ("ok", "bundled"))
+
+    def test_register_bundled_refusals_write_nothing(self):
+        self.box.write_manifest(**{**self.digests, "task_driver": MM.DIGEST_PLACEHOLDER})
+        self.box.place("task-driver", self.payloads["task-driver"])
+        outside = self.box.put(self.box.base / "elsewhere" / "keep.txt", b"outside the install\n").parent
+        make_dir_link(outside, self.box.modules / "3d-engine")
+        before_files, before_tree = self.box.files(), self.box.tree()
+        for args, expected in ((("register-bundled", "--module", "cad-bridge"), (2, "conflict")),
+                               (("register-bundled", "--module", "task-driver"), (2, "checksum")),
+                               (("register-bundled", "--module", "3d-engine"), (2, "unsafe-target")),
+                               (("register-bundled", "--module", "gut-layer"), (2, "core-protected")),
+                               (("register-bundled", "--module", "not-a-module"), (2, "unknown-module")),
+                               (("register-bundled",), (2, "unsafe-target")),
+                               (("remove-all", "--module", "task-driver"), (1, "usage"))):
+            with self.subTest(args):
+                code, report = self.box.run(*args)
+                self.assertEqual((code, report["error"]["code"]), expected, report)
+                self.assertEqual(self.box.files(), before_files)
+                self.assertEqual(self.box.tree(), before_tree)
+        self.assertFalse(self.box.state_file.exists())
+        self.assertFalse(self.box.lock_file.exists())
+        self.assertEqual(tree_of(outside), {"keep.txt": b"outside the install\n"})
+
+    def test_uninstall_cleanup_removes_every_tracked_module_and_nothing_else(self):
+        self.run_setup("3d-engine", "task-driver")
+        path, digest = self.box.archive("vector.zip", OTHER)
+        self.box.write_manifest(**{**self.digests, "2d_engine": digest})
+        self.assertEqual(self.box.run("install", "--module", "2d-engine", "--archive", path)[0], 0)  # added later
+        notes = self.box.put(self.box.modules / "my-notes" / "keep.md", b"a folder the user made\n")
+        work = sorted([f".staging-cad-bridge-{TAG}", f".old-3d-engine-{TAG}"])
+        for name in work:
+            self.box.put(self.box.modules / name / "module.json", b"{}")
+        protected = self.box.protected()
+
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual({r["id"]: (r["result"], r["previousStatus"]) for r in report["modules"]},
+                         {m: ("removed", "installed") for m in ("2d-engine", "3d-engine", "task-driver")})
+        self.assertEqual(sorted(Path(p).name for p in report["workFolders"]), work)
+        self.assertEqual(sorted(p.name for p in self.box.modules.iterdir()), ["my-notes"])
+        self.assertEqual(notes.read_bytes(), b"a folder the user made\n")
+        self.assertEqual(self.state(), {})
+        self.assertEqual(self.box.protected(), protected)
+        # The lock file stays in State with the user's data, empty and released, so neither a later
+        # reinstall nor the uninstaller's confirmed delete of State is blocked by it.
+        self.assertEqual(self.box.lock_file.read_bytes(), b"")
+        self.assertTrue(self.box.lock_is_free())
+
+        # Running the cleanup line again finds nothing to do and writes nothing.
+        before_files, before_tree = self.box.files(), self.box.tree()
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual((code, report["modules"], report["workFolders"]), (0, [], []), report)
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+
+    def test_uninstall_cleanup_never_deletes_through_a_link(self):
+        self.run_setup("3d-engine")
+        outside = self.box.put(self.box.base / "elsewhere" / "keep.txt", b"outside the install\n").parent
+        MM._rmtree(self.box.modules / "3d-engine")
+        make_dir_link(outside, self.box.modules / "3d-engine")
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual([(r["id"], r["result"]) for r in report["modules"]], [("3d-engine", "unregistered-link-left")])
+        self.assertTrue(any("link or junction" in w for w in report["warnings"]), report["warnings"])
+        self.assertEqual(tree_of(outside), {"keep.txt": b"outside the install\n"})
+        self.assertTrue(MM._is_link(self.box.modules / "3d-engine"))
+        self.assertEqual(self.state(), {})
+
+    def test_uninstall_cleanup_dry_run_writes_nothing_and_a_failure_rolls_back(self):
+        self.run_setup("3d-engine", "cad-bridge")
+        before_files, before_tree = self.box.files(), self.box.tree()
+        code, report = self.box.run("remove-all", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual({r["id"]: r["result"] for r in report["modules"]},
+                         {"3d-engine": "would-remove", "cad-bridge": "would-remove"})
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+
+        real = MM.atomic_write
+
+        def flaky(path, data):
+            if Path(path).name == "installed-modules.json":
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+
+        with mock.patch.object(MM, "atomic_write", side_effect=flaky):
+            code, report = self.box.run("remove-all")
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        self.assertIn("every change was rolled back", report["error"]["message"])
+        self.assertEqual(self.box.files(), before_files)
+        self.assertEqual(self.box.tree(), before_tree)
+        self.assertEqual(self.box.work_folders(), [])
+        self.assertTrue(self.box.lock_is_free())
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -923,6 +1778,24 @@ class CommandLineTests(unittest.TestCase):
         proc = self.script("remove", "--module", "3d-engine")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse((self.box.modules / "3d-engine").exists())
+
+    def test_isolated_script_registers_bundled_modules_and_removes_them_all(self):
+        self.box.write_manifest(cad_bridge=sha256(b"cad-bridge release archive"))
+        self.box.place("cad-bridge", OTHER)
+        proc = self.script("register-bundled", "--module", "cad-bridge")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Registered optional modules under", proc.stdout)
+        self.assertRegex(proc.stdout, r"cad-bridge\s+registered")
+        proc = self.script("remove-all", "--module", "cad-bridge")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        proc = self.script("remove-all")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("Removed optional modules under", proc.stdout)
+        self.assertRegex(proc.stdout, r"cad-bridge\s+removed")
+        self.assertFalse((self.box.modules / "cad-bridge").exists())
+        proc = self.script("remove-all")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("No optional modules are tracked.", proc.stdout)
 
     def test_exit_codes(self):
         path, digest = self.box.archive("engine.zip", V1)

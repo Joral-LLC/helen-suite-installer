@@ -6,9 +6,11 @@
 ; below and writes the release manifest (module digests filled in) that CI passes as
 ; /DManifestFile=<release manifest>. Without /DManifestFile the repository manifest.json is used.
 ;
-; Per-user install into {localappdata}\Helen with no administrator rights. The only programs
-; it runs are the bundled python.exe (isolated mode, through Run-First-Run-Wizard.cmd) and
-; cmd.exe for that .cmd file. No other scripting host is used.
+; Per-user install into {localappdata}\Helen with no administrator rights (no command-line
+; override to an all-users install). The only programs it runs are the bundled
+; runtime\python\python.exe in isolated mode (-I -B), started directly for module_manager.py and
+; through cmd.exe for Run-First-Run-Wizard.cmd. No other Python or scripting host is used, and
+; both scripts get --install-root "{app}" so they never guess the install folder.
 ; AI vendor CLIs are never bundled; the First-Run Wizard points users to the official installers.
 ;
 ; Staged payload layout expected under StageDir (prepared and pinned by CI from manifest.json):
@@ -47,9 +49,9 @@ AppVerName=Helen Suite {#AppVersion}
 AppPublisher=Helen Suite contributors
 DefaultDirName={localappdata}\Helen
 DefaultGroupName=Helen Suite
+LicenseFile=..\..\LICENSE
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=commandline
 UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -128,39 +130,77 @@ Source: "{#StageDir}\modules\task-driver\*"; DestDir: "{app}\modules\task-driver
 
 [Icons]
 Name: "{autoprograms}\Helen Suite\Helen"; Filename: "{app}\launcher\{#LauncherExe}"; WorkingDir: "{app}"; Components: core\desktop_launcher
-Name: "{autoprograms}\Helen Suite\Helen First-Run Setup"; Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--pause-on-exit"; WorkingDir: "{app}\wizard"; Components: core\first_run_wizard
+Name: "{autoprograms}\Helen Suite\Helen First-Run Setup"; Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--pause-on-exit --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Components: core\first_run_wizard
 Name: "{autoprograms}\Helen Suite\Uninstall Helen Suite"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Helen"; Filename: "{app}\launcher\{#LauncherExe}"; WorkingDir: "{app}"; Components: core\desktop_launcher; Tasks: desktopicon
 
 [Run]
+; Record each optional module this setup copied in {app}\State\installed-modules.json, with the
+; manifest's SHA-256 and the tree on disk, so module_manager.py can upgrade, check and remove it.
+Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module 3d-engine"; WorkingDir: "{app}"; StatusMsg: "Registering optional module 3d-engine..."; Flags: runhidden waituntilterminated logoutput; Components: modules\engine_3d
+Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module 2d-engine"; WorkingDir: "{app}"; StatusMsg: "Registering optional module 2d-engine..."; Flags: runhidden waituntilterminated logoutput; Components: modules\engine_2d
+Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module cad-bridge"; WorkingDir: "{app}"; StatusMsg: "Registering optional module cad-bridge..."; Flags: runhidden waituntilterminated logoutput; Components: modules\cad_bridge
+Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module expense-reporter"; WorkingDir: "{app}"; StatusMsg: "Registering optional module expense-reporter..."; Flags: runhidden waituntilterminated logoutput; Components: modules\expense_reporter
+Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module task-driver"; WorkingDir: "{app}"; StatusMsg: "Registering optional module task-driver..."; Flags: runhidden waituntilterminated logoutput; Components: modules\task_driver
 ; Post-install checkbox (ticked by default; skipped for silent installs).
-Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--pause-on-exit"; WorkingDir: "{app}\wizard"; Description: "Run the Helen First-Run Setup Wizard now"; Flags: postinstall nowait skipifsilent; Components: core\first_run_wizard
+Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--pause-on-exit --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Description: "Run the Helen First-Run Setup Wizard now"; Flags: postinstall nowait skipifsilent; Components: core\first_run_wizard
 
 [UninstallRun]
 ; Remove only this install's helen, mnemonic-vault and gut-layer MCP entries from the AI seat
 ; configs (each file is backed up first). Other servers and settings are left untouched.
-Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--unwire --non-interactive --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Flags: runhidden waituntilterminated; RunOnceId: "HelenUnwireSeats"
+; Both run, and finish, before any file is removed.
+Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--unwire --non-interactive --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "HelenUnwireSeats"
+; Remove every optional module module_manager.py tracks (bundled or added later) and its own work
+; folders. Untracked folders under {app}\modules are left alone.
+Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" remove-all --install-root ""{app}"""; WorkingDir: "{app}"; Flags: runhidden waituntilterminated skipifdoesntexist logoutput; RunOnceId: "HelenRemoveModules"
 
 [UninstallDelete]
-; Runtime files and caches created after install. {app}\State is deliberately not listed.
-Type: filesandordirs; Name: "{app}\runtime"
-Type: filesandordirs; Name: "{app}\launcher"
-Type: filesandordirs; Name: "{app}\ui"
-Type: filesandordirs; Name: "{app}\operating-layer"
-Type: filesandordirs; Name: "{app}\mnemonic-vault"
-Type: filesandordirs; Name: "{app}\gut-layer"
-Type: filesandordirs; Name: "{app}\wizard"
-Type: filesandordirs; Name: "{app}\modules"
-Type: filesandordirs; Name: "{app}\logs"
-Type: filesandordirs; Name: "{app}\cache"
+; Only empty folders are removed here; nothing is deleted recursively. The files this setup
+; copied are removed from its own uninstall log, tracked modules by module_manager.py remove-all
+; above, and a folder this setup created (it holds a .helen-owned marker) is deleted by the
+; Pascal code below. A folder that existed before Helen was installed, and {app}\State unless
+; the user confirms, are never emptied.
+Type: dirifempty; Name: "{app}\runtime"
+Type: dirifempty; Name: "{app}\launcher"
+Type: dirifempty; Name: "{app}\ui"
+Type: dirifempty; Name: "{app}\operating-layer"
+Type: dirifempty; Name: "{app}\mnemonic-vault"
+Type: dirifempty; Name: "{app}\gut-layer"
+Type: dirifempty; Name: "{app}\wizard"
+Type: dirifempty; Name: "{app}\modules"
+Type: dirifempty; Name: "{app}\logs"
+Type: dirifempty; Name: "{app}\cache"
 Type: dirifempty; Name: "{app}"
 
 [Code]
 const
   PurgeSwitch = '/PURGEUSERDATA';
+  OwnerMarker = '.helen-owned';
+  OwnedFolderCount = 9;
+  ReparsePointAttribute = $400;
 
 var
   PurgeUserData: Boolean;
+  FolderForeign: array of Boolean;
+
+{ Top-level folders this setup creates and may delete again on uninstall. modules is not listed:
+  module_manager.py remove-all owns it. State is not listed: it is deleted only on request. }
+function OwnedFolder(I: Integer): String;
+begin
+  case I of
+    0: Result := 'runtime';
+    1: Result := 'launcher';
+    2: Result := 'ui';
+    3: Result := 'operating-layer';
+    4: Result := 'mnemonic-vault';
+    5: Result := 'gut-layer';
+    6: Result := 'wizard';
+    7: Result := 'logs';
+    8: Result := 'cache';
+  else
+    Result := '';
+  end;
+end;
 
 function CommandLineHas(const Switch: String): Boolean;
 var
@@ -175,8 +215,66 @@ begin
     end;
 end;
 
+{ True for a symbolic link, junction or other reparse point. Helen never deletes through one. }
+function IsReparsePoint(const Path: String): Boolean;
+var
+  Rec: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Rec) then
+  begin
+    Result := (Rec.Attributes and ReparsePointAttribute) <> 0;
+    FindClose(Rec);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  I: Integer;
+  Dir: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    { A folder that is already there without the marker belongs to someone else: never mark it. }
+    SetArrayLength(FolderForeign, OwnedFolderCount);
+    for I := 0 to OwnedFolderCount - 1 do
+    begin
+      Dir := ExpandConstant('{app}\') + OwnedFolder(I);
+      FolderForeign[I] := DirExists(Dir) and (IsReparsePoint(Dir) or not FileExists(Dir + '\' + OwnerMarker));
+    end;
+  end
+  else if (CurStep = ssPostInstall) and (GetArrayLength(FolderForeign) = OwnedFolderCount) then
+  begin
+    for I := 0 to OwnedFolderCount - 1 do
+    begin
+      Dir := ExpandConstant('{app}\') + OwnedFolder(I);
+      if (not FolderForeign[I]) and DirExists(Dir) and (not IsReparsePoint(Dir)) and
+         (not FileExists(Dir + '\' + OwnerMarker)) then
+        if not SaveStringToFile(Dir + '\' + OwnerMarker,
+          'Created by Helen Suite Setup. Uninstalling Helen Suite deletes this folder.' + #13#10, False) then
+          Log('Could not mark ' + Dir);
+    end;
+  end;
+end;
+
+procedure DeleteOwnedFolder(const Dir: String);
+begin
+  if not DirExists(Dir) then
+    Exit;
+  if IsReparsePoint(Dir) then
+    Log('Left ' + Dir + ': it is a link or junction')
+  else if FileExists(Dir + '\' + OwnerMarker) then
+  begin
+    if not DelTree(Dir, True, True, True) then
+      Log('Could not delete ' + Dir);
+  end
+  else if not RemoveDir(Dir) then
+    Log('Left ' + Dir + ': it was not created by this setup and is not empty');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
+  I: Integer;
   StateDir: String;
 begin
   StateDir := ExpandConstant('{app}\State');
@@ -192,9 +290,14 @@ begin
   end
   else if CurUninstallStep = usPostUninstall then
   begin
+    for I := 0 to OwnedFolderCount - 1 do
+      DeleteOwnedFolder(ExpandConstant('{app}\') + OwnedFolder(I));
+    RemoveDir(ExpandConstant('{app}\modules'));
     if PurgeUserData and DirExists(StateDir) then
     begin
-      if not DelTree(StateDir, True, True, True) then
+      if IsReparsePoint(StateDir) then
+        Log('Left ' + StateDir + ': it is a link or junction')
+      else if not DelTree(StateDir, True, True, True) then
         Log('Could not delete ' + StateDir);
     end;
     RemoveDir(ExpandConstant('{app}'));
