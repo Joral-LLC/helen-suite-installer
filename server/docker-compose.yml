@@ -19,7 +19,8 @@
 # Image contract for every Helen image: runs as the non-root HELEN_UID:HELEN_GID with a read-only
 # root filesystem, keeps state under /data, writes scratch files to /tmp, and answers
 # GET /healthz over HTTP on its container port (mnemonic-git-hub serves SSH on 2222 and health on
-# 8081, which is not published). curl is in each image for the healthcheck.
+# 8081, which is not published, and reads SSH keys from /etc/helen/ssh/authorized_keys). curl is
+# in each image for the healthcheck.
 
 name: helen-server
 
@@ -109,6 +110,15 @@ services:
       - "${HELEN_BIND_ADDRESS:-127.0.0.1}:${HELEN_GIT_SSH_PORT:-2222}:2222"
     volumes:
       - "mnemonic-git-data:/data"
+      # authorized_keys lives in a root-owned folder outside HELEN_DATA_DIR and is mounted
+      # read-only, so the container user can read the keys but never change them. Docker does not
+      # create the folder; install-helen-server.sh does.
+      - type: bind
+        source: "${HELEN_SSH_AUTH_DIR:?set HELEN_SSH_AUTH_DIR in .env}"
+        target: "/etc/helen/ssh"
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8081/healthz"]
       interval: 30s

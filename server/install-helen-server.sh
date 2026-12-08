@@ -6,19 +6,23 @@
 #      --profile gpu the NVIDIA driver lists a GPU and the NVIDIA Container Toolkit is installed.
 #      HELEN_* and COMPOSE_* variables inherited from the calling shell are cleared first, because
 #      Docker Compose would let them override the env file.
-#   2. Paths: no symbolic link may appear in the data dir path, in a service folder, or (with
-#      --install-systemd) in the install dir path, and every existing service folder must belong
-#      to HELEN_UID:HELEN_GID. With --install-systemd the unit
-#      runs as root, so the install dir, env file, data dir and unit folder, and every folder above
-#      them up to /, must be owned by root (or by the user running this script, when that is not
-#      root) and must not be writable by group or others.
-#   3. Settings: an existing env file is checked for missing keys and for empty or CHANGE_ME values;
-#      it is never edited. A new one is built from .env.example in a private temporary folder, with
-#      a fresh 64-character random hex value for every empty secret.
+#   2. Paths: no symbolic link may appear in the data dir path, in a service folder, in the SSH key
+#      folder path, or (with --install-systemd) in the install dir path, and every existing service
+#      folder must belong to HELEN_UID:HELEN_GID. The SSH key folder (HELEN_SSH_AUTH_DIR) must lie
+#      outside the data dir, and it and every folder above it must be owned by root (or by the user
+#      running this script, when that is not root) and must not be writable by group or others.
+#      With --install-systemd the unit runs as root, so the same rule covers the install dir, env
+#      file, data dir and unit folder and every folder above them, the bundle files and unit it
+#      keeps, and the docker and env programs the unit runs, including every link on the way.
+#   3. Settings: an existing env file must use only plain KEY=VALUE lines that Docker Compose reads
+#      the same way, and is checked for missing keys and for empty or CHANGE_ME values; it is never
+#      edited. A new one is built from .env.example in a private temporary folder, with a fresh
+#      64-character random hex value for every empty secret.
 #   4. "docker compose config" validates the stack with the chosen profile against those settings,
 #      and "docker image inspect" checks that every image the profile needs is on this host.
 #   5. Writes: a new env file is staged in its own folder and hard-linked into place (mode 600), so
-#      it is either complete or absent and never replaces a file; the data folders are created;
+#      it is either complete or absent and never replaces a file; the data folders are created; the
+#      SSH key folder (mode 755) and an empty authorized_keys (mode 644) are created when missing;
 #      with --install-systemd the bundle is copied into the install dir and helen-server.service is
 #      written (and enabled when it goes to the system unit folder). The stack is not started.
 #
@@ -38,6 +42,8 @@ readonly unit_name="helen-server.service"
 readonly system_unit_dir="/etc/systemd/system"
 readonly root_install_dir="/opt/helen/server"
 readonly root_data_dir="/var/lib/helen/server"
+readonly root_ssh_dir="/etc/helen/ssh"
+readonly ssh_keys_name="authorized_keys"
 readonly placeholder="CHANGE_ME"
 # Paths end up in the env file, in systemd unit lines and in printed commands, so only plain
 # characters are accepted (no spaces, quotes, "$", "%" or "#").
@@ -46,15 +52,22 @@ readonly uint_re='^[0-9]+$'
 readonly mode_re='^[0-7]{3,4}$'
 readonly secret_key_re='_(TOKEN|SECRET)$'
 readonly hex64_re='^[0-9a-f]{64}$'
+# The only env file line (besides empty lines and "#" comments) that this script and Docker Compose
+# read the same way: an upper-case key, "=", and a value without quotes, spaces, "#", "$" or "\".
+readonly env_line_re='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/@+:,=~%-]*)$'
 readonly core_dirs=(web-portal mcp-gateway mnemonic-git update-feed)
 readonly gpu_dirs=(ollama-models gpu-switchboard render-daemon)
 readonly bundle_files=(docker-compose.yml .env.example install-helen-server.sh README.md)
-# Compose variables that would change which project, files or profiles a unit starts.
-readonly compose_env_vars=(COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_FILE COMPOSE_ENV_FILES)
+# The unit starts Compose through "env -i" with only this PATH, so no variable of the service
+# manager (HELEN_*, COMPOSE_* or any other) reaches it.
+readonly env_bin="/usr/bin/env"
+readonly unit_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+readonly max_links=40
 
 profile="core"
 env_file=""
 data_dir=""
+ssh_dir=""
 install_dir=""
 systemd_dir=""
 install_systemd=0
@@ -88,6 +101,9 @@ meta_mode=""
 profile_args=()
 service_dirs=()
 example_keys=()
+env_keys=()
+declare -A example_settings=()
+declare -A env_settings=()
 inherited_vars=()
 profile_images=()
 missing_images=()
@@ -135,6 +151,10 @@ Options:
   --data-dir PATH        Folder for persistent data (default: /var/lib/helen/server as root,
                          otherwise ${XDG_STATE_HOME:-$HOME/.local/state}/helen/server). Must
                          match HELEN_DATA_DIR when the env file already exists.
+  --ssh-auth-dir PATH    Folder that holds authorized_keys for mnemonic-git-hub, mounted read-only
+                         (default: /etc/helen/ssh as root, otherwise
+                         ${XDG_CONFIG_HOME:-$HOME/.config}/helen/ssh). Must lie outside the data
+                         dir and match HELEN_SSH_AUTH_DIR when the env file already exists.
   --install-systemd      Copy the bundle into the install dir and write helen-server.service so
                          the stack starts at boot. With the default unit folder it also runs
                          systemctl daemon-reload and enable.
@@ -149,11 +169,14 @@ Options:
   -h, --help             Show this help.
 
 With --install-systemd the unit runs as root, so the install dir, env file, data dir and unit
-folder, and every folder above them, must be owned by root (or by the user running this script,
-when that is not root) and must not be writable by group or others.
+folder, and every folder above them, the bundle files and unit the installer keeps, and the docker
+and env programs the unit runs, must be owned by root (or by the user running this script, when
+that is not root) and must not be writable by group or others. The SSH key folder must pass the
+same rule on every install.
 
 Docker Compose lets shell variables override the env file, so this script clears every HELEN_*
-and COMPOSE_* variable it inherits, and the unit unsets them too.
+and COMPOSE_* variable it inherits, and the unit starts Compose through "env -i" with a fixed PATH.
+The env file may only hold empty lines, "#" comments and plain KEY=VALUE lines.
 
 Installer-only environment overrides: HELEN_DOCKER_BIN (docker CLI), HELEN_NVIDIA_SMI_BIN
 (nvidia-smi), HELEN_NVIDIA_HOOK_BIN (nvidia-container-runtime-hook).
@@ -179,6 +202,8 @@ parse_args() {
       --env-file=*) env_file="${1#*=}"; shift ;;
       --data-dir) need_value "$@"; data_dir="$2"; shift 2 ;;
       --data-dir=*) data_dir="${1#*=}"; shift ;;
+      --ssh-auth-dir) need_value "$@"; ssh_dir="$2"; shift 2 ;;
+      --ssh-auth-dir=*) ssh_dir="${1#*=}"; shift ;;
       --install-dir) need_value "$@"; install_dir="$2"; shift 2 ;;
       --install-dir=*) install_dir="${1#*=}"; shift ;;
       --systemd-dir) need_value "$@"; systemd_dir="$2"; shift 2 ;;
@@ -200,7 +225,8 @@ parse_args() {
   if [[ -n "$install_dir" && $install_systemd -eq 0 ]]; then
     usage_error "--install-dir only applies together with --install-systemd"
   fi
-  if [[ "$env_file" == *=* || "$data_dir" == *=* || "$install_dir" == *=* || "$systemd_dir" == *=* ]]; then
+  if [[ "$env_file" == *=* || "$data_dir" == *=* || "$ssh_dir" == *=* || "$install_dir" == *=* ||
+    "$systemd_dir" == *=* ]]; then
     usage_error "paths must not contain '='"
   fi
   return 0
@@ -242,21 +268,40 @@ absolute_path() {
   printf '%s' "$result"
 }
 
-# Value of the last KEY= line in an env file, with one pair of surrounding quotes removed.
-# Returns 1 when the key is absent.
-env_value() {
-  local file="$1" key="$2" line value="" found=1
-  local dq='^"(.*)"$' sq="^'(.*)'\$"
+# Reads an env file into the associative array named by $2, and its keys in file order into the
+# array named by $3. Only syntax that this parser and Docker Compose read the same way is accepted:
+# empty lines, lines that start with "#", and lines that match env_line_re. Compose would read
+# "export", quotes, spaces, "#", "$", "\" or a continued line differently, and with a repeated key
+# the last copy would win, so each of those is refused with its line number. Values are never
+# printed, because they may be secrets.
+parse_env_file() {
+  local file="$1" line number=0 key
+  local -n parsed_values="$2" parsed_keys="$3"
   while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    if [[ "$line" == "$key="* ]]; then
-      value="${line#*=}"
-      found=0
+    number=$((number + 1))
+    [[ -n "$line" && "$line" != "#"* ]] || continue
+    if [[ "$line" == *$'\r'* ]]; then
+      refuse "$file has Windows line endings (line $number); convert it with: sed -i 's/\\r\$//' $file"
     fi
+    if [[ ! "$line" =~ $env_line_re ]]; then
+      refuse "$file line $number is not a plain KEY=VALUE line. Docker Compose reads export, quotes, spaces, #, \$ and \\ in its own way, so only an upper-case key, '=' and a value of letters, digits and . _ / @ + : , = ~ % - are accepted. The file was left untouched."
+    fi
+    key="${BASH_REMATCH[1]}"
+    if [[ -n "${parsed_values[$key]+set}" ]]; then
+      refuse "$file sets $key more than once (again on line $number); keep one line. The file was left untouched."
+    fi
+    parsed_values[$key]="${BASH_REMATCH[2]}"
+    parsed_keys+=("$key")
   done <"$file"
-  [[ $found -eq 0 ]] || return 1
-  if [[ "$value" =~ $dq || "$value" =~ $sq ]]; then
-    value="${BASH_REMATCH[1]}"
+}
+
+# A path setting of the existing env file: an absolute plain path in canonical form, or refused.
+env_path_setting() {
+  local key="$1" value="${env_settings[$1]-}" canonical
+  [[ "$value" =~ $safe_path_re ]] || refuse "$key in $env_file must be an absolute plain path, not '$value'"
+  canonical="$(realpath -m -s -- "$value")"
+  if [[ "$canonical" != "$value" ]]; then
+    refuse "$key=$value in $env_file is not in canonical form; write it as $canonical (no '.', '..', '//' or trailing '/'). The file was left untouched."
   fi
   printf '%s' "$value"
 }
@@ -298,31 +343,85 @@ trusted_owner() {
   [[ "$1" == 0 || ("$run_uid" != 0 && "$1" == "$run_uid") ]]
 }
 
-# A root service reads this path, so it and every folder above it up to / must be owned by root
-# (or by the user running this script, when that is not root) and must not be writable by group or
-# others. Parts that do not exist yet are skipped; this script creates them later.
-check_trusted_path() {
-  local label="$1" path="$2" owners
-  if [[ "$run_uid" == 0 ]]; then
-    owners="root"
-  else
+# One file, folder or link that root relies on must be owned by root (or by the user running this
+# script, when that is not root). A file or folder must also not be writable by group or others; a
+# link always shows mode 777, and who may replace it is decided by the folder that holds it.
+check_trusted_entry() {
+  local label="$1" path="$2" owners="root"
+  if [[ "$run_uid" != 0 ]]; then
     owners="root or uid $run_uid"
   fi
+  read_meta "$path"
+  if ! trusted_owner "$meta_uid"; then
+    refuse "$label: $path belongs to uid $meta_uid, but root relies on it, so it must belong to $owners"
+  fi
+  if [[ ! -L "$path" ]] && ((8#$meta_mode & 8#022)); then
+    refuse "$label: $path can be changed by its group or by other users (mode $meta_mode); run: chmod go-w $path"
+  fi
+}
+
+# A root service reads this path, so it and every folder above it up to / must pass
+# check_trusted_entry, and none of them may be a symbolic link. Parts that do not exist yet are
+# skipped; this script creates them later.
+check_trusted_path() {
+  local label="$1" path="$2"
   refuse_links "$label" "$path"
   while [[ ! -e "$path" ]]; do
     path="$(dirname -- "$path")"
   done
   while :; do
-    read_meta "$path"
-    if ! trusted_owner "$meta_uid"; then
-      refuse "$label: $path belongs to uid $meta_uid, but a systemd unit may only use paths owned by $owners"
-    fi
-    if ((8#$meta_mode & 8#022)); then
-      refuse "$label: $path can be changed by its group or by other users (mode $meta_mode); run: chmod go-w $path"
-    fi
+    check_trusted_entry "$label" "$path"
     [[ "$path" != / ]] || break
     path="$(dirname -- "$path")"
   done
+}
+
+# The root unit runs this program by its path. The path is walked the way the kernel resolves it,
+# one part at a time from /, and every folder, link and link target on the way, and the program
+# file itself, must pass check_trusted_entry. Links are allowed (/bin, alternatives) but followed.
+check_trusted_program() {
+  local label="$1" path="$2" walked="" rest seg next target links=0
+  [[ "$path" == /* ]] || refuse "$label: $path is not an absolute path"
+  check_trusted_entry "$label" /
+  rest="${path#/}"
+  while [[ -n "$rest" ]]; do
+    seg="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then
+      rest="${rest#*/}"
+    else
+      rest=""
+    fi
+    case "$seg" in
+      "" | .) continue ;;
+      ..) walked="${walked%/*}"; continue ;;
+    esac
+    next="$walked/$seg"
+    [[ -e "$next" || -L "$next" ]] || refuse "$label: $next does not exist"
+    check_trusted_entry "$label" "$next"
+    if [[ ! -L "$next" ]]; then
+      walked="$next"
+      continue
+    fi
+    links=$((links + 1))
+    ((links <= max_links)) || refuse "$label: $path passes more than $max_links symbolic links"
+    target="$(readlink -- "$next")" && [[ -n "$target" ]] || refuse "$label: cannot read the symbolic link $next"
+    if [[ "$target" == /* ]]; then
+      walked=""
+      target="${target#/}"
+    fi
+    rest="$target${rest:+/$rest}"
+  done
+  [[ -n "$walked" && -f "$walked" && -x "$walked" ]] || refuse "$label: $path is not an executable regular file"
+}
+
+# A bundle file or unit that the installer keeps because its bytes already match is used by the
+# root unit as it is, so it must still be a regular file (not a link) and pass check_trusted_entry.
+check_kept_file() {
+  local label="$1" path="$2"
+  if [[ -L "$path" || ! -f "$path" ]]; then
+    refuse "$label: $path is not a regular file; remove it and rerun"
+  fi
+  check_trusted_entry "$label" "$path"
 }
 
 compose_cmd() {
@@ -381,7 +480,7 @@ ensure_private_dir() {
 
 check_tools() {
   local tool
-  for tool in realpath od tr id mkdir chmod chown cat stat dirname grep sed ln mv rm mktemp cmp; do
+  for tool in realpath readlink od tr id mkdir chmod chown cat stat dirname grep sed ln mv rm mktemp cmp; do
     command -v "$tool" >/dev/null 2>&1 || refuse "the required tool '$tool' was not found on PATH"
   done
   [[ -r /dev/urandom ]] || refuse "/dev/urandom is not readable, so no secrets can be generated"
@@ -398,13 +497,7 @@ check_bundle() {
   run_dir="$script_dir"
   [[ -f "$compose_file" && -r "$compose_file" ]] || refuse "docker-compose.yml is missing next to this script"
   [[ -f "$example_file" && -r "$example_file" ]] || refuse ".env.example is missing next to this script"
-  local line key_re='^([A-Z][A-Z0-9_]*)='
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line%$'\r'}"
-    if [[ "$line" =~ $key_re ]]; then
-      example_keys+=("${BASH_REMATCH[1]}")
-    fi
-  done <"$example_file"
+  parse_env_file "$example_file" example_settings example_keys
   [[ ${#example_keys[@]} -gt 0 ]] || refuse ".env.example lists no settings"
 }
 
@@ -487,11 +580,12 @@ check_env_file() {
   [[ -r "$env_file" ]] || refuse "$env_file is not readable by $(id -un)"
   env_exists=1
 
-  local key value missing=() unset_values=()
+  parse_env_file "$env_file" env_settings env_keys
+  local key missing=() unset_values=()
   for key in "${example_keys[@]}"; do
-    if ! value="$(env_value "$env_file" "$key")"; then
+    if [[ -z "${env_settings[$key]+set}" ]]; then
       missing+=("$key")
-    elif is_placeholder "$value"; then
+    elif is_placeholder "${env_settings[$key]}"; then
       unset_values+=("$key")
     fi
   done
@@ -508,9 +602,7 @@ check_env_file() {
   if ((8#$meta_mode & 8#077)); then
     warn "$env_file can be read or changed by other users (mode $meta_mode); run: chmod 600 $env_file"
   fi
-  local bundle_tag env_tag
-  bundle_tag="$(env_value "$example_file" HELEN_IMAGE_TAG || true)"
-  env_tag="$(env_value "$env_file" HELEN_IMAGE_TAG)"
+  local bundle_tag="${example_settings[HELEN_IMAGE_TAG]-}" env_tag="${env_settings[HELEN_IMAGE_TAG]-}"
   if [[ -n "$bundle_tag" && "$env_tag" != "$bundle_tag" ]]; then
     warn "$env_file pins HELEN_IMAGE_TAG=$env_tag but this bundle is $bundle_tag; edit it by hand to upgrade"
   fi
@@ -518,11 +610,11 @@ check_env_file() {
 
 check_identity() {
   if [[ $env_exists -eq 1 ]]; then
-    env_uid="$(env_value "$env_file" HELEN_UID)"
-    env_gid="$(env_value "$env_file" HELEN_GID)"
+    env_uid="${env_settings[HELEN_UID]-}"
+    env_gid="${env_settings[HELEN_GID]-}"
   elif [[ "$run_uid" == 0 ]]; then
-    env_uid="$(env_value "$example_file" HELEN_UID)"
-    env_gid="$(env_value "$example_file" HELEN_GID)"
+    env_uid="${example_settings[HELEN_UID]-}"
+    env_gid="${example_settings[HELEN_GID]-}"
   else
     env_uid="$run_uid"
     env_gid="$run_gid"
@@ -534,15 +626,9 @@ check_identity() {
 }
 
 check_data_dir() {
-  local from_env="" canonical
+  local from_env=""
   if [[ $env_exists -eq 1 ]]; then
-    from_env="$(env_value "$env_file" HELEN_DATA_DIR)"
-    [[ "$from_env" =~ $safe_path_re ]] ||
-      refuse "HELEN_DATA_DIR in $env_file must be an absolute plain path, not '$from_env'"
-    canonical="$(realpath -m -s -- "$from_env")"
-    if [[ "$canonical" != "$from_env" ]]; then
-      refuse "HELEN_DATA_DIR=$from_env in $env_file is not in canonical form; write it as $canonical (no '.', '..', '//' or trailing '/'). The file was left untouched."
-    fi
+    from_env="$(env_path_setting HELEN_DATA_DIR)"
   fi
   if [[ -n "$data_dir" ]]; then
     data_dir="$(absolute_path "--data-dir" "$data_dir")"
@@ -606,6 +692,52 @@ check_data_dir() {
   fi
 }
 
+# mnemonic-git-hub reads authorized_keys from HELEN_SSH_AUTH_DIR through a read-only mount. Root
+# edits that file, so the folder must not be one the containers can write (anything in or around
+# the data dir), and it and every folder above it must belong to root and not be writable by group
+# or others; otherwise the container user could swap in a link and turn root's next edit against
+# another file.
+check_ssh_dir() {
+  local from_env="" keys
+  if [[ $env_exists -eq 1 ]]; then
+    from_env="$(env_path_setting HELEN_SSH_AUTH_DIR)"
+  fi
+  if [[ -n "$ssh_dir" ]]; then
+    ssh_dir="$(absolute_path "--ssh-auth-dir" "$ssh_dir")"
+    if [[ -n "$from_env" && "$from_env" != "$ssh_dir" ]]; then
+      refuse "--ssh-auth-dir $ssh_dir differs from HELEN_SSH_AUTH_DIR=$from_env in $env_file; the env file is never edited"
+    fi
+  elif [[ -n "$from_env" ]]; then
+    ssh_dir="$from_env"
+  elif [[ "$run_uid" == 0 ]]; then
+    ssh_dir="$root_ssh_dir"
+  else
+    ssh_dir="$(absolute_path "--ssh-auth-dir" "${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}/helen/ssh")"
+  fi
+  if [[ "$ssh_dir/" == "$data_dir/"* || "$data_dir/" == "$ssh_dir/"* ]]; then
+    refuse "the SSH key folder $ssh_dir must be outside the data dir $data_dir and must not contain it, because the containers can write there; choose another --ssh-auth-dir"
+  fi
+  check_trusted_path "SSH key folder" "$ssh_dir"
+  if [[ ! -e "$ssh_dir" ]]; then
+    local parent
+    parent="$(dirname -- "$ssh_dir")"
+    while [[ ! -e "$parent" ]]; do
+      parent="$(dirname -- "$parent")"
+    done
+    [[ -d "$parent" && -w "$parent" && -x "$parent" ]] ||
+      refuse "cannot create the SSH key folder $ssh_dir: $parent is not writable by $(id -un); run as root or choose another --ssh-auth-dir"
+    return 0
+  fi
+  [[ -d "$ssh_dir" ]] || refuse "SSH key folder $ssh_dir exists and is not a folder"
+  keys="$ssh_dir/$ssh_keys_name"
+  if [[ -e "$keys" || -L "$keys" ]]; then
+    check_kept_file "SSH key file" "$keys"
+  else
+    [[ -w "$ssh_dir" && -x "$ssh_dir" ]] ||
+      refuse "cannot create $keys: $ssh_dir is not writable by $(id -un); run as root"
+  fi
+}
+
 check_install_dir() {
   [[ $install_systemd -eq 1 ]] || return 0
   local name path
@@ -634,9 +766,8 @@ check_install_dir() {
 }
 
 render_unit() {
-  local compose unset_list
-  compose="$(compose_cmd)"
-  unset_list="${example_keys[*]} ${compose_env_vars[*]}"
+  local start
+  start="$env_bin -i PATH=$unit_path $(compose_cmd)"
   unit_text="# Generated by install-helen-server.sh for profile '$profile'. Customise it with
 # \"systemctl edit $unit_name\" rather than editing this file.
 [Unit]
@@ -649,10 +780,10 @@ Wants=network-online.target
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$install_dir
-# Settings come only from the env file: Docker Compose would let these variables override it.
-UnsetEnvironment=$unset_list
-ExecStart=$compose up -d --remove-orphans
-ExecStop=$compose down
+# Settings come only from the env file. Docker Compose would let HELEN_* and COMPOSE_* variables
+# override it, so it starts with an empty environment (env -i) and a fixed PATH.
+ExecStart=$start up -d --remove-orphans
+ExecStop=$start down
 TimeoutStartSec=15min
 
 [Install]
@@ -687,10 +818,25 @@ check_systemd() {
 
 check_trust() {
   [[ $install_systemd -eq 1 ]] || return 0
+  local name path
   check_trusted_path "install dir" "$install_dir"
   check_trusted_path "env file" "$env_file"
   check_trusted_path "data dir" "$data_dir"
   check_trusted_path "unit folder" "$systemd_dir"
+  # Files kept because their bytes already match are used as they are, so each must pass the same
+  # rule as a freshly written one. Files that differ are replaced by a new file and need no check.
+  for name in "${bundle_files[@]}"; do
+    path="$install_dir/$name"
+    if [[ -e "$path" ]] && cmp -s -- "$script_dir/$name" "$path"; then
+      check_kept_file "install dir" "$path"
+    fi
+  done
+  if [[ "$unit_state" == unchanged ]]; then
+    check_kept_file "unit file" "$unit_file"
+  fi
+  # Root runs these two programs on every start and stop.
+  check_trusted_program "Docker CLI" "$docker_path"
+  check_trusted_program "env program" "$env_bin"
 }
 
 # The settings docker compose validates: the existing env file, or the new one built in a private
@@ -712,6 +858,7 @@ prepare_settings() {
       value="${BASH_REMATCH[2]}"
       case "$key" in
         HELEN_DATA_DIR) value="$data_dir" ;;
+        HELEN_SSH_AUTH_DIR) value="$ssh_dir" ;;
         HELEN_UID) value="$env_uid" ;;
         HELEN_GID) value="$env_gid" ;;
         *)
@@ -821,6 +968,27 @@ create_data_dirs() {
   done
 }
 
+# The SSH key folder belongs to the user running this script (root on a server) with mode 755, and
+# authorized_keys starts empty with mode 644: the container user can read the keys but never change
+# them. An existing authorized_keys is never replaced.
+create_ssh_dir() {
+  local keys="$ssh_dir/$ssh_keys_name" empty
+  if [[ ! -d "$ssh_dir" ]]; then
+    mkdir -p -- "$ssh_dir"
+    chmod 755 -- "$ssh_dir"
+    say "created $ssh_dir (mode 755)"
+  fi
+  if [[ -e "$keys" ]]; then
+    say "kept $keys"
+    return 0
+  fi
+  ensure_private_dir
+  empty="$private_dir/$ssh_keys_name"
+  : >"$empty"
+  publish_new_file "$empty" "$keys" 644
+  say "created $keys (mode 644, empty); add one public key per line"
+}
+
 # The install dir holds the bundle the unit runs. Each file is staged next to its target and renamed
 # over the previous copy in one step; the env file in the same folder is never touched.
 install_bundle() {
@@ -892,6 +1060,16 @@ print_dry_run() {
       say "would create $data_dir/$sub (mode 750, uid $env_uid, gid $env_gid)"
     fi
   done
+  if [[ -d "$ssh_dir" ]]; then
+    say "would keep $ssh_dir"
+  else
+    say "would create $ssh_dir (mode 755)"
+  fi
+  if [[ -e "$ssh_dir/$ssh_keys_name" ]]; then
+    say "would keep $ssh_dir/$ssh_keys_name"
+  else
+    say "would create $ssh_dir/$ssh_keys_name (mode 644, empty)"
+  fi
   if [[ $install_systemd -eq 1 ]]; then
     if [[ "$install_dir" == "$script_dir" ]]; then
       say "would run the stack from $install_dir, where the bundle already is"
@@ -945,6 +1123,7 @@ main() {
   check_env_file
   check_identity
   check_data_dir
+  check_ssh_dir
   check_install_dir
   check_systemd
   check_trust
@@ -964,6 +1143,7 @@ main() {
     publish_env
   fi
   create_data_dirs
+  create_ssh_dir
   if [[ $install_systemd -eq 1 ]]; then
     install_bundle
     install_unit

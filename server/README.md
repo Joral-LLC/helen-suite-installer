@@ -60,23 +60,30 @@ sudo systemctl start helen-server.service
 ```
 
 As root with `--install-systemd`, the installer uses these locations unless you pass
-`--install-dir`, `--env-file` or `--data-dir`:
+`--install-dir`, `--env-file`, `--data-dir` or `--ssh-auth-dir`:
 
 | What | Default |
 |---|---|
 | Install dir (the unit runs the stack from here) | `/opt/helen/server` |
 | Env file, mode 600 | `/opt/helen/server/.env` |
 | Data dir | `/var/lib/helen/server` |
+| SSH key folder, mode 755 | `/etc/helen/ssh` |
 | Unit | `/etc/systemd/system/helen-server.service` |
 
 The installer copies the four bundle files into the install dir, so the unit never runs from the
 unpacked folder. It writes the unit and runs `systemctl daemon-reload` and
 `systemctl enable helen-server.service`, but it does not start the stack.
 
-The unit runs as root, so the installer refuses to write anything unless the install dir, the env
-file, the data dir and the unit folder, and every folder above each of them up to `/`, belong to
-root and cannot be changed by group or others. No symbolic link may appear in the install dir or
-data dir path, or in a service folder.
+The unit runs as root, so the installer refuses to write anything unless all of these belong to
+root and cannot be changed by group or others:
+
+- the install dir, the env file, the data dir and the unit folder, and every folder above each of
+  them up to `/`;
+- each bundle file and the unit that the installer keeps because it already matches;
+- the `docker` program the unit runs and `/usr/bin/env`, with every folder and symbolic link on
+  the way to them.
+
+No symbolic link may appear in the install dir or data dir path, or in a service folder.
 
 Other options:
 
@@ -85,7 +92,8 @@ Other options:
 - Without `--install-systemd`, the env file goes next to the script, and the last line of the
   output is the `docker compose ... up -d` command that starts the stack.
 - As a user other than root, the data dir defaults to
-  `${XDG_STATE_HOME:-$HOME/.local/state}/helen/server`, the install dir to
+  `${XDG_STATE_HOME:-$HOME/.local/state}/helen/server`, the SSH key folder to
+  `${XDG_CONFIG_HOME:-$HOME/.config}/helen/ssh`, the install dir to
   `${XDG_DATA_HOME:-$HOME/.local/share}/helen/server`, and `--install-systemd` needs
   `--systemd-dir` (a unit folder you can write; `systemctl` is then not run).
 
@@ -96,7 +104,11 @@ Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check fai
 Docker Compose lets variables set in the calling shell override the env file. The installer
 therefore clears every `HELEN_*` and `COMPOSE_*` variable it inherits before it calls Docker. It
 reads only three of them first, as installer options: `HELEN_DOCKER_BIN`, `HELEN_NVIDIA_SMI_BIN`
-and `HELEN_NVIDIA_HOOK_BIN`. The unit lists the same names under `UnsetEnvironment=`.
+and `HELEN_NVIDIA_HOOK_BIN`.
+
+The unit goes further. It starts Compose through `/usr/bin/env -i` with a fixed `PATH`, so no
+variable of the service manager reaches Compose, whatever its name. Variables set with
+`systemctl set-environment` or in a drop-in are ignored too.
 
 When the installer inherited any of these variables, the start command it prints begins with
 `env -u NAME ...` so a copied command behaves the same way. To run Compose by hand, use a shell
@@ -111,8 +123,13 @@ where `env | grep -E '^(HELEN|COMPOSE)_'` prints nothing.
 - An existing env file is never overwritten or edited. The installer stops if it lacks a setting
   from `.env.example` or still holds an empty or `CHANGE_ME` value, and lists what to add. It warns
   when other users can read the file, and when its `HELEN_IMAGE_TAG` differs from the bundle.
-- `HELEN_DATA_DIR` in an existing env file must be an absolute path in canonical form, and must
-  equal `--data-dir` when you pass both.
+- Every line of the env file must be empty, a comment that starts with `#`, or `KEY=VALUE` with
+  an upper-case key. Values may use letters, digits and `. _ / @ + : , = ~ % -`. The installer
+  refuses quotes, spaces, `export`, `$`, `\`, a `#` after a value, Windows line endings and any
+  key set twice, and names the line. Docker Compose reads those in its own way, so the installer
+  and Compose could otherwise see different settings.
+- `HELEN_DATA_DIR` and `HELEN_SSH_AUTH_DIR` in an existing env file must be absolute paths in
+  canonical form, and must equal `--data-dir` and `--ssh-auth-dir` when you pass those.
 - Published ports bind to `HELEN_BIND_ADDRESS`, which defaults to `127.0.0.1`. Keep it there and
   let desktops in through the TLS reverse proxy described next.
 
@@ -159,23 +176,29 @@ and open that port in the firewall only for the desktops that need it.
 
 Access is by public key. The keys live in one OpenSSH `authorized_keys` file:
 
-- Host path: `HELEN_DATA_DIR/mnemonic-git/authorized_keys`, which is
-  `/var/lib/helen/server/mnemonic-git/authorized_keys` with the root defaults. The container sees
-  it as `/data/authorized_keys`.
+- Host path: `HELEN_SSH_AUTH_DIR/authorized_keys`, which is `/etc/helen/ssh/authorized_keys`
+  with the root defaults. The folder is outside `HELEN_DATA_DIR` on purpose: the containers can
+  write to the data dir, and a key file there could be swapped for a link that turns the next
+  edit by root against another file.
+- Owner root. The folder has mode 755 and the file mode 644, so the container user can read the
+  keys but cannot change them. Compose mounts the folder read-only at `/etc/helen/ssh`.
 - Format: one public key per line, `<type> <base64 key> <comment>`, for example
   `ssh-ed25519 AAAAC3Nza... user@workstation`. Lines that start with `#` are comments.
-- Owner `HELEN_UID:HELEN_GID` (`10001:10001` with the root defaults), mode 600.
+
+The installer creates the folder and an empty `authorized_keys` when they are missing. It refuses
+a folder inside the data dir or one that holds the data dir, a symbolic link anywhere in the path,
+and a folder, a folder above it or a key file that is not owned by root or that group or others
+can change.
 
 To add a key from the file `user.pub`:
 
 ```sh
-sudo tee -a /var/lib/helen/server/mnemonic-git/authorized_keys < user.pub > /dev/null
-sudo chown 10001:10001 /var/lib/helen/server/mnemonic-git/authorized_keys
-sudo chmod 600 /var/lib/helen/server/mnemonic-git/authorized_keys
+sudo tee -a /etc/helen/ssh/authorized_keys < user.pub > /dev/null
 ```
 
-To revoke a key, delete its line. The SSH user name and the repository paths come from the
-`mnemonic-git-hub` image, not from this bundle.
+The file keeps its owner and mode, so no `chown` or `chmod` is needed. To revoke a key, delete
+its line. The SSH user name and the repository paths come from the `mnemonic-git-hub` image, not
+from this bundle.
 
 ## Upgrade
 
@@ -201,12 +224,13 @@ sudo systemctl daemon-reload
 
 ## Backup and restore
 
-All service state is in the folders under `HELEN_DATA_DIR`, and the env file holds the secrets.
-Back up both while the stack is stopped, so no file changes during the copy:
+All service state is in the folders under `HELEN_DATA_DIR`, the env file holds the secrets, and
+`HELEN_SSH_AUTH_DIR` holds the SSH keys. Back up all three while the stack is stopped, so no file
+changes during the copy:
 
 ```sh
 sudo systemctl stop helen-server.service
-sudo tar -czpf helen-server-backup.tar.gz -C / var/lib/helen/server opt/helen/server/.env
+sudo tar -czpf helen-server-backup.tar.gz -C / var/lib/helen/server opt/helen/server/.env etc/helen/ssh
 sudo systemctl start helen-server.service
 ```
 
@@ -227,8 +251,8 @@ sudo rm -r /opt/helen/server
 
 Stopping the unit runs `docker compose down`. Removing `/opt/helen/server` also deletes the env
 file and its secrets, so back it up first if you may reinstall. The data in
-`/var/lib/helen/server` stays until you delete it yourself. Remove the images with
-`docker image rm` when you no longer need them.
+`/var/lib/helen/server` and the keys in `/etc/helen/ssh` stay until you delete them yourself.
+Remove the images with `docker image rm` when you no longer need them.
 
 Without systemd, run the printed Compose command with `down` in place of `up -d`, then delete
 the env file and the data dir.
@@ -252,7 +276,8 @@ image must:
   (`mnemonic-git-hub` serves SSH on 2222 and health on 8081, which is not published);
 - require the token or secret Compose passes to it: `HELEN_MCP_GATEWAY_TOKEN` as a bearer token
   on `mcp-gateway`, and the matching `*_TOKEN` value on each `gpu` service;
-- for `mnemonic-git-hub`, read SSH keys from `/data/authorized_keys`.
+- for `mnemonic-git-hub`, read SSH keys from `/etc/helen/ssh/authorized_keys`, a read-only mount
+  of a root-owned file, and never expect to write that folder.
 
 This bundle does not build or test the images. Running the stack on a fresh host with real images
 is release gate G3 in `ARCHITECTURE-3-WAVE.md`.
