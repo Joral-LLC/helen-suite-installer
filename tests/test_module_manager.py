@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1361,7 +1362,11 @@ class LeftoverReportTests(unittest.TestCase):
             ".old-hand-made": ("unknown", None, False),
         }
         for name in expected:
-            self.box.put(self.box.modules / name / "module.json", b"{}")
+            if name.startswith((".old-3d-engine", ".removing-3d-engine")):
+                # Byte for byte the files of the installed copy: nothing in it is unique.
+                shutil.copytree(self.box.modules / "3d-engine", self.box.modules / name)
+            else:
+                self.box.put(self.box.modules / name / "module.json", b"{}")
         rows = self.leftovers()
         self.assertEqual({n: (r["kind"], r["module"], r["safeToDelete"]) for n, r in rows.items()}, expected)
         for name, row in rows.items():
@@ -1378,6 +1383,45 @@ class LeftoverReportTests(unittest.TestCase):
         self.assertFalse(rows[f".old-3d-engine-{TAG}"]["safeToDelete"])
         self.assertFalse(rows[f".removing-3d-engine-{TAG}"]["safeToDelete"])
         self.assertTrue(rows[f".failed-3d-engine-{TAG}"]["safeToDelete"])
+
+    def test_a_backup_is_judged_by_its_own_files_not_by_the_live_digest(self):
+        live = self.box.modules / "3d-engine"
+
+        def changed(d: Path) -> None:
+            shutil.copytree(live, d)
+            (d / "module.json").write_bytes(b'{"mine": 1}')
+
+        def extra(d: Path) -> None:
+            shutil.copytree(live, d)
+            self.box.put(d / "notes" / "only-here.md", b"unique\n")
+
+        cases = {
+            "identical": (lambda d: shutil.copytree(live, d), True),
+            "empty": (lambda d: d.mkdir(), True),
+            "identical subset": (lambda d: self.box.put(d / "module.json", (live / "module.json").read_bytes()), True),
+            "a file the user changed": (changed, False),
+            "a file the live copy lacks": (extra, False),
+        }
+        for label, (make, safe) in cases.items():
+            for kind in ("old", "removing"):
+                with self.subTest(label, kind=kind):
+                    backup = self.box.modules / f".{kind}-3d-engine-{TAG}"
+                    make(backup)
+                    # The live copy is installed and matches its recorded tree in every case.
+                    code, status = self.box.run("status", "--module", "3d-engine")
+                    self.assertEqual(status["modules"][0]["integrity"], "ok", status)
+                    row = self.leftovers()[backup.name]
+                    self.assertEqual(row["safeToDelete"], safe, row)
+                    before = {p.relative_to(backup).as_posix(): p.read_bytes() for p in backup.rglob("*") if p.is_file()}
+                    code, report = self.box.run("remove-all")
+                    self.assertEqual(code, 0, report)
+                    self.assertEqual(backup.exists(), not safe)
+                    if not safe:
+                        after = {p.relative_to(backup).as_posix(): p.read_bytes() for p in backup.rglob("*")
+                                 if p.is_file()}
+                        self.assertEqual(after, before)
+                        shutil.rmtree(backup)
+                    self.assertEqual(self.box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
 
     def test_previous_copy_left_by_an_incomplete_rollback_is_kept_and_labelled(self):
         v2, v2_digest = self.box.archive("engine-v2.zip", V2)
@@ -1694,8 +1738,8 @@ class SetupParityTests(unittest.TestCase):
         self.assertEqual(self.box.run("install", "--module", "2d-engine", "--archive", path)[0], 0)  # added later
         notes = self.box.put(self.box.modules / "my-notes" / "keep.md", b"a folder the user made\n")
         work = sorted([f".staging-cad-bridge-{TAG}", f".old-3d-engine-{TAG}"])
-        for name in work:
-            self.box.put(self.box.modules / name / "module.json", b"{}")
+        self.box.put(self.box.modules / f".staging-cad-bridge-{TAG}" / "module.json", b"{}")
+        shutil.copytree(self.box.modules / "3d-engine", self.box.modules / f".old-3d-engine-{TAG}")
         protected = self.box.protected()
 
         code, report = self.invoke(self.cleanup[0])
@@ -1787,6 +1831,64 @@ class SetupParityTests(unittest.TestCase):
         self.assertEqual(tree_of(self.box.modules / "cad-bridge"), cad_before)
         self.assertEqual(mine.read_bytes(), b"the user's own file\n")
 
+    def test_user_files_in_a_registered_module_are_never_adopted_or_deleted(self):
+        [(code, report)] = self.run_setup("3d-engine")
+        self.assertEqual(code, 0, report)
+        folder = self.box.modules / "3d-engine"
+        owned = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+        self.assertEqual(self.state()["3d-engine"]["inventory"], owned)
+        self.assertIn(MM.OWNER_MARKER, owned)
+        # The user adds files, then setup runs again (a repair, or the same version over it).
+        mine = self.box.put(folder / "presets" / "fast.json", b'{"mine": true}\n')
+        beside = self.box.put(folder / "notes.md", b"my notes\n")
+        [(code, report)] = self.run_setup("3d-engine")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["modules"][0]["untrackedFiles"], 2, report)
+        self.assertTrue(any("not put there by Helen" in w for w in report["warnings"]), report["warnings"])
+        self.assertEqual(self.state()["3d-engine"]["inventory"], owned)
+
+        code, report = self.box.run("remove-all", "--dry-run")
+        self.assertEqual((code, report["modules"][0]["result"]), (0, "would-remove-owned-files"), report)
+        self.assertNotIn("ownedFiles", report["modules"][0])
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual((report["modules"][0]["result"], report["modules"][0]["keptEntries"]),
+                         ("removed-owned-files", 2), report)
+        # Every Helen file is gone, the user's two files are byte for byte intact, and the folder
+        # stays only because it holds them.
+        self.assertEqual(sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*")),
+                         ["notes.md", "presets", "presets/fast.json"])
+        self.assertEqual((mine.read_bytes(), beside.read_bytes()), (b'{"mine": true}\n', b"my notes\n"))
+        self.assertEqual(self.state(), {})
+
+    def test_an_entry_recorded_before_inventories_is_trusted_only_while_unchanged(self):
+        self.run_setup("3d-engine", "task-driver")
+        doc = json.loads(self.box.state_file.read_text(encoding="utf-8"))
+        for entry in doc["modules"].values():
+            del entry["inventory"]
+        self.box.state_file.write_text(json.dumps(doc), encoding="utf-8")
+        mine = self.box.put(self.box.modules / "task-driver" / "mine.txt", b"the user's\n")
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        results = {r["id"]: r["result"] for r in report["modules"]}
+        self.assertEqual(results, {"3d-engine": "removed", "task-driver": "removed-owned-files"})
+        self.assertFalse((self.box.modules / "3d-engine").exists())
+        # The changed folder cannot tell Helen's files from the user's, so nothing in it is deleted.
+        self.assertEqual(mine.read_bytes(), b"the user's\n")
+        self.assertTrue((self.box.modules / "task-driver" / MM.OWNER_MARKER).exists())
+
+    def test_a_state_inventory_must_be_sorted_unique_and_relative(self):
+        self.run_setup("3d-engine")
+        good = self.box.state_file.read_bytes()
+        for bad in (["b.txt", "a.txt"], ["a.txt", "a.txt"], ["../escape.txt"], "a.txt", [1]):
+            with self.subTest(bad=bad):
+                doc = json.loads(good)
+                doc["modules"]["3d-engine"]["inventory"] = bad
+                self.box.state_file.write_text(json.dumps(doc), encoding="utf-8")
+                code, report = self.box.run("status")
+                self.assertEqual((code, report["error"]["code"]), (2, "state"), report)
+        self.box.state_file.write_bytes(good)
+
     def test_only_a_plain_marker_file_proves_ownership(self):
         folder = self.box.place("cad-bridge", self.payloads["cad-bridge"], marker=False)
         (folder / MM.OWNER_MARKER).mkdir()  # a folder with the marker's name is not the marker
@@ -1811,11 +1913,16 @@ class SetupParityTests(unittest.TestCase):
 
     def test_uninstall_keeps_every_work_folder_that_may_hold_the_only_copy(self):
         self.run_setup("3d-engine")
+        # The .old- copy of 3d-engine is identical to the installed one, so it is superseded; the
+        # .removing- copy of the same installed module differs, so it may hold the only copy.
         safe = sorted([f".staging-cad-bridge-{TAG}", f".failed-3d-engine-{TAG}", f".old-3d-engine-{TAG}"])
         unsafe = sorted([f".old-2d-engine-{TAG}", f".removing-cad-bridge-{TAG}", ".old-hand-made",
-                         f".removing-task-driver-{TAG}"])
+                         f".removing-task-driver-{TAG}", f".removing-3d-engine-{TAG}"])
         for name in safe + unsafe:
-            self.box.put(self.box.modules / name / "module.json", f'{{"copy": "{name}"}}'.encode())
+            if name == f".old-3d-engine-{TAG}":
+                shutil.copytree(self.box.modules / "3d-engine", self.box.modules / name)
+            else:
+                self.box.put(self.box.modules / name / "module.json", f'{{"copy": "{name}"}}'.encode())
         kept_before = {name: tree_of(self.box.modules / name) for name in unsafe}
 
         code, report = self.box.run("remove-all", "--dry-run")
@@ -1865,19 +1972,58 @@ class SetupParityTests(unittest.TestCase):
         install = step[step.index("if CurStep = ssInstall then"):step.index("else if (CurStep = ssPostInstall)")]
         self.assertIn("MarkNewModuleFolders();", install)
 
-    def test_uninstall_refuses_to_run_elevated(self):
+    def test_elevated_setup_repair_and_uninstall_are_owner_aware(self):
         text = ISS_FILE.read_text(encoding="utf-8-sig")
         setup = text[text.index("[Setup]"):text.index("[Languages]")]
         self.assertIn("PrivilegesRequired=lowest", setup.splitlines())
         self.assertNotIn("PrivilegesRequiredOverridesAllowed", text)
         code = text[text.index("[Code]"):]
-        self.assertEqual(code.count("function InitializeUninstall(): Boolean;"), 1)
-        body = code[code.index("function InitializeUninstall(): Boolean;"):code.index("function CommandLineHas")]
-        self.assertIn("if IsAdmin or IsAdminInstallMode then", body)
-        refusal = body[body.index("if IsAdmin or IsAdminInstallMode then"):]
+
+        def body(start: str, end: str) -> str:
+            self.assertEqual(code.count(start), 1, start)
+            return code[code.index(start):code.index(end)]
+
+        # One shared check: a process without an admin token passes; an elevated one passes only
+        # for a folder inside its own profile, and is refused (Result := False) everywhere else.
+        check = body("function ElevationAllowed(const Dir, Action: String): Boolean;", "function ElevationRefusal")
+        self.assertLess(check.index("Result := True;"), check.index("if not (IsAdmin or IsAdminInstallMode) then"))
+        own = check.index("if InsideOwnProfile(Dir) then")
+        self.assertLess(check.index("if not (IsAdmin or IsAdminInstallMode) then"), own)
+        self.assertIn("Exit;", check[own:check.index("Result := False;")])
+        self.assertGreater(check.index("Result := False;"), own)
+
+        # The three roots of this account's own profile, each matched case-insensitively and only
+        # strictly below the root with a path boundary (a profile named Admin2 is not inside Admin).
+        roots = body("function InsideOwnProfile(const Dir: String): Boolean;", "function ElevationAllowed")
+        for root in ("ExpandConstant('{localappdata}')", "ExpandConstant('{userappdata}')", "GetEnv('USERPROFILE')"):
+            self.assertIn(f"IsStrictlyInside(Dir, {root})", roots)
+        normal = body("function NormalizedFolder(const Path: String): String;", "function IsStrictlyInside")
+        self.assertIn("AddBackslash(Lowercase(ExpandFileName(Result)))", normal)
+        self.assertIn("StringChangeEx(Result, '/', '\\', True);", normal)
+        inside = body("function IsStrictlyInside(const Path, Root: String): Boolean;", "function InsideOwnProfile")
+        self.assertIn("if (P = '') or (R = '') then", inside)
+        self.assertIn("Result := (Length(P) > Length(R)) and (Copy(P, 1, Length(R)) = R);", inside)
+
+        # Setup and repair (PrepareToInstall runs after the folder is chosen, also when silent)
+        # and uninstall both use it on the resolved install folder.
+        prepare = body("function PrepareToInstall(var NeedsRestart: Boolean): String;", "function InitializeUninstall")
+        self.assertIn("if not ElevationAllowed(ExpandConstant('{app}'), 'setup') then", prepare)
+        self.assertIn("Result := ElevationRefusal(", prepare)
+        uninstall = body("function InitializeUninstall(): Boolean;", "function CommandLineHas")
+        self.assertLess(uninstall.index("Result := True;"),
+                        uninstall.index("if not ElevationAllowed(ExpandConstant('{app}'), 'uninstall') then"))
+        refusal = uninstall[uninstall.index("if not ElevationAllowed"):]
         self.assertIn("Result := False;", refusal)
-        self.assertLess(body.index("Result := True;"), body.index("if IsAdmin or IsAdminInstallMode then"))
         self.assertIn("if not UninstallSilent then", refusal)
+        self.assertNotIn("IsAdmin", uninstall)
+        self.assertNotIn("IsAdmin", prepare)
+
+    def test_the_owner_aware_rule_matches_its_documentation(self):
+        text = (support.REPO_ROOT / "CONSTRAINTS.md").read_text(encoding="utf-8")
+        section = text[text.index("## 4."):text.index("## 5.")]
+        for phrase in ("inside the current user's own profile", "another user's profile",
+                       "built-in Administrator", "`Admin2` never counts as inside one named `Admin`"):
+            self.assertIn(phrase, " ".join(section.split()))
 
 
 # ---------------------------------------------------------------------------

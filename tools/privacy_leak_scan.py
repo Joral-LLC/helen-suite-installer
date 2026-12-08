@@ -67,11 +67,13 @@ Exit codes: 0 clean, 2 findings, 1 usage, configuration or runtime error.
 from __future__ import annotations
 
 import argparse
+import bz2
 import codecs
 import hashlib
 import html
 import io
 import json
+import lzma
 import math
 import os
 import re
@@ -106,6 +108,12 @@ MAX_ARCHIVE_MEMBERS = 20000  # per top-level file, across every nesting level
 MAX_ARCHIVE_UNPACKED = 512 * 1024 * 1024  # per top-level file, across every nesting level
 MAX_COMPRESSION_RATIO = 200  # unpacked : packed, checked once a member or archive unpacks past 1 MiB
 RATIO_FLOOR = 1024 * 1024
+# A tar stream is checked block by block before tarfile parses it, so these caps hold before any
+# extended header (pax or GNU long name) is read into memory.
+TAR_BLOCK = 512
+MAX_TAR_HEADERS = 2 * MAX_ARCHIVE_MEMBERS + 2  # a member and its extended header, per member
+MAX_TAR_EXTENDED_HEADER = 1024 * 1024  # one pax or GNU long-name header body
+MAX_TAR_EXTENDED_TOTAL = 16 * 1024 * 1024  # every extended header body in one tar stream
 ARCHIVE_SEPARATOR = "!/"
 DENYLIST_ENV = "HELEN_LEAKSCAN_DENYLIST"
 DENYLIST_FILE_ENV = "HELEN_LEAKSCAN_DENYLIST_FILE"
@@ -968,7 +976,14 @@ def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, boo
                 if info.flag_bits & 0x1:
                     raise _ArchiveRefused("a member is encrypted")
                 if info.is_dir():
+                    # A folder entry carries nothing: no declared size, no stored bytes, the CRC of
+                    # empty data. Anything else could hide a body the scan would never read.
+                    if info.file_size or info.compress_size or info.CRC:
+                        raise _ArchiveRefused("a folder entry declares a size, stored bytes or a CRC")
                     budget.take(0)
+                    with archive.open(info) as handle:
+                        if handle.read(1):
+                            raise _ArchiveRefused("a folder entry carries data")
                     yield name, True, b""
                     continue
                 budget.take(info.file_size)
@@ -981,15 +996,174 @@ def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, boo
                     raise _ArchiveRefused("a member unpacks to a size other than the one it declares")
                 yield name, False, body
     except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error,
-            ValueError, OSError) as exc:
+            lzma.LZMAError, MemoryError, ValueError, OSError) as exc:
         raise _ArchiveRefused(f"zip archive cannot be read ({type(exc).__name__})") from exc
+
+
+def _tar_stream(data: bytes) -> bytes:
+    """The plain tar bytes of data (uncompressed, gzip, bzip2 or xz), decompressed with a hard cap
+    (the compression-ratio guard, at most MAX_ARCHIVE_UNPACKED). Every compressed stream must end
+    cleanly; a truncated, corrupt or oversized one is refused."""
+    cap = min(MAX_ARCHIVE_UNPACKED, max(RATIO_FLOOR, MAX_COMPRESSION_RATIO * len(data)))
+    if data[:2] == b"\x1f\x8b":
+        kind = "gzip"
+    elif data[:3] == b"BZh":
+        kind = "bzip2"
+    elif data[:6] == b"\xfd7zXZ\x00":
+        kind = "xz"
+    else:
+        return data
+    out = bytearray()
+    rest = data
+    while rest:  # concatenated streams are allowed; trailing bytes that are not one are refused
+        if kind == "gzip":
+            gz = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            while not gz.eof:
+                piece = gz.decompress(rest, cap + 1 - len(out))
+                out += piece
+                if len(out) > cap:
+                    raise _ArchiveRefused(f"the compressed tar stream unpacks past {cap} bytes (bomb guard)")
+                rest = gz.unconsumed_tail
+                if not gz.eof and not rest and not piece:
+                    raise _ArchiveRefused("the gzip stream is truncated")
+            rest = gz.unused_data
+            continue
+        dec = bz2.BZ2Decompressor() if kind == "bzip2" else lzma.LZMADecompressor(lzma.FORMAT_XZ)
+        piece = dec.decompress(rest, cap + 1 - len(out))
+        while True:
+            out += piece
+            if len(out) > cap:
+                raise _ArchiveRefused(f"the compressed tar stream unpacks past {cap} bytes (bomb guard)")
+            if dec.eof:
+                break
+            if dec.needs_input:
+                raise _ArchiveRefused(f"the {kind} stream is truncated")
+            piece = dec.decompress(b"", cap + 1 - len(out))
+        rest = dec.unused_data
+    return bytes(out)
+
+
+def _tar_number(field: bytes) -> int:
+    """A tar header number field: NUL or space terminated octal, or GNU base-256."""
+    if field[:1] and field[0] & 0x80:
+        value = int.from_bytes(field[1:], "big")
+        return -value if field[0] & 0x40 else value
+    text = field.split(b"\0", 1)[0].strip()
+    if not text:
+        return 0
+    try:
+        return int(text, 8)
+    except ValueError:
+        raise _ArchiveRefused("a tar header holds a corrupt number field") from None
+
+
+def _pax_size(body: bytes) -> int | None:
+    """The 'size' record of a pax extended header body, or None. Malformed records are refused."""
+    size = None
+    pos = 0
+    while pos < len(body):
+        if body[pos:].strip(b"\0") == b"":
+            break
+        space = body.find(b" ", pos)
+        if space < 0:
+            raise _ArchiveRefused("a pax header record is malformed")
+        try:
+            length = int(body[pos:space])
+        except ValueError:
+            raise _ArchiveRefused("a pax header record is malformed") from None
+        record = body[pos:pos + length]
+        if length <= space - pos + 1 or len(record) != length or not record.endswith(b"\n"):
+            raise _ArchiveRefused("a pax header record is malformed")
+        key, sep, value = record[space - pos + 1:-1].partition(b"=")
+        if not sep:
+            raise _ArchiveRefused("a pax header record is malformed")
+        if key == b"size":
+            try:
+                size = int(value)
+            except ValueError:
+                raise _ArchiveRefused("a pax header has a corrupt size record") from None
+            if size < 0:
+                raise _ArchiveRefused("a pax header has a corrupt size record")
+        pos += length
+    return size
+
+
+_TAR_ZERO_BLOCK = bytes(TAR_BLOCK)
+_TAR_EXTENDED = (b"x", b"g", b"L", b"K")  # pax local, pax global, GNU long name, GNU long link
+_TAR_NO_BODY = (b"1", b"2", b"3", b"4", b"5", b"6")  # links, devices, folders and pipes
+
+
+def _check_tar_stream(raw: bytes) -> int:
+    """Walk every 512-byte header of a plain tar stream before tarfile parses it, and return the
+    number of members. Each header checksum must match, each body must lie inside the stream,
+    extended headers must stay within MAX_TAR_EXTENDED_HEADER and MAX_TAR_EXTENDED_TOTAL, and the
+    stream must end with the two-block end-of-archive marker followed only by zero bytes. tarfile
+    alone stops quietly at a corrupt header after the first, which would end a scan early."""
+    if len(raw) % TAR_BLOCK:
+        raise _ArchiveRefused("the tar stream is not a whole number of 512-byte blocks (truncated)")
+    pos = headers = members = extended_total = 0
+    pending_size: int | None = None
+    while True:
+        block = raw[pos:pos + TAR_BLOCK]
+        if len(block) < TAR_BLOCK:
+            raise _ArchiveRefused("the tar stream ends without its end-of-archive marker (truncated)")
+        if block == _TAR_ZERO_BLOCK:
+            if raw[pos + TAR_BLOCK:pos + 2 * TAR_BLOCK] != _TAR_ZERO_BLOCK:
+                raise _ArchiveRefused("the tar end-of-archive marker is incomplete or followed by a header")
+            if raw[pos + 2 * TAR_BLOCK:].strip(b"\0"):
+                raise _ArchiveRefused("the tar stream holds data after its end-of-archive marker")
+            if pending_size is not None:
+                raise _ArchiveRefused("a tar extended header is not followed by a member")
+            return members
+        headers += 1
+        if headers > MAX_TAR_HEADERS:
+            raise _ArchiveRefused(f"more than {MAX_TAR_HEADERS} tar headers in one archive")
+        stored = _tar_number(block[148:156])
+        unsigned = sum(block[:148]) + 8 * 32 + sum(block[156:])
+        if stored != unsigned and stored != unsigned - 256 * sum(b > 127 for b in block[:148] + block[156:]):
+            raise _ArchiveRefused("a tar header checksum does not match (corrupt header)")
+        kind = block[156:157]
+        size = _tar_number(block[124:136])
+        if size < 0:
+            raise _ArchiveRefused("a tar header declares a negative size")
+        if kind == b"S":
+            raise _ArchiveRefused("a tar member is a GNU sparse file, which is not scanned")
+        if kind in _TAR_EXTENDED:
+            if size > MAX_TAR_EXTENDED_HEADER:
+                raise _ArchiveRefused(f"a tar extended header is {size} bytes, above the "
+                                      f"{MAX_TAR_EXTENDED_HEADER}-byte limit")
+            extended_total += size
+            if extended_total > MAX_TAR_EXTENDED_TOTAL:
+                raise _ArchiveRefused(f"tar extended headers exceed {MAX_TAR_EXTENDED_TOTAL} bytes in one archive")
+            body = raw[pos + TAR_BLOCK:pos + TAR_BLOCK + size]
+            if len(body) != size:
+                raise _ArchiveRefused("a tar extended header runs past the end of the stream (truncated)")
+            if kind in (b"x", b"g"):
+                override = _pax_size(body)
+                if kind == b"g" and override is not None:
+                    raise _ArchiveRefused("a global pax header sets a size for every member")
+                if override is not None:
+                    pending_size = override
+            body_size = size
+        else:
+            members += 1
+            if pending_size is not None:
+                size, pending_size = pending_size, None
+            body_size = 0 if kind in _TAR_NO_BODY else size
+        pos += TAR_BLOCK + -(-body_size // TAR_BLOCK) * TAR_BLOCK
+        if pos > len(raw):
+            raise _ArchiveRefused("a tar member's data runs past the end of the stream (truncated)")
 
 
 def _tar_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, bool, bytes]]:
     unpacked = 0
+    seen_members = 0
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+        raw = _tar_stream(data)
+        expected_members = _check_tar_stream(raw)
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
             for member in archive:
+                seen_members += 1
                 name = _member_name(member.name)
                 if member.isdir():
                     budget.take(0)
@@ -1014,7 +1188,9 @@ def _tar_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, boo
                 if len(body) != member.size:
                     raise _ArchiveRefused("a member unpacks to a size other than the one it declares")
                 yield name, False, body
-    except (tarfile.TarError, EOFError, zlib.error, ValueError, OSError) as exc:
+        if seen_members != expected_members:
+            raise _ArchiveRefused(f"tarfile read {seen_members} of the {expected_members} members in the stream")
+    except (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, MemoryError, ValueError, OSError) as exc:
         raise _ArchiveRefused(f"tar archive cannot be read ({type(exc).__name__})") from exc
 
 

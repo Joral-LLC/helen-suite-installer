@@ -8,7 +8,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import lzma
 import os
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -870,12 +872,39 @@ def leak_line(last: str) -> bytes:
 
 
 def zip_bytes(members: dict[str, bytes | None], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
-    """A zip whose members are {name: bytes}; a name ending in '/' with None is a folder entry."""
+    """A zip whose members are {name: bytes}; a name ending in '/' with None is a folder entry,
+    written the way zip tools write one: stored, with no size, no bytes and a zero CRC."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression) as archive:
         for name, data in members.items():
-            archive.writestr(name, b"" if data is None else data)
+            if data is None:
+                archive.mkdir(name)
+            else:
+                archive.writestr(name, data)
     return buf.getvalue()
+
+
+def zip_folder_entry(*, size: int = 0, payload: bytes = b"", crc: int = 0) -> bytes:
+    """A zip with one folder entry 'lib/' whose header declares size bytes (file_size), stores
+    payload (compress_size) and carries crc, as a crafted archive could, plus one clean file."""
+    info = zipfile.ZipInfo("lib/")
+    info.external_attr = (0o40755 << 16) | 0x10
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr(info, payload)
+        archive.writestr("lib/a.txt", b"fine\n")
+    data = bytearray(buf.getvalue())
+    for signature, crc_at, size_at in ((b"PK\x03\x04", 14, 22), (b"PK\x01\x02", 16, 24)):
+        at = data.find(signature)
+        struct.pack_into("<I", data, at + crc_at, crc)
+        struct.pack_into("<I", data, at + size_at, size)
+    return bytes(data)
+
+
+def tar_header_checksum(block: bytearray) -> None:
+    """Recompute the checksum field of one 512-byte tar header in place."""
+    block[148:156] = b" " * 8
+    block[148:156] = b"%06o\x00 " % sum(block)
 
 
 def tar_bytes(members: dict[str, bytes | None], mode: str = "w") -> bytes:
@@ -969,7 +998,7 @@ class NestedArchiveTests(unittest.TestCase):
             "encrypted.zip": (encrypted_zip(), "encrypted"),
             "corrupt.zip": (b"PK\x03\x04" + b"\x00" * 64, "cannot be read"),
             "corrupt.whl": (b"not a wheel at all", "cannot be read"),
-            "truncated.tar.gz": (tar_bytes({"a.txt": b"x" * 4096}, "w:gz")[:40], "cannot be read"),
+            "truncated.tar.gz": (tar_bytes({"a.txt": b"x" * 4096}, "w:gz")[:40], "gzip stream is truncated"),
             "traversal.zip": (zip_bytes({climb: b"fine\n"}), "path traversal"),
             "traversal.tar": (tar_bytes({climb: b"fine\n"}), "path traversal"),
             "absolute.tar": (tar_bytes({"/" + "srv/data.txt": b"fine\n"}), "absolute"),
@@ -1028,6 +1057,116 @@ class NestedArchiveTests(unittest.TestCase):
         proc = support.run_python(SCRIPT, "--no-default-denylist", "--payload", self.root, env=support.clean_env())
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("2 folder name(s), 4 archive member(s)", proc.stdout)
+
+
+class ArchiveIntegrityTests(unittest.TestCase):
+    """Crafted zip folder entries, damaged tar streams, oversized extended headers and corrupt
+    compressed streams are each reported as unscannable (exit 2), never scanned in part."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def refused(self, name: str, data: bytes) -> str:
+        """Scan one payload file and return the detail of its single unscannable finding."""
+        for old in self.root.iterdir():
+            old.unlink()
+        (self.root / name).write_bytes(data)
+        report = SCAN.scan_tree(self.root, payload=True)
+        rows = [f for f in report.findings if f.rule == "unscannable"]
+        self.assertEqual([f.path for f in rows], [name], report.findings)
+        code, stdout, _ = run_main("--payload", self.root, "--no-default-denylist")
+        self.assertEqual(code, SCAN.EXIT_FINDINGS, stdout)
+        self.assertIn("[unscannable]", stdout)
+        return rows[0].detail
+
+    def assert_clean(self, name: str, data: bytes) -> None:
+        for old in self.root.iterdir():
+            old.unlink()
+        (self.root / name).write_bytes(data)
+        report = SCAN.scan_tree(self.root, payload=True)
+        self.assertEqual(report.findings, [])
+
+    def test_a_zip_folder_entry_must_carry_nothing(self):
+        self.assert_clean("clean.zip", zip_folder_entry())
+        cases = {
+            "declared size": zip_folder_entry(size=5),
+            "stored bytes": zip_folder_entry(payload=b"hidden body"),
+            "stored bytes declared empty": zip_folder_entry(payload=b"hidden body", size=0),
+            "bad CRC": zip_folder_entry(crc=0x1234ABCD),
+        }
+        for label, data in cases.items():
+            with self.subTest(label):
+                self.assertIn("folder entry", self.refused("crafted.zip", data))
+
+    @staticmethod
+    def two_member_tar() -> bytes:
+        return tar_bytes({"a.txt": b"first\n", "b.txt": leak_line("9")})
+
+    def test_a_tar_without_its_end_marker_or_with_a_corrupt_header_fails_closed(self):
+        whole = self.two_member_tar()
+        self.assert_clean("ok.tar", tar_bytes({"a.txt": b"first\n"}))
+        end = 4 * 512  # two headers and two one-block bodies, then the end-of-archive marker
+        corrupt_second = bytearray(whole)
+        corrupt_second[2 * 512 + 10] ^= 0x20  # one bit of the second header's name, checksum unchanged
+        cases = {
+            "no end-of-archive marker": (whole[:end], "end-of-archive marker"),
+            "half an end marker": (whole[:end + 512], "end-of-archive marker"),
+            "truncated trailing header": (whole[:end] + whole[2 * 512:2 * 512 + 300], "512-byte blocks"),
+            "corrupt second header": (bytes(corrupt_second), "checksum does not match"),
+            "member body cut short": (whole[:3 * 512], "runs past the end of the stream"),
+            "data after the end marker": (whole + b"tail" + bytes(508), "after its end-of-archive marker"),
+        }
+        for label, (data, reason) in cases.items():
+            with self.subTest(label):
+                self.assertIn(reason, self.refused("damaged.tar", data))
+
+    def test_a_tar_member_whose_body_runs_past_the_stream_is_refused(self):
+        block = bytearray(self.two_member_tar()[:512])
+        block[124:136] = b"%011o\x00" % (64 * 1024)
+        tar_header_checksum(block)
+        self.assertIn("runs past the end", self.refused("long.tar", bytes(block) + bytes(1024)))
+
+    def test_oversized_pax_headers_are_refused_before_tarfile_parses_them(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            info = tarfile.TarInfo("a.txt")
+            info.pax_headers = {"comment": "x" * 4000}
+            info.size = 3
+            archive.addfile(info, io.BytesIO(b"ok\n"))
+        data = buf.getvalue()
+        self.assert_clean("pax.tar", data)
+        with mock.patch.object(SCAN, "MAX_TAR_EXTENDED_HEADER", 1024), \
+                mock.patch.object(SCAN.tarfile.TarInfo, "_proc_pax", side_effect=AssertionError("parsed")):
+            self.assertIn("extended header is", self.refused("pax.tar", data))
+        with mock.patch.object(SCAN, "MAX_TAR_EXTENDED_TOTAL", 2048):
+            self.assertIn("extended headers exceed", self.refused("pax.tar", data))
+        with mock.patch.object(SCAN, "MAX_TAR_HEADERS", 1):
+            self.assertIn("more than 1 tar headers", self.refused("pax.tar", data))
+
+    def test_corrupt_compressed_streams_fail_closed(self):
+        gz = bytearray(tar_bytes({"a.txt": os.urandom(4096)}, "w:gz"))
+        gz[len(gz) // 2] ^= 0xFF
+        xz_tar = lzma.compress(tar_bytes({"a.txt": os.urandom(4096)}), format=lzma.FORMAT_XZ)
+        bad_xz = bytearray(xz_tar)
+        bad_xz[len(bad_xz) // 2] ^= 0xFF
+        cases = {
+            "corrupt.tgz": (bytes(gz), "cannot be read"),
+            "truncated-xz.tar": (xz_tar[: len(xz_tar) // 2], "xz stream is truncated"),
+            "corrupt-xz.tar": (bytes(bad_xz), "LZMAError"),
+            "trailing.tgz": (tar_bytes({"a.txt": b"x\n"}, "w:gz") + b"not gzip", "cannot be read"),
+        }
+        for name, (data, reason) in cases.items():
+            with self.subTest(name):
+                self.assertIn(reason, self.refused(name, data))
+        self.assert_clean("ok.tar", xz_tar)  # an intact xz-compressed tar named .tar is read
+
+    def test_memory_errors_while_unpacking_are_unscannable(self):
+        with mock.patch.object(SCAN, "_check_tar_stream", side_effect=MemoryError()):
+            self.assertIn("MemoryError", self.refused("big.tar", tar_bytes({"a.txt": b"x\n"})))
+        with mock.patch.object(SCAN.zipfile.ZipFile, "infolist", side_effect=MemoryError()):
+            self.assertIn("MemoryError", self.refused("big.zip", zip_bytes({"a.txt": b"x\n"})))
 
 
 class RepositoryCleanTests(unittest.TestCase):

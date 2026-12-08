@@ -148,6 +148,10 @@ WORK_PREFIXES = (".staging-", ".old-", ".failed-", ".removing-")
 OWNER_MARKER = ".helen-owned"
 
 STATE_ENTRY_KEYS = ("sha256", "treeSha256", "files", "bytes", "releaseVersion", "installedAt", "action")
+# The files under a module folder that Helen put there (sorted relative paths). Uninstall deletes
+# only these; any other file in the folder is the user's and stays. An entry written before this
+# key existed is trusted only while its folder still matches its recorded tree.
+INVENTORY_KEY = "inventory"
 # "bundled": copied by Helen-Suite-Setup.exe and recorded with register-bundled.
 STATE_ACTIONS = ("install", "upgrade", "bundled")
 
@@ -579,8 +583,19 @@ def load_state(path: Path, catalog: Catalog) -> State:
             raise _state_problem(path, f"{where} is not a valid module id")
         if catalog.is_core(module_id):
             raise _state_problem(path, f"{where} names a Wave 1 Core component")
-        if not isinstance(entry, dict) or set(entry) != set(STATE_ENTRY_KEYS):
-            raise _state_problem(path, f"{where} must hold exactly {', '.join(STATE_ENTRY_KEYS)}")
+        if not isinstance(entry, dict) or set(entry) - {INVENTORY_KEY} != set(STATE_ENTRY_KEYS):
+            raise _state_problem(path, f"{where} must hold exactly {', '.join(STATE_ENTRY_KEYS)}, and may hold "
+                                       f"{INVENTORY_KEY}")
+        if INVENTORY_KEY in entry:
+            inventory = entry[INVENTORY_KEY]
+            if not isinstance(inventory, list) or not all(isinstance(rel, str) for rel in inventory) \
+                    or inventory != sorted(set(inventory)):
+                raise _state_problem(path, f"{where}: {INVENTORY_KEY} must be a sorted list of unique file paths")
+            try:
+                if any(safe_member_name(rel) != rel for rel in inventory):
+                    raise _state_problem(path, f"{where}: {INVENTORY_KEY} paths must be plain relative paths")
+            except ArchiveError as exc:
+                raise _state_problem(path, f"{where}: {INVENTORY_KEY}: {exc}") from exc
         try:
             check_digest(entry["sha256"], "sha256", StateError)
             check_digest(entry["treeSha256"], "treeSha256", StateError)
@@ -668,12 +683,27 @@ def _restore(path: Path, data: bytes | None) -> None:
         atomic_write(path, data)
 
 
+def make_writable(target: str | os.PathLike[str]) -> None:
+    """Let the owner delete target: clear the Windows read-only flag, or on POSIX add the owner's
+    write bit to target and its folder (plus read and search on folders) while keeping every bit
+    already set. A bare chmod(S_IWRITE) would leave a POSIX folder unreadable."""
+    if os.name == "nt":
+        os.chmod(target, stat.S_IWRITE)
+        return
+    for path in (os.fspath(target), os.path.dirname(os.fspath(target)) or "."):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        extra = stat.S_IWUSR | (stat.S_IRUSR | stat.S_IXUSR if stat.S_ISDIR(info.st_mode) else 0)
+        os.chmod(path, stat.S_IMODE(info.st_mode) | extra)
+
+
 def _rmtree(path: Path) -> None:
     def retry_writable(func: Callable[..., Any], target: str, exc: BaseException) -> None:
         if isinstance(exc, FileNotFoundError):
             return
         try:
-            os.chmod(target, stat.S_IWRITE)
+            make_writable(target)
             retry_transient(func, target)
         except OSError:
             raise exc from None
@@ -958,6 +988,26 @@ def extract_archive(path: Path, plan: ArchivePlan, dest: Path) -> None:
 def tree_digest(folder: Path) -> tuple[str, int, int]:
     """SHA-256 over every path and file digest under folder, plus file and byte counts. Links are
     recorded but never followed."""
+    digest, files, total, _ = tree_rows(folder)
+    return digest, files, total
+
+
+def tree_inventory(folder: Path) -> tuple[str, int, int, list[str], list[str]]:
+    """tree_digest plus the sorted relative paths of the plain files under folder and of every
+    other non-folder entry (links), which is never a file Helen copied."""
+    digest, files, total, rows = tree_rows(folder)
+    return (digest, files, total, [rel for kind, rel, _ in rows if kind == "F"],
+            [rel for kind, rel, _ in rows if kind == "L"])
+
+
+def file_digests(folder: Path) -> tuple[dict[str, str], bool]:
+    """{relative path: SHA-256} of the plain files under folder, and whether it holds any link."""
+    _, _, _, rows = tree_rows(folder)
+    return {rel: value for kind, rel, value in rows if kind == "F"}, any(kind == "L" for kind, _, _ in rows)
+
+
+def tree_rows(folder: Path) -> tuple[str, int, int, list[tuple[str, str, str]]]:
+    """tree_digest's digest, file and byte counts, and its sorted (kind, path, digest) rows."""
     rows: list[tuple[str, str, str]] = []
     files = 0
     total = 0
@@ -994,7 +1044,7 @@ def tree_digest(folder: Path) -> tuple[str, int, int]:
     overall = hashlib.sha256()
     for kind, rel, value in rows:
         overall.update(f"{kind}\0{rel}\0{value}\n".encode("utf-8", "surrogatepass"))
-    return overall.hexdigest(), files, total
+    return overall.hexdigest(), files, total, rows
 
 
 # ---------------------------------------------------------------------------
@@ -1136,13 +1186,34 @@ def _status_row(ctx: Context, module_id: str, name: str | None) -> dict[str, Any
     return row
 
 
+def backup_superseded(ctx: Context, module_id: str, backup: Path) -> bool:
+    """True when an .old- or .removing- folder holds nothing the live module folder lacks: no file
+    at all, or only files whose path and SHA-256 match a file in the live folder. The live
+    module's recorded digest alone never decides it."""
+    live = ctx.module_dir(module_id)
+    try:
+        saved, saved_links = file_digests(backup)
+        if saved_links:
+            return False
+        if not saved:
+            return True
+        if _is_link(live) or not live.is_dir():
+            return False
+        current, _ = file_digests(live)
+    except OSError:
+        return False
+    return all(rel in current and hmac.compare_digest(current[rel], digest) for rel, digest in saved.items())
+
+
 def describe_leftover(ctx: Context, child: Path) -> dict[str, Any]:
     """Classify a work folder an interrupted operation left in the modules folder.
 
     .staging- and .failed- folders only ever hold a copy unpacked from an archive, so they are
     safe to delete. An .old- or .removing- folder holds the previous copy of a module: after a
-    rollback that did not finish it can be the only copy, so it is called safe to delete only
-    when that module is installed again and its files match the recorded tree."""
+    rollback that did not finish it can be the only copy, and it may hold files the user changed
+    or added. It is called safe to delete only after its own files are read: when it holds no
+    file at all, or when every file in it is byte for byte the same file in the live module
+    folder. Any other file, a link, or a file that cannot be read keeps it."""
     match = _WORK_NAME_RE.fullmatch(child.name)
     kind = match.group("kind") if match else "unknown"
     module_id = match.group("id") if match else None
@@ -1151,10 +1222,10 @@ def describe_leftover(ctx: Context, child: Path) -> dict[str, Any]:
         row["safeToDelete"] = True
         row["note"] = (f"leftover from an interrupted module operation: {child}; it holds only files unpacked from "
                        "an archive, so it is safe to delete")
-    elif module_id is not None and ctx.presence(module_id) == "installed" and _tree_matches(ctx, module_id):
+    elif module_id is not None and backup_superseded(ctx, module_id, child):
         row["safeToDelete"] = True
-        row["note"] = (f"previous copy of {module_id} left by an interrupted operation: {child}; {module_id} is "
-                       "installed and its files match the recorded tree, so this copy can be deleted")
+        row["note"] = (f"previous copy of {module_id} left by an interrupted operation: {child}; it holds no file "
+                       f"that is not also, unchanged, in {ctx.module_dir(module_id)}, so this copy can be deleted")
     else:
         target = module_id or "a module"
         row["note"] = (f"{child} may hold the only copy of {target} after a rollback that did not finish; do not "
@@ -1270,12 +1341,13 @@ def _install_locked(ctx: Context, spec: ModuleSpec, expected: str, archive: Path
         staged_plan = inspect_archive(staged)
         payload = staging / "payload"
         extract_archive(staged, staged_plan, payload)
-        tree, files, total = tree_digest(payload)
+        tree, files, total, owned, _ = tree_inventory(payload)
         swap_in(txn, payload, final, tag)
         modules = dict(ctx.state.modules)
         modules[spec.id] = {
             "sha256": expected, "treeSha256": tree, "files": files, "bytes": total,
             "releaseVersion": ctx.catalog.release_version, "installedAt": utc_stamp(), "action": action,
+            INVENTORY_KEY: owned,
         }
         write_state(txn, ctx.state, modules)
     except BaseException as exc:
@@ -1402,16 +1474,35 @@ def run_register_bundled(ctx: Context, opts: Options) -> dict[str, Any]:
             if spec.id not in modules and not owned_by_setup(folder):
                 raise NotOwnedError(f"the {OWNER_MARKER} marker in {folder} disappeared while the module manager was "
                                     "running; nothing was recorded")
-            tree, files, total = tree_digest(folder)
+            tree, files, total, present, _ = tree_inventory(folder)
             row.update(files=files, bytes=total, treeSha256=tree)
             previous = modules.get(spec.id)
-            if previous and previous["sha256"] == spec.sha256 and hmac.compare_digest(previous["treeSha256"], tree):
+            # Only files Helen put there are adopted. A folder registered for the first time holds
+            # the marker setup wrote into it while it was still empty, so every file in it is
+            # setup's. A folder tracked already adopts only the files it recorded before: anything
+            # else may be the user's, so it stays untracked and uninstall leaves it alone (files
+            # setup added in an upgrade are removed by setup's own uninstall log).
+            if previous is None:
+                owned = present
+            else:
+                earlier = previous.get(INVENTORY_KEY)
+                if earlier is None:  # recorded before inventories: trusted only while unchanged
+                    earlier = present if hmac.compare_digest(previous["treeSha256"], tree) else []
+                owned = sorted(set(present) & set(earlier))
+            foreign = sorted(set(present) - set(owned))
+            if foreign:
+                row["untrackedFiles"] = len(foreign)
+                ctx.warnings.append(f"{spec.id}: {len(foreign)} file(s) in {folder} were not put there by Helen; they "
+                                    "stay untracked, and uninstalling Helen leaves them in place")
+            if previous and previous["sha256"] == spec.sha256 and hmac.compare_digest(previous["treeSha256"], tree) \
+                    and previous.get(INVENTORY_KEY) == owned:
                 row["result"] = "unchanged"
                 continue
             row["result"] = "would-register" if opts.dry_run else "registered"
             modules[spec.id] = {
                 "sha256": spec.sha256, "treeSha256": tree, "files": files, "bytes": total,
                 "releaseVersion": ctx.catalog.release_version, "installedAt": utc_stamp(), "action": "bundled",
+                INVENTORY_KEY: owned,
             }
         return modules
 
@@ -1438,6 +1529,7 @@ def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
     this tool's own work folders. A tracked module folder that is a link is unregistered but left in
     place; untracked folders are never touched."""
     rows: list[dict[str, Any]] = []
+    owned_files: dict[str, list[str]] = {}
     for module_id in sorted(ctx.state.modules):
         folder = ctx.module_dir(module_id)
         row: dict[str, Any] = {"id": module_id, "path": str(folder), "previousStatus": ctx.presence(module_id),
@@ -1450,7 +1542,15 @@ def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
             row["result"] = "unregistered-file-left"
             ctx.warnings.append(f"{folder} is not a folder; it was unregistered and left in place")
         elif os.path.lexists(folder):
-            row["result"] = "would-remove" if opts.dry_run else "removed"
+            owned, others = owned_split(ctx, module_id, ctx.state.modules[module_id])
+            if others:
+                row["result"] = "would-remove-owned-files" if opts.dry_run else "removed-owned-files"
+                owned_files[module_id] = owned
+                row["keptEntries"] = len(others)
+                ctx.warnings.append(f"{folder}: {len(others)} file(s) or link(s) there were not put there by Helen; "
+                                    "only Helen's files are removed and the folder is kept with them")
+            else:
+                row["result"] = "would-remove" if opts.dry_run else "removed"
         else:
             row["result"] = "would-unregister" if opts.dry_run else "unregistered"
         rows.append(row)
@@ -1502,7 +1602,50 @@ def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
             problem = _rmtree_quiet(folder)
             if problem:
                 ctx.warnings.append(f"cleanup: {problem}; delete it by hand")
+        for row in rows:
+            if row["result"] == "removed-owned-files":
+                for problem in remove_owned_files(Path(row["path"]), owned_files[row["id"]]):
+                    ctx.warnings.append(f"cleanup: {problem}; delete it by hand")
     return report
+
+
+def owned_split(ctx: Context, module_id: str, entry: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """(Helen's files present in a tracked module folder, every other file or link in it). An entry
+    recorded before inventories existed vouches for its files only while the tree is unchanged."""
+    tree, _, _, present, links = tree_inventory(ctx.module_dir(module_id))
+    inventory = entry.get(INVENTORY_KEY)
+    if inventory is None:
+        if hmac.compare_digest(tree, entry["treeSha256"]):
+            return present, links
+        return [], sorted(present + links)
+    recorded = set(inventory)
+    return [rel for rel in present if rel in recorded], sorted([rel for rel in present if rel not in recorded] + links)
+
+
+def remove_owned_files(folder: Path, owned: Sequence[str]) -> list[str]:
+    """Delete Helen's files from a folder that also holds the user's, then every folder left empty
+    (never a link, never the user's files). Returns the problems; nothing is raised."""
+    problems: list[str] = []
+    for rel in owned:
+        path = folder.joinpath(*rel.split("/"))
+        try:
+            if _is_link(path) or not path.is_file():
+                continue
+            try:
+                os.unlink(path)
+            except PermissionError:
+                os.chmod(path, stat.S_IWRITE)
+                os.unlink(path)
+        except OSError as exc:
+            problems.append(f"cannot delete {path}: {exc.strerror or exc}")
+    for dirpath, _, _ in os.walk(folder, topdown=False, followlinks=False):
+        here = Path(dirpath)
+        if here == folder or _is_link(here):
+            continue
+        with contextlib.suppress(OSError):  # not empty, or in use: it stays, which is the safe side
+            if not any(here.iterdir()):
+                here.rmdir()
+    return problems
 
 
 def run(opts: Options, env: Mapping[str, str]) -> dict[str, Any]:

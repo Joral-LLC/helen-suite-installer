@@ -122,6 +122,7 @@ SERVER_REQUIRED_FILES = ("docker-compose.yml", "install-helen-server.sh", ".env.
 REPORT_NAME = "build-report.json"
 SUMS_NAME = "SHA256SUMS.txt"
 MANIFEST_NAME = "manifest.json"
+INSTALLER_NAME = "Helen-Suite-Setup.exe"
 SMOKE_MARKER = "SMOKE-PAYLOAD.txt"
 SMOKE_STANDIN_TAG = "smoke-test stand-in"
 MODULE_ARCHIVE = "helen-module-{id}-{version}.zip"
@@ -331,19 +332,19 @@ def check_relpath(name: str, label: str) -> str:
         raise UnsafeInputError(f"{label}: empty or invalid name")
     normalized = name.replace("\\", "/")
     if normalized.startswith("/"):
-        raise UnsafeInputError(f"{label}: absolute path {name!r}")
+        raise UnsafeInputError(f"{label}: absolute path {shown_name(name)}")
     parts = normalized.rstrip("/").split("/")
     if len(parts[0]) >= 2 and parts[0][1] == ":":
-        raise UnsafeInputError(f"{label}: drive prefix in {name!r}")
+        raise UnsafeInputError(f"{label}: drive prefix in {shown_name(name)}")
     for part in parts:
         if part == "..":
-            raise UnsafeInputError(f"{label}: {name!r} climbs out of its folder (path traversal)")
+            raise UnsafeInputError(f"{label}: {shown_name(name)} climbs out of its folder (path traversal)")
         if part in ("", "."):
-            raise UnsafeInputError(f"{label}: empty path segment in {name!r}")
+            raise UnsafeInputError(f"{label}: empty path segment in {shown_name(name)}")
         if any(ch in _BAD_NAME_CHARS or ord(ch) < 0x20 for ch in part):
-            raise UnsafeInputError(f"{label}: {name!r} has characters Windows cannot store")
+            raise UnsafeInputError(f"{label}: {shown_name(name)} has characters Windows cannot store")
         if part != part.rstrip(" .") or part.split(".")[0].lower() in _WINDOWS_RESERVED_NAMES:
-            raise UnsafeInputError(f"{label}: {name!r} uses a reserved Windows name")
+            raise UnsafeInputError(f"{label}: {shown_name(name)} uses a reserved Windows name")
     return "/".join(parts)
 
 
@@ -365,6 +366,25 @@ def path_digest(rel: str) -> str:
     """SHA-256 of a payload-relative POSIX path: how the report and the console name a file that
     was left out or refused for holding a secret, so its name never reaches a CI log or artifact."""
     return hashlib.sha256(rel.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _secret_like(name: str) -> bool:
+    """True when any segment of name (as written, without trailing dots or spaces, or before an
+    NTFS stream colon) is a name classify() keeps out of a release as a secret."""
+    for part in name.replace("\\", "/").split("/"):
+        for candidate in {part, part.rstrip(" ."), part.split(":")[0]}:
+            if candidate and classify(candidate, is_dir=False) == "secret":
+                return True
+    return False
+
+
+def shown_name(name: str) -> str:
+    """How a refusal or diagnostic names a path or archive member: quoted as is, or, when the name
+    looks like a secret, only by its path SHA-256, so the name never reaches stdout, stderr, the
+    JSON report or a CI log, even when the build stops on it."""
+    if _secret_like(name):
+        return f"<a secret-looking name, path SHA-256 {path_digest(name.replace(chr(92), '/'))}>"
+    return repr(name)
 
 
 def excluded_entry(rel: str, reason: str) -> dict[str, str]:
@@ -394,12 +414,27 @@ def _mode_for(rel: str, is_dir: bool) -> int:
     return EXEC_MODE if rel.lower().endswith(EXECUTABLE_SUFFIXES) else FILE_MODE
 
 
+def make_writable(target: str | os.PathLike[str]) -> None:
+    """Let the owner delete target: clear the Windows read-only flag, or on POSIX add the owner's
+    write bit to target and its folder (plus read and search on folders) while keeping every bit
+    already set. A bare chmod(S_IWRITE) would leave a POSIX folder unreadable."""
+    if os.name == "nt":
+        os.chmod(target, stat.S_IWRITE)
+        return
+    for path in (os.fspath(target), os.path.dirname(os.fspath(target)) or "."):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        extra = stat.S_IWUSR | (stat.S_IRUSR | stat.S_IXUSR if stat.S_ISDIR(info.st_mode) else 0)
+        os.chmod(path, stat.S_IMODE(info.st_mode) | extra)
+
+
 def _rmtree(path: Path) -> None:
     def retry_writable(func: Callable[..., Any], target: str, exc: BaseException) -> None:
         if isinstance(exc, FileNotFoundError):
             return
         try:
-            os.chmod(target, stat.S_IWRITE)
+            make_writable(target)
             func(target)
         except OSError:
             raise exc from None
@@ -654,8 +689,10 @@ def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
     """Refuse anything but a Windows x64 PE executable image with real code: DOS 'MZ' header,
     'PE\\0\\0' signature, the x64 machine type (helen-suite.iss ArchitecturesAllowed=x64compatible),
     the executable-image flag without the DLL flag, a PE32 or PE32+ optional header with the GUI or
-    console subsystem, and at least one code section (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE)
-    whose raw data lies inside the file and is not all zero bytes."""
+    console subsystem, and at least one code section marked both as code (IMAGE_SCN_CNT_CODE) and
+    as executable (IMAGE_SCN_MEM_EXECUTE) whose raw data starts after the headers (at or past
+    SizeOfHeaders and the end of the section table, so a fake section laid over the headers cannot
+    count), ends inside the file, and is not all zero bytes."""
     try:
         size = path.stat().st_size
         with open(path, "rb") as handle:
@@ -672,12 +709,17 @@ def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
             machine, sections, _, _, _, optional_size, flags = struct.unpack_from("<HHIIIHH", header, 4)
             optional = handle.read(optional_size)
             section_table = handle.read(40 * sections)
+            # SizeOfHeaders sits at offset 60 of both the PE32 and the PE32+ optional header.
+            headers_end = pe_offset + 24 + optional_size + 40 * sections
+            if len(optional) >= 64:
+                headers_end = max(headers_end, struct.unpack_from("<I", optional, 60)[0])
+            code_flags = _PE_SCN_CNT_CODE | _PE_SCN_MEM_EXECUTE
             code_sections: list[tuple[int, int]] = []
             for index in range(len(section_table) // 40):
                 raw_size, raw_pointer = struct.unpack_from("<II", section_table, 40 * index + 16)
                 characteristics = struct.unpack_from("<I", section_table, 40 * index + 36)[0]
-                if raw_size and characteristics & (_PE_SCN_CNT_CODE | _PE_SCN_MEM_EXECUTE) \
-                        and raw_pointer + raw_size <= size:
+                if raw_size and characteristics & code_flags == code_flags \
+                        and raw_pointer >= headers_end and raw_pointer + raw_size <= size:
                     code_sections.append((raw_pointer, raw_size))
             has_code = any(_has_nonzero_bytes(handle, pointer, length) for pointer, length in code_sections)
     except OSError as exc:
@@ -890,11 +932,13 @@ def collect_tree(root: Path, label: str) -> Tree:
     def remember(rel: str) -> None:
         key = unicodedata.normalize("NFC", rel).casefold()
         if key in seen:
-            raise UnsafeInputError(f"{label}: {rel!r} and {seen[key]!r} differ only in letter case")
+            raise UnsafeInputError(f"{label}: {shown_name(rel)} and {shown_name(seen[key])} differ only in letter case")
         seen[key] = rel
 
     def unreadable(exc: OSError) -> None:
-        raise IOFailure(f"cannot list a {label} folder ({exc.filename or root}): {exc.strerror or exc}; the build "
+        where = os.fspath(exc.filename) if exc.filename else str(root)
+        where = shown_name(where) if _secret_like(where) else where
+        raise IOFailure(f"cannot list a {label} folder ({where}): {exc.strerror or exc}; the build "
                         "stops instead of leaving its files out") from exc
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
@@ -904,7 +948,7 @@ def collect_tree(root: Path, label: str) -> Tree:
             path = base / name
             rel = check_relpath(path.relative_to(root).as_posix(), label)
             if _is_link(path):
-                raise UnsafeInputError(f"{label}: {rel} is a link or junction; refused")
+                raise UnsafeInputError(f"{label}: {shown_name(rel)} is a link or junction; refused")
             reason = classify(name, is_dir=True)
             if reason:
                 tree.excluded.append(excluded_entry(rel + "/", reason))
@@ -917,7 +961,7 @@ def collect_tree(root: Path, label: str) -> Tree:
             path = base / name
             rel = check_relpath(path.relative_to(root).as_posix(), label)
             if _is_link(path):
-                raise UnsafeInputError(f"{label}: {rel} is a link; refused")
+                raise UnsafeInputError(f"{label}: {shown_name(rel)} is a link; refused")
             reason = classify(name, is_dir=False)
             if reason:
                 tree.excluded.append(excluded_entry(rel, reason))
@@ -925,9 +969,9 @@ def collect_tree(root: Path, label: str) -> Tree:
             try:
                 info = os.lstat(path)
             except OSError as exc:
-                raise IOFailure(f"cannot read {path}: {exc.strerror or exc}") from exc
+                raise IOFailure(f"cannot read {label} file {shown_name(rel)}: {exc.strerror or exc}") from exc
             if not stat.S_ISREG(info.st_mode):
-                raise UnsafeInputError(f"{label}: {rel} is not a regular file; refused")
+                raise UnsafeInputError(f"{label}: {shown_name(rel)} is not a regular file; refused")
             try:
                 if holds_private_key(path):
                     raise SecretError(f"{label}: a file contains a private key (path SHA-256 {path_digest(rel)}); "
@@ -1105,12 +1149,12 @@ def check_zip_stream(handle: Any, size: int, label: str, limits: ArchiveLimits |
         for info in infos:
             rel = check_relpath(info.filename, label)
             if stat.S_ISLNK(info.external_attr >> 16):
-                raise UnsafeInputError(f"{label}: entry {info.filename!r} is a symbolic link")
+                raise UnsafeInputError(f"{label}: entry {shown_name(info.filename)} is a symbolic link")
             if info.flag_bits & 0x1:
-                raise UnsafeInputError(f"{label}: entry {info.filename!r} is encrypted")
+                raise UnsafeInputError(f"{label}: entry {shown_name(info.filename)} is encrypted")
             key = unicodedata.normalize("NFC", rel).casefold()
             if key in seen:
-                raise UnsafeInputError(f"{label}: duplicate entry {info.filename!r}")
+                raise UnsafeInputError(f"{label}: duplicate entry {shown_name(info.filename)}")
             seen.add(key)
             segments = key.split("/")
             parents.update("/".join(segments[:i]) for i in range(1, len(segments)))
@@ -1166,13 +1210,13 @@ def check_tarball(path: Path, prefix: str, label: str, limits: ArchiveLimits | N
                 if not root_seen:
                     raise UnsafeInputError(f"{label}: the first member must be the top folder {prefix}/")
                 if not member.name.startswith(prefix + "/"):
-                    raise UnsafeInputError(f"{label}: member {member.name!r} is outside {prefix}/")
+                    raise UnsafeInputError(f"{label}: member {shown_name(member.name)} is outside {prefix}/")
                 rel = check_relpath(member.name[len(prefix) + 1:], label)
                 if not (member.isreg() or member.isdir()):
-                    raise UnsafeInputError(f"{label}: member {member.name!r} is not a plain file or folder")
+                    raise UnsafeInputError(f"{label}: member {shown_name(member.name)} is not a plain file or folder")
                 key = unicodedata.normalize("NFC", rel).casefold()
                 if key in seen:
-                    raise UnsafeInputError(f"{label}: duplicate member {member.name!r}")
+                    raise UnsafeInputError(f"{label}: duplicate member {shown_name(member.name)}")
                 seen.add(key)
                 if member.isdir():
                     dirs += 1
@@ -1238,7 +1282,7 @@ def _unpack_zip_stream(handle: Any, dest: Path) -> None:
             rel = check_relpath(info.filename, "input archive")
             target = dest.joinpath(*rel.split("/"))
             if not _within(target.resolve(), root):
-                raise UnsafeInputError(f"input archive entry escapes the payload folder: {info.filename!r}")
+                raise UnsafeInputError(f"input archive entry escapes the payload folder: {shown_name(info.filename)}")
             if info.filename.replace("\\", "/").endswith("/"):
                 target.mkdir(parents=True, exist_ok=True)
                 continue
@@ -1248,10 +1292,10 @@ def _unpack_zip_stream(handle: Any, dest: Path) -> None:
                 while chunk := src.read(min(CHUNK_BYTES, remaining + 1)):
                     remaining -= len(chunk)
                     if remaining < 0:
-                        raise UnsafeInputError(f"input archive entry is larger than declared: {info.filename!r}")
+                        raise UnsafeInputError(f"input archive entry is larger than declared: {shown_name(info.filename)}")
                     dst.write(chunk)
             if remaining:
-                raise UnsafeInputError(f"input archive entry is shorter than declared: {info.filename!r}")
+                raise UnsafeInputError(f"input archive entry is shorter than declared: {shown_name(info.filename)}")
 
 
 # ---------------------------------------------------------------------------
@@ -1290,7 +1334,9 @@ def write_checksums(dist: Path) -> tuple[Path, int]:
 
 
 def verify_dist(dist: Path) -> dict[str, Any]:
-    """Check SHA256SUMS.txt against the folder, and the release manifest against the archives."""
+    """Check SHA256SUMS.txt against the folder, and the release manifest against the archives.
+    manifest.json must be there, and the folder may hold only the release files it names: the
+    module archives, the server bundle and the installer, beside manifest.json and SHA256SUMS.txt."""
     present = {path.name: path for path in dist_files(dist)}
     sums = dist / SUMS_NAME
     try:
@@ -1328,9 +1374,16 @@ def verify_dist(dist: Path) -> dict[str, Any]:
     modules: list[dict[str, Any]] = []
     stats: TarballStats | None = None
     manifest_path = dist / MANIFEST_NAME
-    if manifest_path.name in present and not problems:
+    if MANIFEST_NAME not in present:
+        problems.append(f"{MANIFEST_NAME} is missing from the dist folder, so the archives cannot be checked")
+    elif not problems:
         doc = read_manifest(manifest_path)
         release = doc["version"]
+        expected = {MANIFEST_NAME, INSTALLER_NAME, SERVER_ARCHIVE.format(version=release)}
+        expected.update(MODULE_ARCHIVE.format(id=item["id"], version=release) for item in doc["wave2OptionalModules"])
+        for name in sorted(set(present) - expected):
+            problems.append(f"{name} is not a release file; the dist folder holds only {MANIFEST_NAME}, "
+                            f"{SUMS_NAME}, {INSTALLER_NAME} and the archives {MANIFEST_NAME} names")
         for item in doc["wave2OptionalModules"]:
             name = MODULE_ARCHIVE.format(id=item["id"], version=release)
             if name not in present:

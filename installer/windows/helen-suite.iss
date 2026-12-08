@@ -236,20 +236,84 @@ begin
   end;
 end;
 
-{ The uninstaller runs the .cmd and .py files under {app}, which a per-user install leaves writable
-  by the user. Run with an administrator token it would execute files a standard user can change,
-  so an elevated uninstall is refused; uninstall Helen from the user's own, non-elevated session. }
+{ Lower-case absolute folder path with forward slashes turned round and exactly one trailing
+  backslash, so a plain prefix test is also a path-boundary test. }
+function NormalizedFolder(const Path: String): String;
+begin
+  Result := Trim(Path);
+  if Result = '' then
+    Exit;
+  StringChangeEx(Result, '/', '\', True);
+  Result := AddBackslash(Lowercase(ExpandFileName(Result)));
+end;
+
+{ True only when Path is strictly below Root: never Root itself, and never a sibling that merely
+  starts with the same letters (a profile folder named Admin2 is not inside one named Admin). }
+function IsStrictlyInside(const Path, Root: String): Boolean;
+var
+  P, R: String;
+begin
+  Result := False;
+  P := NormalizedFolder(Path);
+  R := NormalizedFolder(Root);
+  if (P = '') or (R = '') then
+    Exit;
+  Result := (Length(P) > Length(R)) and (Copy(P, 1, Length(R)) = R);
+end;
+
+{ True when Dir is inside the profile of the account this process runs as. }
+function InsideOwnProfile(const Dir: String): Boolean;
+begin
+  Result := IsStrictlyInside(Dir, ExpandConstant('{localappdata}')) or
+    IsStrictlyInside(Dir, ExpandConstant('{userappdata}')) or
+    IsStrictlyInside(Dir, GetEnv('USERPROFILE'));
+end;
+
+{ Setup, repair and uninstall run the .cmd and .py files under the install folder, which a per-user
+  install leaves writable by its user. A process with an administrator token may do that only
+  when the folder is inside its own account's profile (an always-elevated account such as the
+  built-in Administrator, a PC with UAC off, or Windows Sandbox): that account can already change
+  those files, so nothing is gained. Any other folder (another user's profile or a shared folder
+  users can write) would let a standard user's files run as administrator, so it is refused.
+  A process without an administrator token is never refused here. }
+function ElevationAllowed(const Dir, Action: String): Boolean;
+begin
+  Result := True;
+  if not (IsAdmin or IsAdminInstallMode) then
+    Exit;
+  if InsideOwnProfile(Dir) then
+  begin
+    Log('Elevated ' + Action + ' allowed: ' + Dir + ' is inside this account''s own profile.');
+    Exit;
+  end;
+  Log('Refused: the ' + Action + ' is running with administrator rights, but ' + Dir +
+    ' is outside this account''s own profile, so a standard user could change the files it runs.');
+  Result := False;
+end;
+
+function ElevationRefusal(const Dir, Action: String): String;
+begin
+  Result := 'Helen Suite installs for one Windows user in that user''s own profile.' + #13#10 +
+    'This ' + Action + ' is running with administrator rights for a folder outside this ' +
+    'account''s profile:' + #13#10 + Dir + #13#10#13#10 +
+    'Run it from that user''s own Windows session, without "Run as administrator".';
+end;
+
+{ Install and repair: the install folder is known here, after the folder page, also when silent. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not ElevationAllowed(ExpandConstant('{app}'), 'setup') then
+    Result := ElevationRefusal(ExpandConstant('{app}'), 'setup');
+end;
+
 function InitializeUninstall(): Boolean;
 begin
   Result := True;
-  if IsAdmin or IsAdminInstallMode then
+  if not ElevationAllowed(ExpandConstant('{app}'), 'uninstall') then
   begin
-    Log('Refused: the uninstaller is running with administrator rights, but ' + ExpandConstant('{app}') +
-      ' is a per-user folder the user can change.');
     if not UninstallSilent then
-      MsgBox('Helen Suite is installed for one user in:' + #13#10 + ExpandConstant('{app}') + #13#10#13#10 +
-        'Uninstall it from that user''s own Windows session, without "Run as administrator".',
-        mbError, MB_OK);
+      MsgBox(ElevationRefusal(ExpandConstant('{app}'), 'uninstall'), mbError, MB_OK);
     Result := False;
   end;
 end;

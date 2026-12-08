@@ -52,6 +52,7 @@ import argparse
 import codecs
 import copy
 import datetime as _dt
+import errno
 import hashlib
 import hmac
 import io
@@ -64,7 +65,6 @@ import secrets
 import shutil
 import stat
 import sys
-import tempfile
 import time
 import tomllib
 import urllib.error
@@ -1081,38 +1081,83 @@ def current_user_sid() -> str:
         kernel32.CloseHandle(token)
 
 
-def restrict_to_owner(path: str | os.PathLike[str]) -> None:
-    """Make path readable and writable by the current user only, before any byte is written to
-    it: a protected Windows DACL with one full-control entry for the current user (no inherited
-    entries), or POSIX mode 0600. copy_access_rules can then give the finished file the target's
-    own rules, so sensitive bytes are never in a file other accounts could read while it is written."""
+_GENERIC_WRITE = 0x40000000
+_CREATE_NEW = 1
+_FILE_ATTRIBUTE_NORMAL = 0x80
+_ERROR_FILE_EXISTS = 80
+_ERROR_ALREADY_EXISTS = 183
+
+
+def owner_only_sddl() -> str:
+    """A protected DACL with one full-control entry for the current user and nothing inherited."""
+    return f"D:P(A;;FA;;;{current_user_sid()})"
+
+
+def create_owner_only(path: str | os.PathLike[str]) -> int:
+    """Create path, which must not exist yet, and return a write-only file descriptor for it. Only
+    the current user can open the file from the moment it exists, so sensitive bytes are never in
+    a file other accounts could read, not even for an instant between creating it and locking it:
+
+    - Windows: CreateFileW (CREATE_NEW) receives the owner-only DACL in its SECURITY_ATTRIBUTES,
+      so the file is created with it and never carries an inherited entry.
+    - POSIX: os.open with O_CREAT | O_EXCL and mode 0600, never following a link.
+
+    Raises FileExistsError when path exists. copy_access_rules can later give a finished file the
+    target's own rules."""
     if os.name != "nt":
-        os.chmod(path, 0o600)
-        return
-    lib, kernel32 = _advapi32(), _kernel32()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        return os.open(path, flags, 0o600)
+    import msvcrt
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL)]
+
+    kernel32 = _kernel32()
     convert = ctypes.WinDLL("advapi32", use_last_error=True).ConvertStringSecurityDescriptorToSecurityDescriptorW
     convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
                         ctypes.POINTER(wintypes.ULONG)]
     convert.restype = wintypes.BOOL
+    create = kernel32.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
     descriptor = ctypes.c_void_p()
-    if not convert(f"D:P(A;;FA;;;{current_user_sid()})", _SDDL_REVISION_1, ctypes.byref(descriptor), None):
+    if not convert(owner_only_sddl(), _SDDL_REVISION_1, ctypes.byref(descriptor), None):
         raise _win_error("building owner-only access rules", path)
     try:
-        if not lib.SetFileSecurityW(os.fspath(path), _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
-                                    descriptor):
-            raise _win_error("restricting the access rules", path)
+        attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        handle = create(os.fspath(path), _GENERIC_WRITE, 0, ctypes.byref(attributes), _CREATE_NEW,
+                        _FILE_ATTRIBUTE_NORMAL, None)
+        if handle is None or handle == ctypes.c_void_p(-1).value:
+            code = ctypes.get_last_error()
+            if code in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
+                raise FileExistsError(errno.EEXIST, "the file exists", os.fspath(path))
+            raise _win_error("creating an owner-only file", path)
     finally:
         kernel32.LocalFree(descriptor)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+    except BaseException:
+        kernel32.CloseHandle(handle)
+        raise
 
 
 def atomic_write(path: Path, data: bytes) -> None:
-    """Write next to the target into a temporary file that only the current user can open
-    (restrict_to_owner, applied before the first byte), flush to disk, give it the target's own
-    access rules, then replace in one step. A new file keeps the owner-only rules."""
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".helen-tmp", dir=str(path.parent))
+    """Write next to the target into a new temporary file that only the current user can open
+    from the moment it exists (create_owner_only), flush to disk, give it the target's own access
+    rules, then replace in one step. A new file keeps the owner-only rules."""
+    for _ in range(100):
+        tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.helen-tmp")
+        try:
+            fd = create_owner_only(tmp)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise SeatConfigError(f"cannot choose a free temporary file name next to {path}")
     try:
         with os.fdopen(fd, "wb") as handle:
-            restrict_to_owner(tmp)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1129,17 +1174,16 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 def write_backup(path: Path, data: bytes, stamp: str) -> Path:
     """Copy the original bytes to <name>.bak-<stamp>; never overwrite an existing backup. The new
-    backup is restricted to the current user (restrict_to_owner) before the bytes are written."""
+    backup is created owner-only (create_owner_only) before the bytes are written."""
     for attempt in range(1, 1000):
         suffix = f".bak-{stamp}" if attempt == 1 else f".bak-{stamp}-{attempt}"
         candidate = path.with_name(path.name + suffix)
         try:
-            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            fd = create_owner_only(candidate)
         except FileExistsError:
             continue
         try:
             with os.fdopen(fd, "wb") as handle:
-                restrict_to_owner(candidate)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1196,12 +1240,27 @@ def remove_tree(path: Path) -> None:
         if isinstance(exc, FileNotFoundError):
             return
         try:
-            os.chmod(target, stat.S_IWRITE)
+            make_writable(target)
             retry_transient(func, target)
         except OSError:
             raise exc from None
 
     shutil.rmtree(path, onexc=retry_writable)
+
+
+def make_writable(target: str | os.PathLike[str]) -> None:
+    """Let the owner delete target: clear the Windows read-only flag, or on POSIX add the owner's
+    write bit to target and its folder (plus read and search on folders) while keeping every bit
+    already set. A bare chmod(S_IWRITE) would leave a POSIX folder unreadable."""
+    if os.name == "nt":
+        os.chmod(target, stat.S_IWRITE)
+        return
+    for path in (os.fspath(target), os.path.dirname(os.fspath(target)) or "."):
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        extra = stat.S_IWUSR | (stat.S_IRUSR | stat.S_IXUSR if stat.S_ISDIR(info.st_mode) else 0)
+        os.chmod(path, stat.S_IMODE(info.st_mode) | extra)
 
 
 @dataclass
@@ -1243,6 +1302,9 @@ class Transaction:
         self.stamp = stamp
         self.backups: dict[Path, Path] = {}
         self.warnings: list[str] = []
+        # Damage an undo step cannot repair (a previous copy that could not be moved back). Every
+        # rollback reports it, so no caller can say the run was rolled back completely.
+        self.stranded: list[str] = []
         self._undo: list[Callable[[], None]] = []
         self._on_commit: list[Callable[[], None]] = []
 
@@ -1279,7 +1341,11 @@ class Transaction:
             replace_path(staging, final)
         except OSError:
             if old is not None:
-                replace_path(old, final)
+                try:
+                    replace_path(old, final)
+                except OSError as exc:
+                    self.stranded.append(f"the previous copy of {final} could not be moved back "
+                                         f"({exc.strerror or exc}); the previous copy is kept in {old}")
             raise
 
         def undo(final: Path = final, old: Path | None = old) -> None:
@@ -1287,7 +1353,12 @@ class Transaction:
             # wizard wrote; an edit made since then is left alone, and so is the previous copy.
             keep = f"; the previous copy is kept in {old}" if old is not None else ""
             if os.path.lexists(final):
-                if _is_link_path(final) or folder_fingerprint(final) != written:
+                try:
+                    changed = _is_link_path(final) or folder_fingerprint(final) != written
+                except OSError as exc:
+                    raise SeatConfigError(f"could not check {final} while rolling back "
+                                          f"({exc.strerror or exc}); it was left as it is{keep}") from exc
+                if changed:
                     raise SeatConfigError(f"{final} was changed by another program after the wizard wrote it; it "
                                           f"was left as it is{keep}")
                 try:
@@ -1296,7 +1367,11 @@ class Transaction:
                     raise SeatConfigError(f"could not remove {final} while rolling back "
                                           f"({exc.strerror or exc}){keep}") from exc
             if old is not None:
-                replace_path(old, final)
+                try:
+                    replace_path(old, final)
+                except OSError as exc:
+                    raise SeatConfigError(f"could not move the previous copy back to {final} while rolling back "
+                                          f"({exc.strerror or exc}){keep}") from exc
 
         self._undo.append(undo)
         if old is not None:
@@ -1310,7 +1385,7 @@ class Transaction:
                                  "by hand")
 
     def rollback(self) -> list[str]:
-        problems: list[str] = []
+        problems: list[str] = list(self.stranded)
         for undo in reversed(self._undo):
             try:
                 undo()

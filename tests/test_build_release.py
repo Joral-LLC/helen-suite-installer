@@ -101,7 +101,7 @@ X64_CODE = bytes.fromhex("4883ec28b8000000004883c428c3")  # sub rsp,40; mov eax,
 def pe_image(*, machine: int = 0x8664, characteristics: int = 0x0022, magic: int = 0x20B, subsystem: int = 3,
              sections: int = 1, raw_size: int = 0x200, raw_pointer: int = 0x400, total: int = 2048,
              signature: bytes = b"PE\0\0", e_lfanew: int = 0x80, section_flags: int = 0x60000020,
-             code: bytes = X64_CODE) -> bytes:
+             code: bytes = X64_CODE, size_of_headers: int = 0x400) -> bytes:
     """A minimal Windows PE image (DOS header, PE signature, COFF and optional headers, sections).
 
     Each section is a .text code section (section_flags) whose raw data starts with code. The image
@@ -117,6 +117,7 @@ def pe_image(*, machine: int = 0x8664, characteristics: int = 0x0022, magic: int
     data[e_lfanew:e_lfanew + 4] = signature
     struct.pack_into("<HHIIIHH", data, e_lfanew + 4, machine, sections, 0, 0, 0, optional_size, characteristics)
     struct.pack_into("<H", data, optional, magic)
+    struct.pack_into("<I", data, optional + 60, size_of_headers)
     struct.pack_into("<H", data, optional + 68, subsystem)
     for index in range(sections):
         base = optional + optional_size + 40 * index
@@ -668,6 +669,36 @@ class ExclusionTests(TempCase):
         self.assert_refused(code, report, "unsafe-input")
         self.assertIn("linked.txt", report["error"]["message"])
 
+    def test_a_linked_file_or_folder_with_a_secret_looking_name_is_refused_by_hash(self):
+        # The link check runs before the name is classified, so its refusal must redact the name.
+        for name, rel in ((f"{TERM}-signing.pfx", "launcher/{}"), (f".env.{TERM}", "launcher/{}"),
+                          (f".env.{TERM}", "ui/{}/inner.txt"), ("id_rsa", "launcher/{}")):
+            with self.subTest(name=name):
+                payload = write_payload(self.tmp / f"p{len(list(self.tmp.iterdir()))}")
+                put(payload, rel.format(name), "x\n")
+                real_is_link = BR._is_link
+                patch = mock.patch.object(BR, "_is_link", side_effect=lambda p, n=name: Path(p).name == n
+                                          or real_is_link(p))
+                for extra in ((), ("--json",)):
+                    out = self.tmp / f"out-{len(list(self.tmp.iterdir()))}"
+                    with patch:
+                        code, stdout, stderr = run_main("build", "--input", payload, "--out", out, *extra)
+                    self.assertEqual(code, BR.EXIT_REFUSED, stdout + stderr)
+                    self.assertIn("is a link", stdout + stderr)
+                    self.assertIn("path SHA-256", stdout + stderr)
+                    for text in (stdout, stderr):
+                        self.assertNotIn(TERM, text)
+                        self.assertNotIn(name, text)
+                    self.assertFalse(out.exists())
+
+    def test_shown_name_hashes_only_secret_looking_names(self):
+        self.assertEqual(BR.shown_name("launcher/readme.txt"), "'launcher/readme.txt'")
+        for name in ("launcher/id_rsa", "a/.env.prod", "x.pfx", "deploy.key ", "id_ed25519:stream", "a\\b.p12"):
+            with self.subTest(name=name):
+                shown = BR.shown_name(name)
+                self.assertNotIn(name, shown)
+                self.assertIn(BR.path_digest(name.replace("\\", "/")), shown)
+
     def test_is_link_sees_symlinks_and_reparse_points(self):
         fake_link = os.stat_result((stat.S_IFLNK | 0o777,) + (0,) * 9)
         with mock.patch.object(BR.os, "lstat", return_value=fake_link):
@@ -758,6 +789,50 @@ class InputArchiveTests(TempCase):
         digest = zip_folder(self.payload(), archive, {"launcher/Readme.txt": b"a", "launcher/README.TXT": b"b"})
         code, report = self.archive_build(archive, digest, self.tmp / "out")
         self.assert_refused(code, report, "unsafe-input")
+
+    def test_refusals_never_name_a_secret_looking_entry(self):
+        # The build stops on each archive, but the refusal must name the entry only by its hash.
+        secret = f"launcher/{TERM}-deploy.pfx"
+        payload = self.payload()
+        dup = self.tmp / "dup-secret.zip"
+        zip_folder(payload, dup, {secret: b"a", secret.upper(): b"b"})
+        enc = self.tmp / "enc-secret.zip"
+        zip_folder(payload, enc)
+        with zipfile.ZipFile(enc, "a") as zf:
+            zf.writestr(secret, b"ciphertext stand-in")
+        # zipfile cannot write an encrypted entry, so set the flag bit in its central directory record.
+        data = bytearray(enc.read_bytes())
+        record = data.index(b"PK\x01\x02")
+        while bytes(data[record + 46:record + 46 + len(secret)]) != secret.encode():
+            record = data.index(b"PK\x01\x02", record + 4)
+        data[record + 8] |= 0x1
+        enc.write_bytes(bytes(data))
+        with zipfile.ZipFile(enc) as zf:
+            self.assertTrue(zf.getinfo(secret).flag_bits & 0x1)
+        link = self.tmp / "link-secret.zip"
+        zip_folder(payload, link)
+        with zipfile.ZipFile(link, "a") as zf:
+            info = zipfile.ZipInfo(f"launcher/{TERM}.key")
+            info.create_system = 3
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(info, "../../outside")
+        reserved = self.tmp / "reserved-secret.zip"
+        zip_folder(payload, reserved, {f"launcher/.env.{TERM} ": b"x"})
+        cases = {"duplicate": (dup, "duplicate entry"), "encrypted": (enc, "is encrypted"),
+                 "symlink": (link, "symbolic link"), "reserved name": (reserved, "reserved Windows name")}
+        for label, (archive, fragment) in cases.items():
+            for extra in ((), ("--json",)):
+                with self.subTest(case=label, json=bool(extra)):
+                    out = self.tmp / f"out-{len(list(self.tmp.iterdir()))}"
+                    code, stdout, stderr = run_main("build", "--input-archive", archive, "--input-sha256",
+                                                    sha256(archive), "--out", out, *extra)
+                    self.assertEqual(code, BR.EXIT_REFUSED, stdout + stderr)
+                    self.assertIn(fragment, stdout + stderr)
+                    self.assertIn("path SHA-256", stdout + stderr)
+                    for text in (stdout, stderr):
+                        self.assertNotIn(TERM, text.lower())
+                        self.assertNotIn("id_rsa", text.lower())
+                    self.assertFalse(out.exists())
 
     def test_file_and_folder_with_one_name_are_refused(self):
         archive = self.tmp / "clash.zip"
@@ -1190,8 +1265,10 @@ class ExecutableCheckTests(TempCase):
         self.assertEqual(self.check(pe_image()), {"machine": "x64", "subsystem": "windows-console", "bytes": 2048})
         self.assertEqual(self.check(pe_image(subsystem=2))["subsystem"], "windows-gui")
         self.assertEqual(self.check(pe_image(magic=0x10B))["machine"], "x64")
-        # IMAGE_SCN_MEM_EXECUTE alone marks a code section too.
-        self.assertEqual(self.check(pe_image(section_flags=0x20000000))["machine"], "x64")
+        # Code and execute flags together, with any other flags beside them.
+        self.assertEqual(self.check(pe_image(section_flags=0xE0000020))["machine"], "x64")
+        # A section that starts exactly where SizeOfHeaders ends is past the headers.
+        self.assertEqual(self.check(pe_image(raw_pointer=0x400, size_of_headers=0x400))["machine"], "x64")
 
     def test_only_x64_programs_pass_because_setup_installs_only_on_x64(self):
         iss = ISS.read_text(encoding="utf-8-sig").splitlines()
@@ -1219,6 +1296,25 @@ class ExecutableCheckTests(TempCase):
         late = bytearray(pe_image(raw_size=0x400, code=b"", total=4096))
         late[0x400 + 0x3FF] = 0xC3
         self.assertEqual(self.check(bytes(late))["machine"], "x64")
+
+    def test_a_code_section_needs_both_flags_and_must_lie_past_the_headers(self):
+        # Header bytes are never all zero (MZ, PE signature), so a section laid over them would
+        # pass the non-zero test on its own. Each case must be refused.
+        cases = {
+            "execute flag only": pe_image(section_flags=0x20000000),
+            "code flag only": pe_image(section_flags=0x00000020),
+            "section over the DOS and PE headers": pe_image(raw_pointer=0, raw_size=0x200, code=b""),
+            "section inside SizeOfHeaders": pe_image(raw_pointer=0x200, size_of_headers=0x400),
+            "section over the section table, SizeOfHeaders zero": pe_image(raw_pointer=0x180, raw_size=0x40,
+                                                                           size_of_headers=0, code=b""),
+        }
+        for label, data in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(BR.ExecutableError) as caught:
+                    self.check(data)
+                self.assertIn("code section", str(caught.exception))
+        # The same section past SizeOfHeaders passes, so only the position was refused above.
+        self.assertEqual(self.check(pe_image(raw_pointer=0x600, size_of_headers=0x400))["machine"], "x64")
 
     def test_release_refuses_an_arm64_runtime(self):
         manifest = write_json(self.tmp / "manifest.json", pinned_manifest())
@@ -1760,6 +1856,23 @@ class ChecksumsAndVerifyTests(TempCase):
         code, report = self.verify(dist)
         self.assertEqual(code, 0, report)
 
+    def test_verify_needs_manifest_json_even_when_sums_agree(self):
+        dist = self.built_dist()
+        (dist / BR.MANIFEST_NAME).unlink()
+        self.assertEqual(self.checksums(dist)[0], 0)
+        self.assert_verify_refused(dist, "manifest.json is missing from the dist folder")
+
+    def test_verify_refuses_a_plain_file_that_is_not_a_release_asset(self):
+        dist = self.built_dist()
+        for stray in ("notes.txt", "helen-module-unknown-0.0.0.zip", "Helen-Suite-Setup-old.exe"):
+            with self.subTest(stray):
+                put(dist, stray, b"not part of this release")
+                self.assertEqual(self.checksums(dist)[0], 0)
+                self.assert_verify_refused(dist, f"{stray} is not a release file")
+                (dist / stray).unlink()
+                self.assertEqual(self.checksums(dist)[0], 0)
+        self.assertEqual(self.verify(dist)[0], 0)
+
     def test_dropped_server_bundle_is_detected_even_when_sums_agree(self):
         dist = self.built_dist()
         (dist / BR.SERVER_ARCHIVE.format(version=RELEASE)).unlink()
@@ -2100,10 +2213,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
         tag, other = self.branches(self.step_named("build", "Record signing state")["run"])
         self.assertTrue(tag.strip().startswith("echo \"::warning::UNSIGNED release draft"), tag)
         self.assertIn("CONSTRAINTS.md section 4", tag)
-        self.assertIn("::notice::", other)
-        notes = self.step_named("release", "Create draft release")["run"]
-        self.assertIn("UNSIGNED BUILD. Do not publish", notes)
-        self.assertIn('if [ "$SIGNED" = "true" ]', notes)
+        self.assertIn("::notice::Smoke build (not a v* tag push)", other)
+        self.assertNotIn("secrets are not set", other)
+        self.assertIn('echo "unsigned_reason=$reason" >> "$GITHUB_OUTPUT"', tag)
+        record = self.step_named("build", "Record signing state")["run"]
+        self.assertIn('reason="HELEN_SIGNING_PFX_BASE64 or HELEN_SIGNING_PFX_PASSWORD is not set"', record)
+        self.assertIn('if [ "$SIGNING_CONFIGURED" = "true" ]; then reason="Inno Setup was not available', record)
+        self.assertIn("unsigned_reason: ${{ steps.signed.outputs.unsigned_reason }}", self.text)
+        notes = self.step_named("release", "Create draft release")
+        self.assertIn("UNSIGNED_REASON: ${{ needs.build.outputs.unsigned_reason }}", notes["env"])
+        self.assertIn("UNSIGNED BUILD: ${UNSIGNED_REASON:-", notes["run"])
+        self.assertIn("Do not publish", notes["run"])
+        self.assertIn('if [ "$SIGNED" = "true" ]', notes["run"])
 
     def test_every_python_call_is_isolated(self):
         for job, step in self.run_steps():

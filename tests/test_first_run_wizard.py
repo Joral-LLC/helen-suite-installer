@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1269,19 +1270,22 @@ class OwnerOnlyWriteTests(unittest.TestCase):
         else:
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    def test_rules_are_set_while_the_file_is_still_empty(self):
+    def test_rules_are_set_when_the_file_is_created(self):
         existing = self.base / "seat.json"
         existing.write_bytes(b'{"theme": "dark"}\n')
         target = self.base / "fresh.json"
-        real = WIZ.restrict_to_owner
+        real = WIZ.create_owner_only
         seen: list[tuple[str, int]] = []
 
         def spy(path):
+            fd = real(path)
+            # Checked the instant create_owner_only returns: the file exists, holds no byte yet,
+            # and already carries only the owner-only rules. Nothing sets them afterwards.
             seen.append((Path(path).name, os.path.getsize(path)))
-            real(path)
             self.assert_owner_only(Path(path))
+            return fd
 
-        with mock.patch.object(WIZ, "restrict_to_owner", side_effect=spy):
+        with mock.patch.object(WIZ, "create_owner_only", side_effect=spy):
             WIZ.atomic_write(target, b'{"token-free": true}\n')
             backup = WIZ.write_backup(existing, existing.read_bytes(), "20260101T000000Z")
         self.assertEqual(len(seen), 2, seen)
@@ -1291,13 +1295,80 @@ class OwnerOnlyWriteTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'{"token-free": true}\n')
         self.assert_owner_only(target)  # a new file keeps the owner-only rules
         self.assertEqual(backup.read_bytes(), b'{"theme": "dark"}\n')
+        # The old two-step path (create, then restrict) is gone.
+        self.assertFalse(hasattr(WIZ, "restrict_to_owner"))
+
+    def test_create_owner_only_never_opens_an_existing_file(self):
+        path = self.base / "taken.json"
+        path.write_bytes(b"theirs\n")
+        with self.assertRaises(FileExistsError):
+            WIZ.create_owner_only(path)
+        self.assertEqual(path.read_bytes(), b"theirs\n")
+        fresh = self.base / "fresh.bin"
+        fd = WIZ.create_owner_only(fresh)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(b"x")
+        self.assert_owner_only(fresh)
+        if os.name == "nt":
+            # The folder's inheritable entries never reach the file: its DACL is protected (D:P).
+            self.assertTrue(get_sddl_dacl(fresh).startswith("D:P"))
+
+    def test_windows_creation_passes_the_dacl_to_createfilew(self):
+        if os.name != "nt":  # the POSIX path is checked by test_posix_creation_uses_exclusive_owner_only_flags
+            fd = WIZ.create_owner_only(self.base / "made.bin")
+            os.close(fd)
+            self.assert_owner_only(self.base / "made.bin")
+            return
+        calls: list[str] = []
+        os.close(WIZ.create_owner_only(self.base / "warm.bin"))  # sets CreateFileW's argument types
+        real_create = WIZ._kernel32().CreateFileW
+
+        def spy(*args):
+            calls.append(args[0])
+            return real_create(*args)
+
+        with mock.patch.object(WIZ._kernel32(), "CreateFileW", side_effect=spy):
+            fd = WIZ.create_owner_only(self.base / "made.bin")
+        os.close(fd)
+        self.assertEqual(calls, [str(self.base / "made.bin")])
+        self.assert_owner_only(self.base / "made.bin")
+
+    def test_posix_creation_uses_exclusive_owner_only_flags(self):
+        opened: list[tuple[int, int]] = []
+        real_open = os.open
+
+        def spy(path, flags, mode=0o777):
+            opened.append((flags, mode))
+            return real_open(path, flags & ~getattr(os, "O_NOFOLLOW", 0), mode)
+
+        with mock.patch.object(WIZ.os, "name", "posix"), mock.patch.object(WIZ.os, "open", side_effect=spy):
+            fd = WIZ.create_owner_only(self.base / "posix.bin")
+        os.close(fd)
+        [(flags, mode)] = opened
+        for flag in ("O_WRONLY", "O_CREAT", "O_EXCL"):
+            self.assertTrue(flags & getattr(os, flag), flag)
+        self.assertEqual(mode, 0o600)
+
+    def test_make_writable_keeps_existing_bits_on_posix(self):
+        folder = self.base / "ro"
+        folder.mkdir()
+        chmods: list[tuple[str, int]] = []
+        with mock.patch.object(WIZ.os, "name", "posix"), \
+                mock.patch.object(WIZ.os, "chmod", side_effect=lambda p, m: chmods.append((os.fspath(p), m))):
+            WIZ.make_writable(str(folder))
+        # Read and search bits stay on a folder; only owner bits are added, none removed.
+        for path, mode in chmods:
+            self.assertTrue(mode & stat.S_IWUSR, path)
+            if path == str(folder):
+                self.assertEqual(mode & (stat.S_IRUSR | stat.S_IXUSR), stat.S_IRUSR | stat.S_IXUSR)
+        self.assertEqual([p for p, _ in chmods], [str(folder), str(self.base)])
 
     def test_a_file_that_cannot_be_restricted_is_never_written(self):
         target = self.base / "fresh.json"
         existing = self.base / "seat.json"
         existing.write_bytes(b"{}\n")
         refused = OSError(5, "Access is denied")
-        with mock.patch.object(WIZ, "restrict_to_owner", side_effect=refused):
+        with mock.patch.object(WIZ, "create_owner_only", side_effect=refused):
             with self.assertRaises(OSError):
                 WIZ.atomic_write(target, b"secret-free bytes\n")
             with self.assertRaises(OSError):
@@ -1366,6 +1437,57 @@ class OrgPackSwapRollbackTests(unittest.TestCase):
         self.assertIn(f"the previous copy is kept in {old[0]}", problems[0])
         self.assertEqual(self.contents(old[0]), {"skills/old.md": b"old\n"})
         self.assertEqual(self.contents(self.final), {"skills/new.md": b"new\n"})
+
+    def test_a_failed_check_during_rollback_keeps_the_previous_copy_hint(self):
+        with mock.patch.object(WIZ, "folder_fingerprint", side_effect=PermissionError(13, "Permission denied")):
+            problems = self.txn.rollback()
+        self.assertEqual(len(problems), 1, problems)
+        old = self.old_copies()
+        self.assertEqual(len(old), 1)
+        self.assertIn(f"could not check {self.final} while rolling back", problems[0])
+        self.assertIn(f"the previous copy is kept in {old[0]}", problems[0])
+        self.assertEqual(self.contents(old[0]), {"skills/old.md": b"old\n"})
+
+    def test_a_previous_copy_that_cannot_be_moved_back_is_reported(self):
+        self.txn.rollback()
+        self.fill(self.staging, {"skills/new.md": b"new\n"})
+        txn = WIZ.Transaction("20260101T000000Z")
+        real = WIZ.replace_path
+
+        def fail_back(src, dst):
+            if Path(src) == self.staging or Path(src).name.startswith(".old-org-pack-"):
+                raise PermissionError(13, "Permission denied")
+            return real(src, dst)
+
+        with mock.patch.object(WIZ, "replace_path", side_effect=fail_back):
+            with self.assertRaises(OSError):
+                txn.swap_in_dir(self.staging, self.final)
+        old = self.old_copies()
+        self.assertEqual(len(old), 1)
+        self.assertFalse(self.final.exists())
+        problems = txn.rollback()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"the previous copy is kept in {old[0]}", problems[0])
+        self.assertEqual(self.contents(old[0]), {"skills/old.md": b"old\n"})
+
+    def test_the_run_never_claims_a_full_rollback_when_the_pack_is_stranded(self):
+        self.txn.rollback()
+        self.fill(self.staging, {"skills/new.md": b"new\n"})
+        txn = WIZ.Transaction("20260101T000000Z")
+        real = WIZ.replace_path
+
+        def fail_back(src, dst):
+            if Path(src) == self.staging or Path(src).name.startswith(".old-org-pack-"):
+                raise PermissionError(13, "Permission denied")
+            return real(src, dst)
+
+        with mock.patch.object(WIZ, "replace_path", side_effect=fail_back):
+            with self.assertRaises(WIZ.IOFailure) as caught:
+                WIZ._apply([], txn, before=lambda: txn.swap_in_dir(self.staging, self.final))
+        message = str(caught.exception)
+        self.assertNotIn("every change from this run was rolled back", message)
+        self.assertIn("rollback was incomplete", message)
+        self.assertIn(f"the previous copy is kept in {self.old_copies()[0]}", message)
 
     def test_an_old_copy_that_cannot_be_deleted_after_commit_becomes_a_warning(self):
         with mock.patch.object(WIZ.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):

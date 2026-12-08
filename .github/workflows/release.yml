@@ -110,6 +110,7 @@ jobs:
     outputs:
       version: ${{ steps.build.outputs.version }}
       signed: ${{ steps.signed.outputs.signed }}
+      unsigned_reason: ${{ steps.signed.outputs.unsigned_reason }}
     env:
       SIGNING_CONFIGURED: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && secrets.HELEN_SIGNING_PFX_BASE64 != '' && secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}
       INNO_PINNED: ${{ vars.INNO_SETUP_URL != '' && vars.INNO_SETUP_SHA256 != '' }}
@@ -328,10 +329,15 @@ jobs:
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            # On a v* tag push SIGNING_CONFIGURED is true only when both secrets are set, so an
+            # unsigned tag build either lacks a secret or had no Inno Setup to compile with.
+            reason="HELEN_SIGNING_PFX_BASE64 or HELEN_SIGNING_PFX_PASSWORD is not set"
+            if [ "$SIGNING_CONFIGURED" = "true" ]; then reason="Inno Setup was not available, so no installer was compiled or signed"; fi
             if [ "$RELEASE_BUILD" = "true" ]; then
-              echo "::warning::UNSIGNED release draft: HELEN_SIGNING_PFX_BASE64 or HELEN_SIGNING_PFX_PASSWORD is not set. CONSTRAINTS.md section 4 forbids publishing it."
+              echo "::warning::UNSIGNED release draft: $reason. CONSTRAINTS.md section 4 forbids publishing it."
+              echo "unsigned_reason=$reason" >> "$GITHUB_OUTPUT"
             else
-              echo "::notice::The installer is not Authenticode-signed (signing secrets are not set)."
+              echo "::notice::Smoke build (not a v* tag push): CI never signs the installer here, whether or not the signing secrets are set. Only a v* tag build is signed."
             fi
           fi
 
@@ -401,6 +407,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HELEN_VERSION: ${{ needs.build.outputs.version }}
           SIGNED: ${{ needs.build.outputs.signed }}
+          UNSIGNED_REASON: ${{ needs.build.outputs.unsigned_reason }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
           {
@@ -409,7 +416,7 @@ jobs:
             if [ "$SIGNED" = "true" ]; then
               echo "Helen-Suite-Setup.exe is Authenticode-signed."
             else
-              echo "UNSIGNED BUILD. Do not publish: CONSTRAINTS.md section 4 requires an Authenticode signature."
+              echo "UNSIGNED BUILD: ${UNSIGNED_REASON:-the signing state was not recorded}. Do not publish: CONSTRAINTS.md section 4 requires an Authenticode signature."
             fi
             echo
             echo "This is a draft. Publish it only after the CONSTRAINTS.md section 5 release review passes."

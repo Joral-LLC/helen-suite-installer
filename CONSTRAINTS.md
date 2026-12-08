@@ -22,7 +22,8 @@ Each rule says how it is held today:
 ## 2. Workstation & Org Independence
 
 - Runtime paths default to standard OS folders: `%LOCALAPPDATA%\Helen` on Windows;
-  `/opt/helen/server` and `/var/lib/helen/server` for a root server install, and
+  `/opt/helen/server` and `/var/lib/helen/server` for a root server install, with SSH public
+  keys in `/etc/helen/ssh` (owned by root, outside the data folder), and
   `${XDG_DATA_HOME:-$HOME/.local/share}/helen/server` and
   `${XDG_STATE_HOME:-$HOME/.local/state}/helen/server` for any other user. Never hardcode a
   developer drive path. Enforced by the tests of each tool, and by the leak scanner's
@@ -53,12 +54,28 @@ Each rule says how it is held today:
   creates no services, scheduled tasks or registry run entries. Uninstall works inside that same
   boundary:
   - It removes the files this setup copied, using its own uninstall log.
-  - It runs `module_manager.py remove-all`, which removes only the modules it tracks.
+  - It runs `module_manager.py remove-all`, which removes only the modules it tracks, and inside
+    each module folder only the files Helen put there. Files the user added stay, and so does a
+    backup folder that holds any file the installed module lacks.
   - It runs the wizard with `--unwire`, which removes only this install's MCP entries from this
     account's AI seat configs, after a backup of each file.
   - It keeps `%LOCALAPPDATA%\Helen\State` (vaults and settings) unless the user confirms deletion,
     or passes `/PURGEUSERDATA` to a silent uninstall.
   - It never touches other Windows accounts, folders it did not create, or a Wave 3 server.
+
+  Setup, repair and uninstall run `.cmd` and `.py` files from the install folder, which its user
+  can change. One shared check in `helen-suite.iss` decides whether a run with administrator
+  rights may go ahead, once the install folder is known:
+  - Without administrator rights, setup, repair and uninstall always go ahead.
+  - With administrator rights, they go ahead only when the install folder is strictly inside the
+    current user's own profile: `{localappdata}`, `{userappdata}` or `%USERPROFILE%`. Paths are
+    compared without regard to case and only at a folder boundary, so a profile folder named
+    `Admin2` never counts as inside one named `Admin`. This covers accounts that always run
+    elevated: the built-in Administrator, a PC with UAC turned off, and Windows Sandbox.
+  - With administrator rights and an install folder in another user's profile or a shared folder
+    that users can write, setup and repair stop before copying anything, and uninstall stops
+    before running anything. A standard user could otherwise change files that then run as
+    administrator.
 
   Enforced in code (`helen-suite.iss`, `module_manager.py`, `first_run_wizard.py`) and in their
   tests. A clean-machine install and uninstall is gate G1 (Review).

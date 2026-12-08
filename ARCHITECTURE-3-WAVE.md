@@ -85,7 +85,9 @@ MnemonicVault Git    SSH, port 2222    -->  TCP forward     -->  127.0.0.1:2222 
    clients through the organization's own secret channel; this repository has no token handoff.
 3. SSH on port 2222. MnemonicVault vaults sync with `mnemonic-git-hub` over SSH, which encrypts
    the session itself and so bypasses the TLS proxy. A TCP forward exposes it only to the
-   desktops that need it. Public keys go in `HELEN_DATA_DIR/mnemonic-git/authorized_keys`.
+   desktops that need it. Public keys go in `HELEN_SSH_AUTH_DIR/authorized_keys` (default
+   `/etc/helen/ssh/authorized_keys`). Root owns that folder, which sits outside the data folder
+   and is mounted read-only into `mnemonic-git-hub`.
 
 This repository holds the wizard's URL checks from point 1 and, on the server side, the loopback
 binding, the token generation and the key file location. The proxy configuration belongs to the
