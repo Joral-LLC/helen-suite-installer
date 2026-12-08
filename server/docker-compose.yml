@@ -4,12 +4,15 @@
 #   core  CPU-only stack: web-portal, mcp-gateway, mnemonic-git-hub, update-feed
 #   gpu   NVIDIA extensions on top of core: ollama-router, gpu-switchboard, render-daemon
 #
-# Start it with install-helen-server.sh, or by hand:
+# Start it through helen-server.service (install-helen-server.sh --install-systemd), or by hand
+# from a shell with no HELEN_ or COMPOSE_ variables set, because Compose lets shell variables
+# override the env file:
 #   docker compose --env-file .env --profile core up -d
 #   docker compose --env-file .env --profile core --profile gpu up -d
 #
-# Every value comes from the .env file (documented in .env.example). Secrets have no defaults, so
-# the stack refuses to start until install-helen-server.sh has generated them. Published ports bind
+# Every value comes from the .env file (documented in .env.example). Secrets and HELEN_DATA_DIR
+# have no defaults and are empty in .env.example, so the stack refuses to start until
+# install-helen-server.sh (or you) has filled them in. Published ports bind
 # to HELEN_BIND_ADDRESS (loopback unless you change it). Data lives in named volumes backed by
 # folders under HELEN_DATA_DIR. Only the gpu services reserve GPUs; core needs no GPU at all.
 #

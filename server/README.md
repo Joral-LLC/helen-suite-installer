@@ -1,14 +1,20 @@
 # Helen Linux Server Bundle (Wave 3)
 
-Server-side companion to `Helen-Suite-Setup.exe`. Each release ships it as
+Server-side companion to `Helen-Suite-Setup.exe`, at alpha status. Each release ships it as
 `helen-server-<version>.tar.gz`, built for Ubuntu and Debian hosts running Docker Compose v2.
+
+The bundle holds the Compose file, the settings template and the host installer. The service
+images are built from the Helen sources and are not part of it (see "Image contract" below).
 
 ## Files
 
 - `docker-compose.yml`: the stack, split into the `core` and `gpu` profiles.
-- `.env.example`: every setting, with safe defaults and no secrets.
-- `install-helen-server.sh`: host setup. It runs the preflight checks, creates `.env`, creates the
-  data folders, validates the stack, and can register a systemd unit.
+- `.env.example`: every setting, with safe defaults. The secrets and `HELEN_DATA_DIR` are empty
+  on purpose, so an unedited copy cannot start the stack.
+- `install-helen-server.sh`: host setup. It runs the preflight checks, creates the env file and
+  the data folders, validates the stack, checks that the images are on the host, and can register
+  a systemd unit. It never starts the stack.
+- `README.md`: this file.
 
 ## Profiles
 
@@ -16,7 +22,7 @@ Server-side companion to `Helen-Suite-Setup.exe`. Each release ships it as
    - `web-portal`: web Mission Control UI and API
    - `mcp-gateway`: unified MCP and Switchboard gateway
    - `mnemonic-git-hub`: bare Git storage over SSH for private and shared `MnemonicVault` vaults
-   - `update-feed`: static host for the signed Windows update feed
+   - `update-feed`: static host for the Windows update feed
 2. `gpu` (optional, NVIDIA), started together with `core`:
    - `ollama-router`: local model router (`Ollama`)
    - `gpu-switchboard`: GPU lease controller
@@ -24,53 +30,229 @@ Server-side companion to `Helen-Suite-Setup.exe`. Each release ships it as
 
 Only the `gpu` services reserve GPUs, so a `core` host needs no GPU, driver or NVIDIA toolkit.
 
-## Install
+## Load the images first
 
-Unpack the bundle on the Linux host, then run the installer as root from the unpacked folder:
+The default image prefix, `localhost/helen`, only matches images already loaded on the host, so
+the stack never pulls from a public registry. Put every image of the profile on the host before
+you start the stack, in one of two ways:
+
+- Load an image archive: `docker load -i <image-archive>.tar`, once per archive.
+- Or set `HELEN_IMAGE_PREFIX` in the env file to your own registry and pull:
+  `docker compose --env-file <env file> -f <install dir>/docker-compose.yml --profile core pull`.
+
+The image tag is `HELEN_IMAGE_TAG`, which matches the bundle version. The installer runs
+`docker image inspect` for every image the profile needs. When all of them are present, its
+summary line starts with `ready:`. When any is missing, it lists them with these load steps,
+prints a summary line that starts with `prepared, images missing:`, and still exits 0, because
+the host itself is prepared.
+
+## Install as root with systemd
+
+Unpack the bundle on the Linux host and run the installer from the unpacked folder. Try
+`--dry-run` first: it runs every check and prints every planned change without writing anything.
 
 ```sh
 tar -xzf helen-server-<version>.tar.gz
 cd helen-server-<version>
-sudo ./install-helen-server.sh --profile core --env-file /etc/helen-server/helen-server.env --install-systemd
+sudo ./install-helen-server.sh --profile core --install-systemd --dry-run
+sudo ./install-helen-server.sh --profile core --install-systemd
 sudo systemctl start helen-server.service
 ```
 
-- Add `--dry-run` first to see every check and planned change without writing anything.
-- Use `--profile gpu` on an NVIDIA workstation. The installer checks that `nvidia-smi` lists a GPU
-  and that the NVIDIA Container Toolkit is installed.
-- Keep the env file outside the bundle folder (as above) so later bundle versions reuse it.
-- Without `--install-systemd`, the last line of the installer output is the
-  `docker compose ... up -d` command that starts the stack.
+As root with `--install-systemd`, the installer uses these locations unless you pass
+`--install-dir`, `--env-file` or `--data-dir`:
+
+| What | Default |
+|---|---|
+| Install dir (the unit runs the stack from here) | `/opt/helen/server` |
+| Env file, mode 600 | `/opt/helen/server/.env` |
+| Data dir | `/var/lib/helen/server` |
+| Unit | `/etc/systemd/system/helen-server.service` |
+
+The installer copies the four bundle files into the install dir, so the unit never runs from the
+unpacked folder. It writes the unit and runs `systemctl daemon-reload` and
+`systemctl enable helen-server.service`, but it does not start the stack.
+
+The unit runs as root, so the installer refuses to write anything unless the install dir, the env
+file, the data dir and the unit folder, and every folder above each of them up to `/`, belong to
+root and cannot be changed by group or others. No symbolic link may appear in the install dir or
+data dir path, or in a service folder.
+
+Other options:
+
+- `--profile gpu` on an NVIDIA host. The installer checks that `nvidia-smi` lists a GPU and that
+  the NVIDIA Container Toolkit is installed.
+- Without `--install-systemd`, the env file goes next to the script, and the last line of the
+  output is the `docker compose ... up -d` command that starts the stack.
+- As a user other than root, the data dir defaults to
+  `${XDG_STATE_HOME:-$HOME/.local/state}/helen/server`, the install dir to
+  `${XDG_DATA_HOME:-$HOME/.local/share}/helen/server`, and `--install-systemd` needs
+  `--systemd-dir` (a unit folder you can write; `systemctl` is then not run).
 
 Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check failed).
 
+## HELEN_ and COMPOSE_ shell variables
+
+Docker Compose lets variables set in the calling shell override the env file. The installer
+therefore clears every `HELEN_*` and `COMPOSE_*` variable it inherits before it calls Docker. It
+reads only three of them first, as installer options: `HELEN_DOCKER_BIN`, `HELEN_NVIDIA_SMI_BIN`
+and `HELEN_NVIDIA_HOOK_BIN`. The unit lists the same names under `UnsetEnvironment=`.
+
+When the installer inherited any of these variables, the start command it prints begins with
+`env -u NAME ...` so a copied command behaves the same way. To run Compose by hand, use a shell
+where `env | grep -E '^(HELEN|COMPOSE)_'` prints nothing.
+
 ## Settings and secrets
 
-- A new env file is copied from `.env.example` with mode 600, and every
-  `CHANGE_ME_GENERATED_ON_INSTALL` value is replaced with a fresh 64-character random hex secret.
+- A new env file is built from `.env.example` in a private temporary folder, with
+  `HELEN_DATA_DIR`, `HELEN_UID` and `HELEN_GID` filled in and a fresh 64-character random hex
+  value for every empty secret. It is then linked into place with mode 600, so it is either
+  complete or absent.
 - An existing env file is never overwritten or edited. The installer stops if it lacks a setting
-  from `.env.example` or still holds a `CHANGE_ME` value, and it lists what to add by hand.
-- Published ports bind to `HELEN_BIND_ADDRESS`, which defaults to `127.0.0.1`. To expose the stack
-  to other machines, put it behind a firewall or a TLS reverse proxy before you change the address.
-- Image names come from `HELEN_IMAGE_PREFIX` and `HELEN_IMAGE_TAG`. The default prefix,
-  `localhost/helen`, only matches images already loaded on the host with `docker load`, so the
-  stack never pulls from a public registry until you set the prefix to your own registry.
+  from `.env.example` or still holds an empty or `CHANGE_ME` value, and lists what to add. It warns
+  when other users can read the file, and when its `HELEN_IMAGE_TAG` differs from the bundle.
+- `HELEN_DATA_DIR` in an existing env file must be an absolute path in canonical form, and must
+  equal `--data-dir` when you pass both.
+- Published ports bind to `HELEN_BIND_ADDRESS`, which defaults to `127.0.0.1`. Keep it there and
+  let desktops in through the TLS reverse proxy described next.
+
+## Reaching the server from desktops
+
+Every published port binds to loopback, and the services speak plain HTTP inside the host. Run a
+TLS reverse proxy on the same host for desktops on other machines. The desktop First-Run Wizard
+accepts only an `https://` server URL; it allows plain `http://` only for a test server on
+localhost.
+
+An example for Caddy, which obtains and renews its own certificates. Replace the host names with
+your own:
+
+```text
+helen.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+mcp.helen.example.com {
+    reverse_proxy 127.0.0.1:8765
+}
+updates.helen.example.com {
+    reverse_proxy 127.0.0.1:8090
+}
+```
+
+Then:
+
+1. Set `HELEN_PUBLIC_BASE_URL=https://helen.example.com` in the env file and restart the stack.
+2. Give desktop users `https://helen.example.com` as the server URL, either for the wizard's
+   `--server-url` option or as `serverUrl` in an Org Pack.
+3. Hand out the MCP gateway token (`HELEN_MCP_GATEWAY_TOKEN` in the env file) through your own
+   secret channel. The wizard never stores tokens.
+4. Open only port 443, plus the Git SSH port below, in the host firewall.
+
+The `gpu` services need no proxy entry unless desktops call them directly.
+
+## MnemonicVault over SSH
+
+`mnemonic-git-hub` serves bare Git repositories over SSH on container port 2222, published on
+`HELEN_BIND_ADDRESS:HELEN_GIT_SSH_PORT` (`127.0.0.1:2222` by default). SSH is not HTTP, so the TLS
+proxy does not carry it; SSH encrypts the session on its own. To reach it from desktops, forward
+a LAN port to `127.0.0.1:2222` with a TCP proxy (an nginx `stream` block, or HAProxy in TCP mode)
+and open that port in the firewall only for the desktops that need it.
+
+Access is by public key. The keys live in one OpenSSH `authorized_keys` file:
+
+- Host path: `HELEN_DATA_DIR/mnemonic-git/authorized_keys`, which is
+  `/var/lib/helen/server/mnemonic-git/authorized_keys` with the root defaults. The container sees
+  it as `/data/authorized_keys`.
+- Format: one public key per line, `<type> <base64 key> <comment>`, for example
+  `ssh-ed25519 AAAAC3Nza... user@workstation`. Lines that start with `#` are comments.
+- Owner `HELEN_UID:HELEN_GID` (`10001:10001` with the root defaults), mode 600.
+
+To add a key from the file `user.pub`:
+
+```sh
+sudo tee -a /var/lib/helen/server/mnemonic-git/authorized_keys < user.pub > /dev/null
+sudo chown 10001:10001 /var/lib/helen/server/mnemonic-git/authorized_keys
+sudo chmod 600 /var/lib/helen/server/mnemonic-git/authorized_keys
+```
+
+To revoke a key, delete its line. The SSH user name and the repository paths come from the
+`mnemonic-git-hub` image, not from this bundle.
+
+## Upgrade
+
+1. Load the images for the new version (see "Load the images first").
+2. Unpack the new bundle and change into its folder.
+3. Edit the env file by hand: set `HELEN_IMAGE_TAG` to the new version and add any setting the
+   new `.env.example` introduces. The installer never edits an existing env file; it lists
+   missing settings and stops.
+4. Run `sudo ./install-helen-server.sh --profile core --install-systemd --dry-run`, then the same
+   command without `--dry-run`. It replaces the bundle files in the install dir and keeps the env
+   file and the data.
+5. Run `sudo systemctl restart helen-server.service`.
+
+If the installer refuses because `helen-server.service` already exists with other content (a
+different profile, or a newer unit layout), take a backup, then remove the old unit and rerun
+step 4:
+
+```sh
+sudo systemctl disable --now helen-server.service
+sudo rm /etc/systemd/system/helen-server.service
+sudo systemctl daemon-reload
+```
+
+## Backup and restore
+
+All service state is in the folders under `HELEN_DATA_DIR`, and the env file holds the secrets.
+Back up both while the stack is stopped, so no file changes during the copy:
+
+```sh
+sudo systemctl stop helen-server.service
+sudo tar -czpf helen-server-backup.tar.gz -C / var/lib/helen/server opt/helen/server/.env
+sudo systemctl start helen-server.service
+```
+
+The archive holds every secret, so store it where only administrators can read it. To restore,
+stop the stack, run `sudo tar -xzpf helen-server-backup.tar.gz -C /`, and start it again. On a new
+host, keep the same `HELEN_UID` and `HELEN_GID`, because the data folders must belong to them.
+
+## Uninstall
+
+The installer has no uninstall command. For a root install with systemd:
+
+```sh
+sudo systemctl disable --now helen-server.service
+sudo rm /etc/systemd/system/helen-server.service
+sudo systemctl daemon-reload
+sudo rm -r /opt/helen/server
+```
+
+Stopping the unit runs `docker compose down`. Removing `/opt/helen/server` also deletes the env
+file and its secrets, so back it up first if you may reinstall. The data in
+`/var/lib/helen/server` stays until you delete it yourself. Remove the images with
+`docker image rm` when you no longer need them.
+
+Without systemd, run the printed Compose command with `down` in place of `up -d`, then delete
+the env file and the data dir.
 
 ## Data
 
-Each named volume is backed by a subfolder of `HELEN_DATA_DIR`. The default is
-`/var/lib/helen/server` as root, and `${XDG_STATE_HOME:-$HOME/.local/state}/helen/server` for any
-other user. The installer creates the subfolders with mode 750 and, when run as root, gives them
-to `HELEN_UID:HELEN_GID`. `docker compose down -v` removes the volume definitions, but the data
-in these folders stays.
-
-`mnemonic-git-hub` reads its SSH `authorized_keys` from its own data folder
-(`HELEN_DATA_DIR/mnemonic-git`).
+Each named volume is backed by a subfolder of `HELEN_DATA_DIR`. The installer creates the
+subfolders with mode 750 and, when run as root, gives them to `HELEN_UID:HELEN_GID`. It refuses an
+existing service folder with another owner, a mode its owner cannot use, or write access for
+every user. `docker compose down -v` removes the volume definitions, but the data in these
+folders stays.
 
 ## Image contract
 
 The Helen service images are built from the Helen sources and are not part of this bundle. Each
-image runs as the non-root `HELEN_UID:HELEN_GID` with a read-only root filesystem, keeps state
-under `/data`, writes scratch files to `/tmp`, and answers `GET /healthz` over HTTP on its
-container port. `mnemonic-git-hub` serves SSH on 2222 and health on 8081, which is not published.
-Each image includes `curl` for the healthcheck.
+image must:
+
+- run as the non-root `HELEN_UID:HELEN_GID` with a read-only root filesystem, keep state under
+  `/data`, and write scratch files only to `/tmp`;
+- answer `GET /healthz` over HTTP on its container port, and include `curl` for the healthcheck
+  (`mnemonic-git-hub` serves SSH on 2222 and health on 8081, which is not published);
+- require the token or secret Compose passes to it: `HELEN_MCP_GATEWAY_TOKEN` as a bearer token
+  on `mcp-gateway`, and the matching `*_TOKEN` value on each `gpu` service;
+- for `mnemonic-git-hub`, read SSH keys from `/data/authorized_keys`.
+
+This bundle does not build or test the images. Running the stack on a fresh host with real images
+is release gate G3 in `ARCHITECTURE-3-WAVE.md`.

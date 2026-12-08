@@ -11,6 +11,13 @@ Compose happen to be installed they are used as extra cross-checks, never as a r
 Installer runs happen in a TemporaryDirectory against a copy of the bundle, with fake docker and
 nvidia-smi programs, so no test touches the host's Docker, GPUs, systemd or server/.env. They need
 bash (on Windows, the one that ships with Git); without it they fail rather than skip.
+
+Owners and modes the tests cannot create without root (another user's folder, a group-writable
+folder on Windows, where Git's bash reports every file as the current user's with mode 755) come
+from a stat test double placed first on PATH. Its answers are fixed per path through FAKE_STAT;
+every other path gets the real stat. Test doubles for ln and cat do the same for a file system
+without hard links and for a short write. Directory links are junctions on Windows (bash sees them
+as symbolic links; no privilege needed) and symbolic links elsewhere.
 """
 from __future__ import annotations
 
@@ -22,12 +29,13 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import support
 
@@ -60,6 +68,11 @@ IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?![\w.])")
 FORBIDDEN_SERVICE_KEYS = ("privileged", "network_mode", "pid", "ipc", "cap_add", "devices", "env_file",
                           "volumes_from", "userns_mode", "extra_hosts", "secrets", "build")
 SYSTEM_UNIT_DIR = "/etc/systemd/system"
+ROOT_INSTALL_DIR = "/opt/helen/server"
+ROOT_DATA_DIR = "/var/lib/helen/server"
+COMPOSE_UNSET_VARS = ["COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_FILE", "COMPOSE_ENV_FILES"]
+STAGE_PREFIX = ".helen-stage."
+OTHER_UID = "4242"
 
 
 # ---------------------------------------------------------------------------
@@ -327,26 +340,88 @@ def docker_compose_available() -> bool:
     return proc.returncode == 0 and proc.stdout.strip().lstrip("v").split(".")[0].isdigit()
 
 
+def is_unset(value: str) -> bool:
+    """Empty or a legacy CHANGE_ME placeholder: the values the installer refuses in an env file."""
+    return not value or value.startswith(PLACEHOLDER)
+
+
 def filled_env(**overrides: str) -> str:
-    """.env text built from .env.example with every placeholder filled in."""
+    """.env text built from .env.example with every empty value filled in."""
     lines = []
     for key, value in env_example().items():
         if key in overrides:
             value = overrides[key]
         elif key == "HELEN_DATA_DIR":
             value = "/srv/helen-test"
-        elif value.startswith(PLACEHOLDER):
+        elif is_unset(value):
             value = secrets.token_hex(32)
         lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
+
+
+def profile_images(profile: str, prefix: str = "localhost/helen", tag: str = RELEASE) -> list[str]:
+    names = PROFILES["core"] + (PROFILES["gpu"] if profile == "gpu" else [])
+    return [f"{prefix}/{name}:{tag}" for name in names]
+
+
+def make_dir_link(target: Path, link: Path) -> None:
+    """A Windows junction (needs no privilege) or a POSIX symbolic link."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def remove_link(link: Path) -> None:
+    if not os.path.lexists(link):
+        return
+    if os.name == "nt":
+        os.rmdir(link)
+    else:
+        os.unlink(link)
+
+
+def _chain_is_trusted(path: Path) -> bool:
+    uid = os.getuid()  # POSIX only; callers check os.name first
+    for part in (path, *path.parents):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or info.st_uid not in (0, uid) or info.st_mode & 0o022:
+            return False
+    return True
+
+
+def installer_temp_base() -> str | None:
+    """Parent for the per-test folders.
+
+    --install-systemd refuses any path with a group- or world-writable folder above it, and on most
+    Linux hosts the default temporary folder is /tmp (mode 1777). There the tests use the first of
+    the temporary folder and the home folder whose whole parent chain passes the same rule. On
+    Windows, Git's bash reports every folder as the current user's with mode 755, so the default is
+    kept.
+    """
+    if os.name == "nt":
+        return None
+    for candidate in (Path(tempfile.gettempdir()), Path.home()):
+        real = Path(os.path.realpath(candidate))
+        if _chain_is_trusted(real):
+            return str(real)
+    raise AssertionError("no temporary folder whose parent chain is owned by root or by you and is not group- or "
+                         "world-writable; point TMPDIR at one")
 
 
 # ---------------------------------------------------------------------------
 # Fake docker / nvidia-smi for installer runs
 # ---------------------------------------------------------------------------
 
+# Every call is logged to $FAKE_DOCKER_LOG, and every HELEN_* or COMPOSE_* variable the call can see
+# to $FAKE_DOCKER_LOG.env. "compose ... config --images" lists the profile's images from the env
+# file's HELEN_IMAGE_PREFIX and HELEN_IMAGE_TAG; "image inspect" finds the names in FAKE_IMAGES
+# ("all" by default, "none", or a space-separated list). FAKE_CREATE_ON_CONFIG names a file that the
+# first compose project call creates, to play another program racing the installer.
 FAKE_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE_DOCKER_LOG"
+env | grep -E '^(HELEN|COMPOSE)_' >>"$FAKE_DOCKER_LOG.env" || true
 case "${1:-}" in
   version)
     if [ "${FAKE_DOCKER_DAEMON:-up}" != up ]; then
@@ -369,16 +444,101 @@ case "${1:-}" in
         exit 1
       fi
       echo "${FAKE_COMPOSE_VERSION:-v2.29.7}"
-    elif [ "${FAKE_COMPOSE_CONFIG:-ok}" != ok ]; then
+      exit 0
+    fi
+    if [ -n "${FAKE_CREATE_ON_CONFIG:-}" ] && [ ! -e "$FAKE_CREATE_ON_CONFIG" ]; then
+      printf 'INTRUDER=1\\n' >"$FAKE_CREATE_ON_CONFIG"
+    fi
+    if [ "${FAKE_COMPOSE_CONFIG:-ok}" != ok ]; then
       echo "invalid compose project" >&2
       exit 15
     fi
+    env_file=""
+    profiles=""
+    images=0
+    prev=""
+    for arg in "$@"; do
+      case "$prev" in
+        --env-file) env_file="$arg" ;;
+        --profile) profiles="$profiles $arg" ;;
+      esac
+      if [ "$arg" = --images ]; then
+        images=1
+      fi
+      prev="$arg"
+    done
+    if [ "$images" = 1 ]; then
+      if [ "${FAKE_COMPOSE_IMAGES:-ok}" != ok ]; then
+        echo "unknown flag: --images" >&2
+        exit 16
+      fi
+      prefix="$(sed -n 's/^HELEN_IMAGE_PREFIX=//p' "$env_file" | tail -n 1)"
+      tag="$(sed -n 's/^HELEN_IMAGE_TAG=//p' "$env_file" | tail -n 1)"
+      services="@CORE@"
+      case "$profiles" in
+        *gpu*) services="$services @GPU@" ;;
+      esac
+      for service in $services; do
+        echo "$prefix/$service:$tag"
+      done
+    fi
+    ;;
+  image)
+    for image in "$@"; do
+      :
+    done
+    case " ${FAKE_IMAGES:-all} " in
+      " all ") ;;
+      *" $image "*) ;;
+      *)
+        echo "Error: No such image: $image" >&2
+        exit 1
+        ;;
+    esac
     ;;
   *)
     exit 3
     ;;
 esac
+""".replace("@CORE@", " ".join(PROFILES["core"])).replace("@GPU@", " ".join(PROFILES["gpu"]))
+
+# stat test double: "uid gid mode" from FAKE_STAT ("PATH=uid gid mode;PATH=...") for the paths it
+# lists, the real stat for everything else.
+FAKE_STAT = """#!/usr/bin/env bash
+if [ "$#" -eq 4 ] && [ "$1" = -c ] && [ "$2" = '%u %g %a' ] && [ "$3" = -- ]; then
+  IFS=';'
+  for entry in ${FAKE_STAT:-}; do
+    if [ "${entry%%=*}" = "$4" ]; then
+      printf '%s\\n' "${entry#*=}"
+      exit 0
+    fi
+  done
+fi
+exec /usr/bin/stat "$@"
 """
+
+# ln test double: a file system that cannot make hard links.
+FAKE_LN = """#!/usr/bin/env bash
+echo "ln: failed to create hard link: Operation not permitted" >&2
+exit 1
+"""
+
+# cat test double: copying the new settings stops after 40 bytes and still reports success, as a
+# full disk can. Every other file is copied in full.
+FAKE_CAT = """#!/usr/bin/env bash
+for last in "$@"; do
+  :
+done
+case "$last" in
+  */new-settings.env)
+    head -c 40 -- "$last"
+    exit 0
+    ;;
+esac
+exec /usr/bin/cat "$@"
+"""
+
+SHIMS = {"stat": FAKE_STAT, "ln": FAKE_LN, "cat": FAKE_CAT}
 
 FAKE_NVIDIA_SMI = """#!/usr/bin/env bash
 count="${FAKE_GPU_COUNT:-1}"
@@ -554,6 +714,10 @@ class ComposeFileTests(unittest.TestCase):
                                    "--profile", "core", "config", "--quiet"], capture_output=True, text=True,
                                   timeout=120, check=False)
             self.assertNotEqual(proc.returncode, 0, "a missing secret must stop docker compose")
+            proc = subprocess.run(["docker", "compose", "--env-file", str(ENV_EXAMPLE_PATH), "-f", str(COMPOSE_PATH),
+                                   "--profile", "core", "config", "--quiet"], capture_output=True, text=True,
+                                  timeout=120, check=False)
+            self.assertNotEqual(proc.returncode, 0, "an unedited copy of .env.example must stop docker compose")
 
     def test_profiles_split_four_core_and_three_gpu_services_as_in_the_manifest(self):
         self.assertEqual(len(PROFILES["core"]), 4)
@@ -708,14 +872,34 @@ class EnvExampleTests(unittest.TestCase):
         raw.decode("ascii")
         self.assertTrue(env_example())
 
-    def test_secrets_are_placeholders_only(self):
-        for key, value in env_example().items():
+    def test_secrets_and_data_dir_are_empty_and_everything_else_has_a_default(self):
+        example = env_example()
+        secret_keys = [key for key in example if SECRET_KEY_RE.search(key)]
+        self.assertEqual(len(secret_keys), 6)
+        for key, value in example.items():
             with self.subTest(key=key):
-                if SECRET_KEY_RE.search(key):
-                    self.assertEqual(value, "CHANGE_ME_GENERATED_ON_INSTALL")
+                self.assertFalse(value.startswith(PLACEHOLDER), "no CHANGE_ME value: an unedited copy must fail closed")
+                self.assertFalse(HEX64_RE.search(value))
+                if key in secret_keys or key == "HELEN_DATA_DIR":
+                    self.assertEqual(value, "", f"{key} must be empty in the template")
                 else:
-                    self.assertFalse(HEX64_RE.search(value))
-        self.assertTrue(env_example()["HELEN_DATA_DIR"].startswith(PLACEHOLDER))
+                    self.assertNotEqual(value, "", f"{key} is not a secret and keeps a safe default")
+
+    def test_an_unedited_copy_fails_closed_in_docker_compose(self):
+        """Every empty value is guarded by ${VAR:?...}, so Compose refuses the template as it is."""
+        variables = compose_vars()
+        empty = [key for key, value in env_example().items() if not value]
+        self.assertTrue(empty)
+        for key in empty:
+            with self.subTest(key=key):
+                self.assertIn(key, variables, f"{key} is empty but docker-compose.yml never reads it")
+                self.assertEqual({op for op, _ in variables[key]}, {":?"})
+
+    def test_header_explains_how_to_fill_the_empty_values(self):
+        text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+        header = text.split("\n\n", 1)[0]
+        for phrase in ("openssl rand -hex 32", "fails closed", "HELEN_DATA_DIR", "helen-server.service"):
+            self.assertIn(phrase, header)
 
     def test_passes_the_privacy_scanner_and_names_no_host(self):
         text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
@@ -786,11 +970,24 @@ class InstallScriptStaticTests(unittest.TestCase):
     def test_never_overwrites_files_and_keeps_secrets_private(self):
         text = script_text()
         self.assertIn("umask 077", text)
-        self.assertEqual(text.count("set -o noclobber"), 3, "every final write must refuse to replace a file")
-        self.assertIn('chmod 600 -- "$env_file"', text)
+        self.assertEqual(text.count('ln -- "$tmp" "$dest"'), 1, "one publish step, a hard link that never replaces")
+        self.assertIn('mv -n -- "$tmp" "$dest"', text)
+        self.assertIn('publish_new_file "$settings_file" "$env_file" 600', text)
+        self.assertIn('publish_new_file "$staged" "$unit_file" 644', text)
+        self.assertNotRegex(text, r'>>?\s*"\$(?:env_file|unit_file)"', "final files are only published, never written")
+        self.assertNotRegex(text, r"\$\(\s*ensure_private_dir", "the private folder must be created in the main shell")
         self.assertNotRegex(text, r"(?m)^[^#]*\bsource\b|^\s*\.\s", "the env file is parsed, never sourced")
         self.assertNotRegex(text, r"\beval\b")
         self.assertNotRegex(text, r"(?m)^[^#]*\bsudo\b")
+
+    def test_root_defaults_and_unit_isolation_are_fixed_in_the_script(self):
+        text = script_text()
+        self.assertIn(f'readonly root_install_dir="{ROOT_INSTALL_DIR}"', text)
+        self.assertIn(f'readonly root_data_dir="{ROOT_DATA_DIR}"', text)
+        self.assertIn(f"readonly compose_env_vars=({' '.join(COMPOSE_UNSET_VARS)})", text)
+        self.assertIn("UnsetEnvironment=$unset_list", text)
+        self.assertIn("done < <(compgen -e)", text)
+        self.assertIn("HELEN_* | COMPOSE_*)", text)
 
     def test_passes_the_privacy_scanner(self):
         for path in (SCRIPT_PATH, README_PATH):
@@ -807,7 +1004,7 @@ class InstallScriptRunTests(unittest.TestCase):
     def setUp(self) -> None:
         if BASH is None:
             self.fail("bash is required to run install-helen-server.sh; install Git for Windows or bash")
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(dir=installer_temp_base())
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
         self.root = bash_path(self.tmp)
@@ -819,58 +1016,117 @@ class InstallScriptRunTests(unittest.TestCase):
         write_program(self.bin / "fake-docker", FAKE_DOCKER)
         write_program(self.bin / "fake-nvidia-smi", FAKE_NVIDIA_SMI)
         write_program(self.bin / "fake-nvidia-hook", FAKE_HOOK)
+        self.shim_dirs: dict[str, Path] = {}
+        for name, text in SHIMS.items():
+            self.shim_dirs[name] = self.tmp / "shims" / name
+            write_program(self.shim_dirs[name] / name, text)
+        self.private = self.tmp / "private-tmp"
+        self.private.mkdir()
         self.log = self.tmp / "docker.log"
+        self.env_log = self.tmp / "docker.log.env"
         self.env_file = self.tmp / "conf" / "helen.env"
         self.data = self.tmp / "data"
         self.units = self.tmp / "units"
+        self.install = self.tmp / "opt" / "helen-server"
 
     def b(self, path: Path) -> str:
         rel = path.relative_to(self.tmp).as_posix()
         return self.root if rel == "." else f"{self.root}/{rel}"
 
-    def run_script(self, *args: str, **env_overrides: str) -> subprocess.CompletedProcess[str]:
-        env = {k: v for k, v in support.clean_env().items() if not k.startswith(("HELEN_", "FAKE_"))}
+    def link(self, target: Path, link: Path) -> None:
+        target.mkdir(parents=True, exist_ok=True)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        make_dir_link(target, link)
+        self.addCleanup(remove_link, link)
+
+    def run_script(self, *args: str, shims: Sequence[str] = (), script: Path | None = None,
+                   **env_overrides: str) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in support.clean_env().items() if not k.startswith(("HELEN_", "FAKE_", "COMPOSE_"))}
         env.update(HELEN_DOCKER_BIN=self.b(self.bin / "fake-docker"),
                    HELEN_NVIDIA_SMI_BIN=self.b(self.bin / "fake-nvidia-smi"),
                    HELEN_NVIDIA_HOOK_BIN=self.b(self.bin / "no-such-hook"),
-                   FAKE_DOCKER_LOG=self.b(self.log))
+                   FAKE_DOCKER_LOG=self.b(self.log), TMPDIR=self.b(self.private))
         env.update(env_overrides)
-        return subprocess.run([BASH, self.b(self.bundle / "install-helen-server.sh"), *args], cwd=self.tmp,
-                              env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              timeout=180, check=False)
+        target = self.b(script or self.bundle / "install-helen-server.sh")
+        if shims:
+            # Git's bin/bash.exe launcher puts its own folders first on PATH, so the test doubles are
+            # put in front from inside bash, just before the installer starts.
+            prefix = "".join(self.b(self.shim_dirs[name]) + ":" for name in shims)
+            command = [BASH, "-c", 'PATH="$1$PATH"; shift; exec "$BASH" "$@"', "with-test-doubles", prefix, target,
+                       *args]
+        else:
+            command = [BASH, target, *args]
+        proc = subprocess.run(command, cwd=self.tmp, env=env, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=180, check=False)
+        self.assertEqual(sorted(p.name for p in self.private.iterdir()), [],
+                         "the private temporary folder must be gone when the installer exits")
+        return proc
 
     def base_args(self) -> list[str]:
         return ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.data)]
 
+    def systemd_args(self, install: Path | None = None, units: Path | None = None) -> list[str]:
+        return ["--install-systemd", "--install-dir", self.b(install or self.install),
+                "--systemd-dir", self.b(units or self.units)]
+
     def docker_calls(self) -> list[str]:
         return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
 
+    def project_calls(self) -> list[str]:
+        return [call for call in self.docker_calls() if call.startswith("compose ")
+                and not call.startswith("compose version")]
+
     def assert_exit(self, proc: subprocess.CompletedProcess[str], code: int) -> None:
         self.assertEqual(proc.returncode, code, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+    def assert_refused(self, proc: subprocess.CompletedProcess[str], *messages: str) -> None:
+        self.assert_exit(proc, EXIT_REFUSED)
+        for message in messages:
+            self.assertIn(message, proc.stderr)
 
     def assert_nothing_written(self) -> None:
         self.assertFalse(self.env_file.exists(), "the env file must not be created")
         self.assertFalse(self.env_file.parent.exists(), "the env folder must not be created")
         self.assertFalse(self.data.exists(), "the data dir must not be created")
+        self.assertFalse(self.install.exists(), "the install dir must not be created")
         self.assertFalse((self.units / "helen-server.service").exists(), "the unit must not be written")
 
+    def assert_no_stage_files(self, folder: Path) -> None:
+        if folder.exists():
+            self.assertEqual([p.name for p in folder.iterdir() if p.name.startswith(STAGE_PREFIX)], [],
+                             f"a staged temporary file was left in {folder}")
+
     def write_env(self, **overrides: str) -> bytes:
-        text = filled_env(HELEN_DATA_DIR=self.b(self.data), **overrides)
+        uid, gid = self.expected_ids()
+        values = {"HELEN_DATA_DIR": self.b(self.data), "HELEN_UID": uid, "HELEN_GID": gid}
+        values.update(overrides)
+        text = filled_env(**values)
         self.env_file.parent.mkdir(parents=True, exist_ok=True)
         self.env_file.write_bytes(text.encode("utf-8"))
         return self.env_file.read_bytes()
 
+    def env_values(self, path: Path | None = None) -> dict[str, str]:
+        text = (path or self.env_file).read_bytes().decode("utf-8")
+        return dict(line.split("=", 1) for line in text.split("\n") if line and not line.startswith("#"))
+
     def expected_ids(self) -> tuple[str, str]:
         uid, gid = bash_ids()
         return ("10001", "10001") if uid == "0" else (uid, gid)
+
+    def fake_stat(self, entries: dict[Path, str]) -> str:
+        return ";".join(f"{self.b(path)}={value}" for path, value in entries.items())
+
+    def own(self, mode: str) -> str:
+        uid, gid = bash_ids()
+        return f"{uid} {gid} {mode}"
 
     # --- arguments -----------------------------------------------------------------------------
 
     def test_help_documents_every_flag(self):
         proc = self.run_script("--help")
         self.assert_exit(proc, 0)
-        for flag in ("--profile core|gpu", "--env-file", "--data-dir", "--systemd-dir", "--install-systemd",
-                     "--dry-run", "--help"):
+        for flag in ("--profile core|gpu", "--env-file", "--data-dir", "--install-dir", "--systemd-dir",
+                     "--install-systemd", "--dry-run", "--help", "HELEN_*", ROOT_INSTALL_DIR):
             self.assertIn(flag, proc.stdout)
         self.assertEqual(self.docker_calls(), [])
 
@@ -884,6 +1140,8 @@ class InstallScriptRunTests(unittest.TestCase):
             "unknown flag": ["--force"],
             "positional": ["core"],
             "systemd dir alone": ["--systemd-dir", self.b(self.units)],
+            "install dir alone": ["--install-dir", self.b(self.install)],
+            "install dir without value": ["--install-systemd", "--install-dir"],
         }
         for label, args in cases.items():
             with self.subTest(label):
@@ -894,10 +1152,15 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertEqual(self.docker_calls(), [], "argument errors stop before any docker call")
 
     def test_unsafe_paths_are_usage_errors(self):
+        self.units.mkdir()
         for label, args in {
             "space in data dir": ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.tmp) + "/my data"],
             "percent in env file": ["--env-file", self.b(self.tmp) + "/conf/50%.env", "--data-dir", self.b(self.data)],
             "dollar in data dir": ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.tmp) + "/$data"],
+            "space in install dir": [*self.base_args(), "--install-systemd", "--systemd-dir", self.b(self.units),
+                                     "--install-dir", self.b(self.tmp) + "/my opt"],
+            "env file is a bundle file": ["--env-file", self.b(self.bundle / "docker-compose.yml"),
+                                          "--data-dir", self.b(self.data)],
         }.items():
             with self.subTest(label):
                 proc = self.run_script(*args, "--dry-run")
@@ -908,22 +1171,19 @@ class InstallScriptRunTests(unittest.TestCase):
 
     def test_missing_docker_is_refused(self):
         proc = self.run_script(*self.base_args(), HELEN_DOCKER_BIN=self.b(self.bin / "no-such-docker"))
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("Docker CLI", proc.stderr)
+        self.assert_refused(proc, "Docker CLI")
         self.assert_nothing_written()
 
     def test_unreachable_docker_engine_is_refused(self):
         proc = self.run_script(*self.base_args(), FAKE_DOCKER_DAEMON="down")
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("Docker Engine is not reachable", proc.stderr)
+        self.assert_refused(proc, "Docker Engine is not reachable")
         self.assert_nothing_written()
 
     def test_compose_v1_or_missing_plugin_is_refused(self):
         for version, message in (("1.29.2", "too old"), ("missing", "Compose v2 plugin"), ("garbage", "too old")):
             with self.subTest(version=version):
                 proc = self.run_script(*self.base_args(), FAKE_COMPOSE_VERSION=version)
-                self.assert_exit(proc, EXIT_REFUSED)
-                self.assertIn(message, proc.stderr)
+                self.assert_refused(proc, message)
                 self.assert_nothing_written()
 
     def test_gpu_profile_needs_driver_gpu_and_container_toolkit(self):
@@ -936,8 +1196,7 @@ class InstallScriptRunTests(unittest.TestCase):
         for label, (env, message) in cases.items():
             with self.subTest(label):
                 proc = self.run_script(*self.base_args(), "--profile", "gpu", **env)
-                self.assert_exit(proc, EXIT_REFUSED)
-                self.assertIn(message, proc.stderr)
+                self.assert_refused(proc, message)
                 self.assert_nothing_written()
         for label, env in {"nvidia runtime": {"FAKE_DOCKER_NVIDIA": "1"},
                            "toolkit hook": {"HELEN_NVIDIA_HOOK_BIN": self.b(self.bin / "fake-nvidia-hook")}}.items():
@@ -952,27 +1211,67 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertNotIn("NVIDIA", proc.stdout)
         self.assertFalse(any(call.startswith("info") for call in self.docker_calls()))
 
+    # --- calling-shell variables ---------------------------------------------------------------
+
+    def test_inherited_helen_and_compose_variables_never_reach_docker(self):
+        leaked = "leaked-" + secrets.token_hex(8)
+        proc = self.run_script(*self.base_args(), HELEN_BIND_ADDRESS="0.0.0.0", HELEN_DATA_DIR="/elsewhere",
+                               HELEN_UID="0", HELEN_WEB_SESSION_SECRET=leaked, HELEN_IMAGE_TAG="9.9.9",
+                               COMPOSE_PROFILES="gpu", COMPOSE_PROJECT_NAME="other")
+        self.assert_exit(proc, 0)
+        seen = self.env_log.read_text(encoding="utf-8") if self.env_log.exists() else ""
+        self.assertEqual(seen, "", "docker must not see any HELEN_* or COMPOSE_* variable from the calling shell")
+        for name in ("HELEN_BIND_ADDRESS", "HELEN_DATA_DIR", "HELEN_UID", "HELEN_WEB_SESSION_SECRET",
+                     "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME"):
+            self.assertIn(name, proc.stderr, "each ignored variable is named")
+            self.assertIn(f"-u {name}", proc.stdout, "the printed start command unsets it too")
+        self.assertNotIn(leaked, proc.stdout + proc.stderr, "values are never printed")
+        values = self.env_values()
+        uid, _ = self.expected_ids()
+        self.assertEqual(values["HELEN_BIND_ADDRESS"], "127.0.0.1")
+        self.assertEqual(values["HELEN_DATA_DIR"], self.b(self.data))
+        self.assertEqual(values["HELEN_UID"], uid)
+        self.assertEqual(values["HELEN_IMAGE_TAG"], RELEASE)
+        self.assertNotEqual(values["HELEN_WEB_SESSION_SECRET"], leaked)
+        self.assertTrue(all("--profile gpu" not in call for call in self.project_calls()))
+        self.assertTrue(all(call.endswith(f":{RELEASE}") for call in self.docker_calls()
+                            if call.startswith("image inspect")))
+
     # --- dry run -------------------------------------------------------------------------------
 
-    def test_dry_run_writes_nothing(self):
+    def test_dry_run_validates_privately_and_writes_nothing(self):
         self.units.mkdir()
-        before = tree_snapshot(self.tmp, {"docker.log"})
-        proc = self.run_script(*self.base_args(), "--profile", "gpu", "--install-systemd", "--systemd-dir",
-                               self.b(self.units), "--dry-run", FAKE_DOCKER_NVIDIA="1")
+        before = tree_snapshot(self.tmp, {"docker.log", "docker.log.env"})
+        proc = self.run_script(*self.base_args(), "--profile", "gpu", *self.systemd_args(), "--dry-run",
+                               FAKE_DOCKER_NVIDIA="1")
         self.assert_exit(proc, 0)
-        self.assertEqual(tree_snapshot(self.tmp, {"docker.log"}), before)
+        self.assertEqual(tree_snapshot(self.tmp, {"docker.log", "docker.log.env"}), before)
         self.assertIn("dry run: nothing was written", proc.stdout)
         self.assertIn(f"would create {self.b(self.env_file)} (mode 600)", proc.stdout)
+        self.assertIn("with 6 fresh random secret(s)", proc.stdout)
         self.assertIn(f"would create {self.b(self.data)}/render-daemon", proc.stdout)
+        self.assertIn(f"would install {self.b(self.install)}/docker-compose.yml", proc.stdout)
         self.assertIn("ExecStart=", proc.stdout)
-        self.assertNotIn("config --quiet", "\n".join(self.docker_calls()), "no env file yet, so nothing to validate")
+        self.assertIn("UnsetEnvironment=", proc.stdout)
+        config = re.compile(rf"compose --env-file {re.escape(self.b(self.private))}/[^/ ]+/new-settings\.env "
+                            rf"-f {re.escape(self.b(self.bundle))}/docker-compose\.yml --profile core --profile gpu "
+                            r"config --(?:quiet|images)")
+        calls = [call for call in self.project_calls()]
+        self.assertEqual(len(calls), 2, calls)
+        self.assertTrue(all(config.fullmatch(call) for call in calls), calls)
+        self.assertIn("images: all 7 image(s) for profile gpu", proc.stdout)
+
+    def test_dry_run_with_a_rejected_configuration_is_refused_and_writes_nothing(self):
+        proc = self.run_script(*self.base_args(), "--dry-run", FAKE_COMPOSE_CONFIG="bad")
+        self.assert_refused(proc, "docker compose rejected the configuration")
+        self.assert_nothing_written()
 
     def test_dry_run_defaults_data_dir_to_xdg_state_home(self):
         proc = self.run_script("--env-file", self.b(self.env_file), "--dry-run",
                                XDG_STATE_HOME=self.b(self.tmp / "state"))
         self.assert_exit(proc, 0)
         uid, _ = bash_ids()
-        expected = "/var/lib/helen/server" if uid == "0" else self.b(self.tmp / "state") + "/helen/server"
+        expected = ROOT_DATA_DIR if uid == "0" else self.b(self.tmp / "state") + "/helen/server"
         self.assertIn(f"would create {expected}/web-portal", proc.stdout)
         self.assertFalse((self.tmp / "state").exists())
 
@@ -986,8 +1285,8 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertNotIn("\r", created)
         self.assertEqual(created.count("\n"), ENV_EXAMPLE_PATH.read_text(encoding="utf-8").count("\n"),
                          "comments and layout of .env.example are kept")
-        values = dict(line.split("=", 1) for line in created.split("\n") if line and not line.startswith("#"))
-        self.assertFalse([key for key, value in values.items() if PLACEHOLDER in value], "no placeholder survives")
+        values = self.env_values()
+        self.assertFalse([key for key, value in values.items() if is_unset(value)], "no empty or placeholder value")
         self.assertEqual(list(values), list(example))
         uid, gid = self.expected_ids()
         generated = []
@@ -997,7 +1296,7 @@ class InstallScriptRunTests(unittest.TestCase):
                     self.assertEqual(value, self.b(self.data))
                 elif key in ("HELEN_UID", "HELEN_GID"):
                     self.assertEqual(value, uid if key == "HELEN_UID" else gid)
-                elif example[key].startswith(PLACEHOLDER):
+                elif is_unset(example[key]):
                     self.assertRegex(value, HEX64_RE)
                     generated.append(value)
                 else:
@@ -1029,19 +1328,45 @@ class InstallScriptRunTests(unittest.TestCase):
                     for folder in self.data.iterdir():
                         self.assertEqual(folder.stat().st_mode & 0o777, 0o750)
                 profile_flags = "--profile core --profile gpu" if profile == "gpu" else "--profile core"
-                config = (f"compose --env-file {self.b(self.env_file)} -f {self.b(self.bundle)}/docker-compose.yml "
-                          f"{profile_flags} config --quiet")
-                self.assertIn(config, self.docker_calls())
-                project_calls = [call for call in self.docker_calls()
-                                 if call.startswith("compose ") and not call.startswith("compose version")]
-                self.assertTrue(all(call.endswith(" config --quiet") for call in project_calls),
-                                f"the installer only validates and never starts the stack: {project_calls}")
+                config = re.compile(rf"compose --env-file \S+/new-settings\.env -f {re.escape(self.b(self.bundle))}"
+                                    rf"/docker-compose\.yml {profile_flags} config --quiet")
+                self.assertTrue(any(config.fullmatch(call) for call in self.docker_calls()), self.docker_calls())
+                for call in self.project_calls():
+                    self.assertRegex(call, r" config --(?:quiet|images)$",
+                                     "the installer only validates and never starts, stops or pulls the stack")
                 self.assertIn(f"{profile_flags} up -d", proc.stdout)
 
-    def test_compose_rejection_is_refused(self):
+    def test_compose_rejection_is_refused_before_any_write(self):
         proc = self.run_script(*self.base_args(), FAKE_COMPOSE_CONFIG="bad")
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("docker compose rejected the configuration", proc.stderr)
+        self.assert_refused(proc, "docker compose rejected the configuration")
+        self.assert_nothing_written()
+
+    # --- atomic env file -----------------------------------------------------------------------
+
+    def test_env_file_that_appears_during_the_run_is_never_replaced(self):
+        self.env_file.parent.mkdir()
+        for label, shims in (("hard link", ()), ("rename without replace", ("ln",))):
+            with self.subTest(label):
+                self.env_file.unlink(missing_ok=True)
+                proc = self.run_script(*self.base_args(), shims=shims, FAKE_CREATE_ON_CONFIG=self.b(self.env_file))
+                self.assert_refused(proc, "appeared while the installer was running")
+                self.assertEqual(self.env_file.read_bytes(), b"INTRUDER=1\n", "the other program's file is kept")
+                self.assert_no_stage_files(self.env_file.parent)
+                self.assertFalse(self.data.exists())
+
+    def test_a_short_write_never_leaves_a_partial_env_file(self):
+        proc = self.run_script(*self.base_args(), shims=("cat",))
+        self.assert_refused(proc, "could not write", "completely")
+        self.assertFalse(self.env_file.exists(), "no partial env file under the final name")
+        self.assert_no_stage_files(self.env_file.parent)
+        self.assertFalse(self.data.exists())
+
+    def test_without_hard_links_the_env_file_is_renamed_into_place(self):
+        proc = self.run_script(*self.base_args(), shims=("ln",))
+        self.assert_exit(proc, 0)
+        values = self.env_values()
+        self.assertEqual(len([v for k, v in values.items() if SECRET_KEY_RE.search(k) and HEX64_RE.fullmatch(v)]), 6)
+        self.assertEqual(sorted(p.name for p in self.env_file.parent.iterdir()), ["helen.env"])
 
     # --- existing env file ---------------------------------------------------------------------
 
@@ -1068,35 +1393,59 @@ class InstallScriptRunTests(unittest.TestCase):
         self.env_file.write_bytes("\n".join(lines).encode("utf-8"))
         original = self.env_file.read_bytes()
         proc = self.run_script(*self.base_args())
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("HELEN_RENDER_DAEMON_TOKEN", proc.stderr)
-        self.assertIn("HELEN_TZ", proc.stderr)
+        self.assert_refused(proc, "HELEN_RENDER_DAEMON_TOKEN", "HELEN_TZ")
         self.assertEqual(self.env_file.read_bytes(), original)
         self.assertFalse(self.data.exists())
 
-    def test_existing_env_with_placeholders_is_refused_untouched(self):
-        self.env_file.parent.mkdir(parents=True)
-        shutil.copyfile(ENV_EXAMPLE_PATH, self.env_file)
-        original = self.env_file.read_bytes()
-        proc = self.run_script(*self.base_args())
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("HELEN_MCP_GATEWAY_TOKEN", proc.stderr)
-        self.assertEqual(self.env_file.read_bytes(), original)
-        self.assertFalse(self.data.exists())
+    def test_existing_env_with_empty_or_placeholder_values_is_refused_untouched(self):
+        cases = {
+            "unedited copy of .env.example": None,
+            "empty secret": {"HELEN_WEB_SESSION_SECRET": ""},
+            "legacy CHANGE_ME secret": {"HELEN_MCP_GATEWAY_TOKEN": "CHANGE_ME_GENERATED_ON_INSTALL"},
+            "empty data dir": {"HELEN_DATA_DIR": ""},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label):
+                if overrides is None:
+                    self.env_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ENV_EXAMPLE_PATH, self.env_file)
+                    key = "HELEN_MCP_GATEWAY_TOKEN"
+                else:
+                    self.write_env(**overrides)
+                    key = next(iter(overrides))
+                original = self.env_file.read_bytes()
+                proc = self.run_script(*self.base_args())
+                self.assert_refused(proc, "empty or CHANGE_ME", key)
+                self.assertEqual(self.env_file.read_bytes(), original)
+                self.assertFalse(self.data.exists())
 
     def test_data_dir_that_disagrees_with_existing_env_is_refused(self):
         original = self.write_env()
         proc = self.run_script("--env-file", self.b(self.env_file), "--data-dir", self.b(self.tmp / "elsewhere"))
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("differs from HELEN_DATA_DIR", proc.stderr)
+        self.assert_refused(proc, "differs from HELEN_DATA_DIR")
         self.assertEqual(self.env_file.read_bytes(), original)
         self.assertFalse((self.tmp / "elsewhere").exists())
+
+    def test_existing_env_data_dir_must_be_canonical(self):
+        for label, value in {"trailing slash": self.b(self.data) + "/",
+                             "dot-dot": self.b(self.tmp) + "/x/../data",
+                             "double slash": self.root + "//data",
+                             "dot": self.b(self.tmp) + "/./data"}.items():
+            with self.subTest(label):
+                original = self.write_env(HELEN_DATA_DIR=value)
+                proc = self.run_script("--env-file", self.b(self.env_file))
+                self.assert_refused(proc, "not in canonical form", f"write it as {self.b(self.data)}")
+                self.assertEqual(self.env_file.read_bytes(), original)
+                self.assertFalse(self.data.exists())
+        for label, value in {"relative": "data", "space": self.b(self.tmp) + "/my data"}.items():
+            with self.subTest(label):
+                self.write_env(HELEN_DATA_DIR=value)
+                self.assert_refused(self.run_script("--env-file", self.b(self.env_file)), "absolute plain path")
 
     def test_root_container_ids_are_refused(self):
         original = self.write_env(HELEN_UID="0")
         proc = self.run_script(*self.base_args())
-        self.assert_exit(proc, EXIT_REFUSED)
-        self.assertIn("must not be 0", proc.stderr)
+        self.assert_refused(proc, "must not be 0")
         self.assertEqual(self.env_file.read_bytes(), original)
 
     def test_env_file_that_is_a_folder_is_refused(self):
@@ -1105,52 +1454,262 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assert_exit(proc, EXIT_REFUSED)
         self.assertFalse(self.data.exists())
 
+    # --- data dir containment and ownership ----------------------------------------------------
+
+    def test_symbolic_links_in_the_data_path_are_refused(self):
+        real = self.tmp / "real"
+        cases = {
+            "data dir is a link": (self.tmp / "data-link", self.tmp / "data-link"),
+            "a folder above it is a link": (self.tmp / "parent-link", self.tmp / "parent-link" / "data"),
+        }
+        for label, (link, data) in cases.items():
+            with self.subTest(label):
+                self.link(real, link)
+                proc = self.run_script("--env-file", self.b(self.env_file), "--data-dir", self.b(data))
+                self.assert_refused(proc, f"{self.b(link)} is a symbolic link")
+                self.assertEqual(list(real.iterdir()), [], "nothing is created through the link")
+                self.assertFalse(self.env_file.exists())
+
+    def test_service_folder_that_is_a_link_is_refused(self):
+        self.data.mkdir()
+        elsewhere = self.tmp / "elsewhere"
+        self.link(elsewhere, self.data / "web-portal")
+        proc = self.run_script(*self.base_args())
+        self.assert_refused(proc, f"data folder {self.b(self.data)}/web-portal is a symbolic link")
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), ["web-portal"])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertFalse(self.env_file.exists())
+
+    def test_service_folders_must_belong_to_the_container_user(self):
+        self.assert_exit(self.run_script(*self.base_args()), 0)
+        original = self.env_file.read_bytes()
+        folder = self.data / "web-portal"
+        cases = {
+            "another owner": (f"{OTHER_UID} {OTHER_UID} 750", f"belongs to {OTHER_UID}:{OTHER_UID}"),
+            "writable by everyone": (self.own("757"), "writable by every user"),
+            "owner cannot write": (self.own("550"), "cannot read and write"),
+        }
+        for label, (meta, message) in cases.items():
+            with self.subTest(label):
+                proc = self.run_script(*self.base_args(), shims=("stat",), FAKE_STAT=self.fake_stat({folder: meta}))
+                self.assert_refused(proc, message)
+                self.assertEqual(self.env_file.read_bytes(), original)
+        proc = self.run_script(*self.base_args(), shims=("stat",), FAKE_STAT=self.fake_stat({self.data: self.own("777")}))
+        self.assert_refused(proc, "data dir", "writable by every user")
+
+    def test_a_new_service_folder_with_the_wrong_owner_is_refused(self):
+        folder = self.data / "update-feed"
+        proc = self.run_script(*self.base_args(), shims=("stat",),
+                               FAKE_STAT=self.fake_stat({folder: f"{OTHER_UID} {OTHER_UID} 750"}))
+        self.assert_refused(proc, f"created {self.b(folder)}, but it belongs to {OTHER_UID}:{OTHER_UID}")
+
+    def test_non_root_installer_cannot_create_folders_for_another_user(self):
+        self.write_env(HELEN_UID="10001", HELEN_GID="10001")
+        proc = self.run_script(*self.base_args())
+        uid, _ = bash_ids()
+        if uid == "0":
+            self.assert_exit(proc, 0)  # root gives the new folders to 10001:10001
+        else:
+            self.assert_refused(proc, "cannot give new data folders to another user")
+            self.assertFalse(self.data.exists())
+
+    # --- images --------------------------------------------------------------------------------
+
+    def test_ready_only_when_every_image_is_on_the_host(self):
+        proc = self.run_script(*self.base_args())
+        self.assert_exit(proc, 0)
+        self.assertIn("images: all 4 image(s) for profile core are on this host", proc.stdout)
+        self.assertIn("ready: profile core", proc.stdout)
+        inspected = [call.rsplit(" ", 1)[1] for call in self.docker_calls() if call.startswith("image inspect")]
+        self.assertEqual(inspected, profile_images("core"))
+
+    def test_missing_images_are_listed_with_load_steps_and_ready_is_not_claimed(self):
+        cases = {
+            "none": ("none", 4, profile_images("core")),
+            "one present": (profile_images("core")[0], 3, profile_images("core")[1:]),
+        }
+        for label, (present, count, missing) in cases.items():
+            with self.subTest(label):
+                proc = self.run_script(*self.base_args(), FAKE_IMAGES=present)
+                self.assert_exit(proc, 0)
+                self.assertNotIn("ready:", proc.stdout)
+                self.assertIn("prepared, images missing: profile core", proc.stdout)
+                self.assertIn(f"{count} of 4 image(s) for profile core are not on this host yet", proc.stderr)
+                for image in missing:
+                    self.assertIn(f"  {image}\n", proc.stderr)
+                self.assertIn("docker load -i", proc.stderr)
+                self.assertIn("--profile core pull", proc.stderr)
+
+    def test_gpu_profile_checks_all_seven_images_from_the_env_file(self):
+        self.write_env(HELEN_IMAGE_PREFIX="registry.example.com/helen")
+        proc = self.run_script(*self.base_args(), "--profile", "gpu", FAKE_DOCKER_NVIDIA="1", FAKE_IMAGES="none")
+        self.assert_exit(proc, 0)
+        self.assertIn("7 of 7 image(s) for profile gpu", proc.stderr)
+        inspected = [call.rsplit(" ", 1)[1] for call in self.docker_calls() if call.startswith("image inspect")]
+        self.assertEqual(inspected, profile_images("gpu", prefix="registry.example.com/helen"))
+
+    def test_image_listing_failure_is_reported_honestly(self):
+        proc = self.run_script(*self.base_args(), FAKE_COMPOSE_IMAGES="fail")
+        self.assert_exit(proc, 0)
+        self.assertIn("could not list the images", proc.stderr)
+        self.assertIn("the images were not checked", proc.stdout)
+        self.assertNotIn("ready:", proc.stdout)
+
     # --- systemd -------------------------------------------------------------------------------
 
-    def unit_lines(self, profile_flags: str) -> list[str]:
-        command = (f"{self.b(self.bin / 'fake-docker')} compose --env-file {self.b(self.env_file)} "
-                   f"-f {self.b(self.bundle)}/docker-compose.yml {profile_flags}")
+    def unit_lines(self, install: Path, env_file: Path, profile_flags: str) -> list[str]:
+        command = (f"{self.b(self.bin / 'fake-docker')} compose --env-file {self.b(env_file)} "
+                   f"-f {self.b(install)}/docker-compose.yml {profile_flags}")
+        unset = " ".join(list(env_example()) + COMPOSE_UNSET_VARS)
         return ["Requires=docker.service", "Type=oneshot", "RemainAfterExit=yes",
-                f"WorkingDirectory={self.b(self.bundle)}", f"ExecStart={command} up -d --remove-orphans",
-                f"ExecStop={command} down", "WantedBy=multi-user.target"]
+                f"WorkingDirectory={self.b(install)}", f"UnsetEnvironment={unset}",
+                f"ExecStart={command} up -d --remove-orphans", f"ExecStop={command} down",
+                "WantedBy=multi-user.target"]
 
-    def test_install_systemd_writes_a_unit_for_each_profile(self):
+    def test_install_systemd_copies_the_bundle_and_writes_a_unit_for_each_profile(self):
         for profile, args, env, flags in (
                 ("core", [], {}, "--profile core"),
                 ("gpu", ["--profile", "gpu"], {"FAKE_DOCKER_NVIDIA": "1"}, "--profile core --profile gpu")):
             with self.subTest(profile=profile):
                 units = self.tmp / f"units-{profile}"
+                install = self.tmp / f"opt-{profile}"
                 units.mkdir()
-                proc = self.run_script(*self.base_args(), *args, "--install-systemd", "--systemd-dir",
-                                       self.b(units), **env)
+                proc = self.run_script(*self.base_args(), *args, *self.systemd_args(install, units), **env)
                 self.assert_exit(proc, 0)
                 unit = units / "helen-server.service"
-                lines = unit.read_text(encoding="utf-8").split("\n")
-                for expected in self.unit_lines(flags):
-                    self.assertIn(expected, lines)
-                self.assertNotIn("\r", unit.read_text(encoding="utf-8"))
+                text = unit.read_text(encoding="utf-8")
+                for expected in self.unit_lines(install, self.env_file, flags):
+                    self.assertIn(expected, text.split("\n"))
+                self.assertNotIn("\r", text)
+                self.assertNotIn(self.b(self.bundle), text, "the unit never runs the unpacked bundle folder")
+                for name in BUNDLE_FILES:
+                    self.assertEqual((install / name).read_bytes(), (SERVER / name).read_bytes())
+                self.assert_no_stage_files(install)
                 if os.name != "nt":
                     self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
+                    self.assertEqual((install / "install-helen-server.sh").stat().st_mode & 0o777, 0o755)
+                    self.assertEqual((install / "docker-compose.yml").stat().st_mode & 0o777, 0o644)
                 self.assertIn("systemctl was not run", proc.stdout)
-                rerun = self.run_script(*self.base_args(), *args, "--install-systemd", "--systemd-dir",
-                                        self.b(units), **env)
+                rerun = self.run_script(*self.base_args(), *args, *self.systemd_args(install, units), **env)
                 self.assert_exit(rerun, 0)
                 self.assertIn("already up to date", rerun.stdout)
+                self.assertIn(f"kept {self.b(install)}/docker-compose.yml", rerun.stdout)
+
+    def test_install_dir_holds_the_env_file_by_default(self):
+        self.units.mkdir()
+        proc = self.run_script("--data-dir", self.b(self.data), *self.systemd_args())
+        self.assert_exit(proc, 0)
+        env_file = self.install / ".env"
+        self.assertTrue(env_file.is_file())
+        self.assertFalse((self.bundle / ".env").exists())
+        text = (self.units / "helen-server.service").read_text(encoding="utf-8")
+        for expected in self.unit_lines(self.install, env_file, "--profile core"):
+            self.assertIn(expected, text.split("\n"))
+        self.assertEqual(sorted(p.name for p in self.install.iterdir()), sorted([".env", *BUNDLE_FILES]))
+
+    def test_upgrade_replaces_bundle_files_but_never_the_env_file(self):
+        self.units.mkdir()
+        self.assert_exit(self.run_script(*self.base_args(), *self.systemd_args()), 0)
+        env_before = self.env_file.read_bytes()
+        (self.install / "docker-compose.yml").write_bytes(b"name: older-release\n")
+        proc = self.run_script(*self.base_args(), *self.systemd_args())
+        self.assert_exit(proc, 0)
+        self.assertIn(f"installed {self.b(self.install)}/docker-compose.yml", proc.stdout)
+        self.assertEqual((self.install / "docker-compose.yml").read_bytes(), COMPOSE_PATH.read_bytes())
+        self.assertEqual(self.env_file.read_bytes(), env_before)
+        self.assert_no_stage_files(self.install)
+
+    def test_running_from_the_install_dir_copies_nothing(self):
+        self.units.mkdir()
+        self.assert_exit(self.run_script(*self.base_args(), *self.systemd_args()), 0)
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), script=self.install / "install-helen-server.sh")
+        self.assert_exit(proc, 0)
+        self.assertIn(f"the bundle already runs from {self.b(self.install)}", proc.stdout)
+        self.assertIn("already up to date", proc.stdout)
 
     def test_existing_unit_with_other_content_is_refused_before_any_write(self):
         self.units.mkdir()
         unit = self.units / "helen-server.service"
         unit.write_bytes(b"[Unit]\nDescription=someone else's unit\n")
-        proc = self.run_script(*self.base_args(), "--install-systemd", "--systemd-dir", self.b(self.units))
+        proc = self.run_script(*self.base_args(), *self.systemd_args())
         self.assert_exit(proc, EXIT_REFUSED)
         self.assertEqual(unit.read_bytes(), b"[Unit]\nDescription=someone else's unit\n")
         self.assertFalse(self.env_file.exists(), "preflight refuses before the env file is created")
         self.assertFalse(self.data.exists())
+        self.assertFalse(self.install.exists())
 
     def test_missing_unit_folder_is_refused(self):
-        proc = self.run_script(*self.base_args(), "--install-systemd", "--systemd-dir", self.b(self.units))
+        proc = self.run_script(*self.base_args(), *self.systemd_args())
         self.assert_exit(proc, EXIT_REFUSED)
         self.assert_nothing_written()
+
+    def test_bundle_name_in_the_install_dir_that_is_not_a_file_is_refused(self):
+        self.units.mkdir()
+        (self.install / "docker-compose.yml").mkdir(parents=True)
+        proc = self.run_script(*self.base_args(), *self.systemd_args())
+        self.assert_refused(proc, "is not a regular file")
+        self.assertFalse(self.env_file.exists())
+        self.assertFalse(self.data.exists())
+
+    def test_install_dir_that_is_a_link_is_refused(self):
+        self.units.mkdir()
+        real = self.tmp / "real-opt"
+        self.link(real, self.install)
+        proc = self.run_script(*self.base_args(), *self.systemd_args())
+        self.assert_refused(proc, "symbolic link")
+        self.assertEqual(list(real.iterdir()), [])
+        self.assertFalse(self.env_file.exists())
+        self.assertFalse(self.data.exists())
+
+    def test_systemd_paths_must_be_owned_by_root_or_the_installer_and_not_group_writable(self):
+        self.units.mkdir()
+        (self.tmp / "opt").mkdir()
+        self.env_file.parent.mkdir()
+        (self.tmp / "var").mkdir()
+        data = self.tmp / "var" / "data"
+        uid, _ = bash_ids()
+        owners = "root" if uid == "0" else f"root or uid {uid}"
+        cases = {
+            "install dir parent of another user": (
+                {self.tmp / "opt": f"{OTHER_UID} {OTHER_UID} 755"},
+                f"install dir: {self.b(self.tmp / 'opt')} belongs to uid {OTHER_UID}, but a systemd unit may only "
+                f"use paths owned by {owners}"),
+            "group-writable env folder": (
+                {self.env_file.parent: self.own("775")},
+                f"env file: {self.b(self.env_file.parent)} can be changed by its group or by other users"),
+            "world-writable sticky folder above the data dir": (
+                {self.tmp / "var": "0 0 1777"},
+                f"data dir: {self.b(self.tmp / 'var')} can be changed by its group or by other users (mode 1777)"),
+            "group-writable unit folder": (
+                {self.units: self.own("775")},
+                f"unit folder: {self.b(self.units)} can be changed"),
+            "group-writable folder high up the chain": (
+                {self.tmp: self.own("770")},
+                f"{self.b(self.tmp)} can be changed"),
+        }
+        for label, (entries, message) in cases.items():
+            with self.subTest(label):
+                proc = self.run_script("--env-file", self.b(self.env_file), "--data-dir", self.b(data),
+                                       *self.systemd_args(), shims=("stat",), FAKE_STAT=self.fake_stat(entries))
+                self.assert_refused(proc, message)
+                self.assertFalse(self.env_file.exists())
+                self.assertFalse(data.exists())
+                self.assertFalse(self.install.exists())
+                self.assertFalse((self.units / "helen-server.service").exists())
+        # The same group-writable env folder is accepted when no unit is installed.
+        proc = self.run_script("--env-file", self.b(self.env_file), "--data-dir", self.b(data), shims=("stat",),
+                               FAKE_STAT=self.fake_stat({self.env_file.parent: self.own("775")}))
+        self.assert_exit(proc, 0)
+
+    def test_existing_env_file_of_another_user_is_refused_for_systemd(self):
+        self.units.mkdir()
+        original = self.write_env()
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), shims=("stat",),
+                               FAKE_STAT=self.fake_stat({self.env_file: f"{OTHER_UID} {OTHER_UID} 600"}))
+        self.assert_refused(proc, f"env file: {self.b(self.env_file)} belongs to uid {OTHER_UID}")
+        self.assertEqual(self.env_file.read_bytes(), original)
+        self.assertFalse(self.install.exists())
+        self.assertFalse(self.data.exists())
 
     def test_default_unit_folder_is_the_system_folder(self):
         self.assertIn(f'readonly system_unit_dir="{SYSTEM_UNIT_DIR}"', script_text())

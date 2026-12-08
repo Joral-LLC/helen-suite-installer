@@ -1,32 +1,86 @@
 # Engineering & Release Constraints
 
 These rules apply to every script, workflow, manifest, and installer package in this repository.
+Each rule says how it is held today:
+
+- Enforced: a check in this repository fails when the rule is broken. The check is named.
+- Review: no automated check yet. Reviewers hold the rule at the gates in `ARCHITECTURE-3-WAVE.md`.
+- Planned: not built yet. No document, release note or UI may describe it as working.
 
 ## 1. Platform & Shell Safety
 
 - Zero PowerShell files (`.ps1`) and zero PowerShell runtime invocations anywhere in installer payloads, wrappers, CI helpers, or uninstallers.
-- Windows entrypoints use standard batch wrappers (`.cmd`), compiled Inno Setup installers (`.exe`), and embedded `python.exe -I` only.
-- Linux server scripts use POSIX `sh` or `bash` with `set -euo pipefail`.
+  Enforced: `tools/privacy_leak_scan.py` (rules `banned-shell` and `banned-shell-file`) scans the
+  tree in CI and the staged payload in tag builds.
+- Windows entrypoints use standard batch wrappers (`.cmd`), compiled Inno Setup installers
+  (`.exe`), and embedded `python.exe -I` only. Review, except that every Windows CI step must
+  name `bash`, `sh`, `cmd` or `python` as its shell. Enforced: `privacy_leak_scan.py` rule
+  `ci-default-shell`.
+- Linux server scripts use `bash` with `set -euo pipefail`. Enforced for
+  `server/install-helen-server.sh` by `tests/test_server_bundle.py`.
 
 ## 2. Workstation & Org Independence
 
-- Runtime paths must default to standard OS directories (`%LOCALAPPDATA%\Helen\` on Windows, `${XDG_STATE_HOME:-$HOME/.local/state}/helen` on Linux) rather than hardcoded developer drive paths.
-- Never hardcode company-internal hostnames, private Git URLs, employee names, personal emails, or internal document IDs inside the public core codebase.
-- Organization customization belongs strictly in an external Org Pack verified by SHA-256 checksum.
+- Runtime paths default to standard OS folders: `%LOCALAPPDATA%\Helen` on Windows;
+  `/opt/helen/server` and `/var/lib/helen/server` for a root server install, and
+  `${XDG_DATA_HOME:-$HOME/.local/share}/helen/server` and
+  `${XDG_STATE_HOME:-$HOME/.local/state}/helen/server` for any other user. Never hardcode a
+  developer drive path. Enforced by the tests of each tool, and by the leak scanner's
+  private-path rules.
+- Never hardcode company-internal host names, private Git URLs, employee names, personal email
+  addresses or internal document IDs in the public core. Enforced: `privacy_leak_scan.py` in CI,
+  with a private denylist kept outside the repository and required for tag builds.
+- Organization customization belongs only in an external Org Pack, checked against its SHA-256
+  before it is parsed. Enforced: `first_run_wizard.py` and `tests/test_first_run_wizard.py`.
 
 ## 3. Third-Party Vendors & Credentials
 
-- Never redistribute or bundle Anthropic (Claude), OpenAI (ChatGPT/Codex), or Google (Gemini) binaries inside installer archives.
-- Never store API keys, SSH keys, OAuth tokens, `.env` secrets, or vendor credentials inside installer packages or Git history.
-- The First-Run Wizard handles vendor CLI installation via official vendor commands (`winget` or vendor URLs) and user-initiated login.
+- Never redistribute or bundle Anthropic (Claude), OpenAI (ChatGPT/Codex) or Google (Gemini)
+  binaries in installer archives. Enforced in part: `validate_manifest.py` requires
+  `bundleVendorBinaries` to be `false`. Review for the payload contents.
+- Never store API keys, SSH keys, OAuth tokens, real env files or vendor credentials in installer
+  packages or Git history. Enforced: the leak scanner's secret rules, and `build_release.py`,
+  which refuses a payload that holds a private key or a credential file name. `.gitignore`
+  excludes `.env`, keys and certificates.
+- The First-Run Wizard only prints the vendors' official install steps and leaves sign-in to the
+  user. It never downloads or runs a vendor CLI and never reads or stores keys or tokens.
+  Enforced: `tests/test_first_run_wizard.py`.
 
 ## 4. Clean Install, Update & Uninstall Integrity
 
-- Every installed file, shortcut, registry run entry, and background task must be tracked by the installer manifest and cleanly removed on uninstall (preserving user data only when explicitly selected by the user).
-- Desktop updates must verify `SHA-256` manifest hashes and Ed25519 signatures before atomic swap, keeping an instant rollback pointer to the previous working version.
-- Public GitHub `.exe` releases must be signed with a valid Authenticode certificate before general distribution.
+- The desktop install is per-user, and so is uninstall. Setup installs into
+  `%LOCALAPPDATA%\Helen` for the current Windows account, without administrator rights. It
+  creates no services, scheduled tasks or registry run entries. Uninstall works inside that same
+  boundary:
+  - It removes the files this setup copied, using its own uninstall log.
+  - It runs `module_manager.py remove-all`, which removes only the modules it tracks.
+  - It runs the wizard with `--unwire`, which removes only this install's MCP entries from this
+    account's AI seat configs, after a backup of each file.
+  - It keeps `%LOCALAPPDATA%\Helen\State` (vaults and settings) unless the user confirms deletion,
+    or passes `/PURGEUSERDATA` to a silent uninstall.
+  - It never touches other Windows accounts, folders it did not create, or a Wave 3 server.
+
+  Enforced in code (`helen-suite.iss`, `module_manager.py`, `first_run_wizard.py`) and in their
+  tests. A clean-machine install and uninstall is gate G1 (Review).
+- Wave 2 module installs and upgrades check the module's SHA-256 before unpacking, swap the module
+  folder in with renames, and roll back on failure. Enforced: `tests/test_module_manager.py`.
+- Planned: signed desktop updates. A desktop updater will verify SHA-256 manifest digests and
+  Ed25519 signatures on the update feed before an atomic swap, keeping a rollback pointer to the
+  previous version. No updater or feed signing exists in this repository yet.
+- Public GitHub `.exe` releases must carry a valid Authenticode signature before general
+  distribution. CI signs the installer only when the signing secrets are set. Every tag build
+  creates a draft release, and an unsigned draft is marked UNSIGNED in the job log and the release
+  notes. Publishing a draft is a manual step (Review), and an unsigned draft must never be
+  published.
 
 ## 5. Mandatory Pre-Release Gate
 
-- Every release candidate must pass automated CI checks: unit tests, diff constraint checks, JSON schema validation, and the public-leak privacy scanner.
-- The builder never grades or approves its own release: every release requires validation by a Council of Elders review, Table of Skeptics adversarial review, and fresh-context code review, plus verified clean-machine install tests.
+- Every release candidate must pass the automated CI checks: unit tests, the public leak scan,
+  manifest validation (`--strict-release` for the release manifest), the `build_release.py
+  --release` gate and the checksum verify. Enforced: `.github/workflows/release.yml`.
+- Every commit must pass a diff constraint check that blocks suppressed lint or type checks,
+  skipped tests, stubs and leaked tokens. Maintainers run it before each commit; CI does not run
+  it yet (Review).
+- The builder never grades or approves their own release. Every release needs a Council of Elders
+  review, a Table of Skeptics adversarial review, a fresh-context code review, and verified
+  clean-machine install tests (gates G1 to G3) before a person publishes the draft (Review).

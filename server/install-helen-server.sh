@@ -4,14 +4,23 @@
 # What it does, in order. Every check runs before the first file is written:
 #   1. Preflight: Docker Engine is reachable, "docker compose" is version 2 or newer, and for
 #      --profile gpu the NVIDIA driver lists a GPU and the NVIDIA Container Toolkit is installed.
-#   2. Settings: a missing .env is created from .env.example (mode 600) with a fresh random value
-#      for every CHANGE_ME secret. An existing .env is never overwritten or edited; it is only
-#      checked for missing keys and leftover placeholders.
-#   3. Data: one folder per named volume is created under the data dir (mode 750, owned by
-#      HELEN_UID:HELEN_GID when run as root).
-#   4. "docker compose config" validates the stack with the chosen profile.
-#   5. With --install-systemd, helen-server.service is written (and enabled when it goes to the
-#      system unit folder). The stack itself is not started; the last lines print how to start it.
+#      HELEN_* and COMPOSE_* variables inherited from the calling shell are cleared first, because
+#      Docker Compose would let them override the env file.
+#   2. Paths: no symbolic link may appear in the data dir path, in a service folder, or (with
+#      --install-systemd) in the install dir path, and every existing service folder must belong
+#      to HELEN_UID:HELEN_GID. With --install-systemd the unit
+#      runs as root, so the install dir, env file, data dir and unit folder, and every folder above
+#      them up to /, must be owned by root (or by the user running this script, when that is not
+#      root) and must not be writable by group or others.
+#   3. Settings: an existing env file is checked for missing keys and for empty or CHANGE_ME values;
+#      it is never edited. A new one is built from .env.example in a private temporary folder, with
+#      a fresh 64-character random hex value for every empty secret.
+#   4. "docker compose config" validates the stack with the chosen profile against those settings,
+#      and "docker image inspect" checks that every image the profile needs is on this host.
+#   5. Writes: a new env file is staged in its own folder and hard-linked into place (mode 600), so
+#      it is either complete or absent and never replaces a file; the data folders are created;
+#      with --install-systemd the bundle is copied into the install dir and helen-server.service is
+#      written (and enabled when it goes to the system unit folder). The stack is not started.
 #
 # Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check failed).
 set -euo pipefail
@@ -27,23 +36,31 @@ readonly exit_usage=1
 readonly exit_refused=2
 readonly unit_name="helen-server.service"
 readonly system_unit_dir="/etc/systemd/system"
+readonly root_install_dir="/opt/helen/server"
+readonly root_data_dir="/var/lib/helen/server"
 readonly placeholder="CHANGE_ME"
-# Paths end up in .env, in systemd unit lines and in printed commands, so only plain characters
-# are accepted (no spaces, quotes, "$", "%" or "#").
+# Paths end up in the env file, in systemd unit lines and in printed commands, so only plain
+# characters are accepted (no spaces, quotes, "$", "%" or "#").
 readonly safe_path_re='^/[A-Za-z0-9._/@+~-]*$'
 readonly uint_re='^[0-9]+$'
+readonly mode_re='^[0-7]{3,4}$'
 readonly secret_key_re='_(TOKEN|SECRET)$'
 readonly hex64_re='^[0-9a-f]{64}$'
 readonly core_dirs=(web-portal mcp-gateway mnemonic-git update-feed)
 readonly gpu_dirs=(ollama-models gpu-switchboard render-daemon)
+readonly bundle_files=(docker-compose.yml .env.example install-helen-server.sh README.md)
+# Compose variables that would change which project, files or profiles a unit starts.
+readonly compose_env_vars=(COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_FILE COMPOSE_ENV_FILES)
 
 profile="core"
 env_file=""
 data_dir=""
+install_dir=""
 systemd_dir=""
 install_systemd=0
 dry_run=0
 
+# Installer-only overrides, read once here; every HELEN_* variable is cleared before docker runs.
 docker_bin="${HELEN_DOCKER_BIN:-docker}"
 nvidia_smi_bin="${HELEN_NVIDIA_SMI_BIN:-nvidia-smi}"
 nvidia_hook_bin="${HELEN_NVIDIA_HOOK_BIN:-nvidia-container-runtime-hook}"
@@ -51,16 +68,29 @@ nvidia_hook_bin="${HELEN_NVIDIA_HOOK_BIN:-nvidia-container-runtime-hook}"
 script_dir=""
 compose_file=""
 example_file=""
+run_dir=""
 docker_path=""
 env_exists=0
 run_uid=""
+run_gid=""
 env_uid=""
 env_gid=""
 unit_file=""
 unit_text=""
 unit_state=""
+private_dir=""
+settings_file=""
+generated_count=0
+image_state=""
+meta_uid=""
+meta_gid=""
+meta_mode=""
 profile_args=()
+service_dirs=()
 example_keys=()
+inherited_vars=()
+profile_images=()
+missing_images=()
 cleanup_paths=()
 
 say() { printf '%s: %s\n' "$prog" "$*"; }
@@ -76,12 +106,18 @@ usage_error() {
 }
 cleanup() {
   local path
+  if [[ -n "$private_dir" && -d "$private_dir" ]]; then
+    rm -rf -- "$private_dir"
+  fi
   [[ ${#cleanup_paths[@]} -gt 0 ]] || return 0
   for path in "${cleanup_paths[@]}"; do
     rm -f -- "$path"
   done
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 show_help() {
   cat <<'EOF'
@@ -93,17 +129,31 @@ Options:
   --profile core|gpu     Services to prepare. core (default) is the CPU-only stack: web-portal,
                          mcp-gateway, mnemonic-git-hub and update-feed. gpu adds ollama-router,
                          gpu-switchboard and render-daemon and needs an NVIDIA GPU.
-  --env-file PATH        Settings file to use or create (default: .env next to this script).
-                         An existing file is never overwritten or edited.
+  --env-file PATH        Settings file to use or create (default: .env in the install dir with
+                         --install-systemd, otherwise .env next to this script). An existing file
+                         is never overwritten or edited.
   --data-dir PATH        Folder for persistent data (default: /var/lib/helen/server as root,
                          otherwise ${XDG_STATE_HOME:-$HOME/.local/state}/helen/server). Must
                          match HELEN_DATA_DIR when the env file already exists.
-  --install-systemd      Write helen-server.service so the stack starts at boot. With the
-                         default unit folder it also runs systemctl daemon-reload and enable.
+  --install-systemd      Copy the bundle into the install dir and write helen-server.service so
+                         the stack starts at boot. With the default unit folder it also runs
+                         systemctl daemon-reload and enable.
+  --install-dir PATH     Folder the unit runs the stack from, for --install-systemd (default:
+                         /opt/helen/server as root, otherwise
+                         ${XDG_DATA_HOME:-$HOME/.local/share}/helen/server). The bundle files in
+                         it are replaced on every install; the env file is never touched.
   --systemd-dir PATH     Unit folder for --install-systemd (default: /etc/systemd/system).
                          With any other folder the unit is written but systemctl is not run.
-  --dry-run              Run every check and print what would change; write nothing.
+  --dry-run              Run every check, including docker compose config against a private
+                         temporary env file, and print what would change; write nothing.
   -h, --help             Show this help.
+
+With --install-systemd the unit runs as root, so the install dir, env file, data dir and unit
+folder, and every folder above them, must be owned by root (or by the user running this script,
+when that is not root) and must not be writable by group or others.
+
+Docker Compose lets shell variables override the env file, so this script clears every HELEN_*
+and COMPOSE_* variable it inherits, and the unit unsets them too.
 
 Installer-only environment overrides: HELEN_DOCKER_BIN (docker CLI), HELEN_NVIDIA_SMI_BIN
 (nvidia-smi), HELEN_NVIDIA_HOOK_BIN (nvidia-container-runtime-hook).
@@ -129,6 +179,8 @@ parse_args() {
       --env-file=*) env_file="${1#*=}"; shift ;;
       --data-dir) need_value "$@"; data_dir="$2"; shift 2 ;;
       --data-dir=*) data_dir="${1#*=}"; shift ;;
+      --install-dir) need_value "$@"; install_dir="$2"; shift 2 ;;
+      --install-dir=*) install_dir="${1#*=}"; shift ;;
       --systemd-dir) need_value "$@"; systemd_dir="$2"; shift 2 ;;
       --systemd-dir=*) systemd_dir="${1#*=}"; shift ;;
       --install-systemd) install_systemd=1; shift ;;
@@ -138,17 +190,41 @@ parse_args() {
     esac
   done
   case "$profile" in
-    core) profile_args=(--profile core) ;;
-    gpu) profile_args=(--profile core --profile gpu) ;;
+    core) profile_args=(--profile core); service_dirs=("${core_dirs[@]}") ;;
+    gpu) profile_args=(--profile core --profile gpu); service_dirs=("${core_dirs[@]}" "${gpu_dirs[@]}") ;;
     *) usage_error "--profile must be core or gpu, not '$profile'" ;;
   esac
   if [[ -n "$systemd_dir" && $install_systemd -eq 0 ]]; then
     usage_error "--systemd-dir only applies together with --install-systemd"
   fi
-  if [[ "$env_file" == *=* || "$data_dir" == *=* || "$systemd_dir" == *=* ]]; then
+  if [[ -n "$install_dir" && $install_systemd -eq 0 ]]; then
+    usage_error "--install-dir only applies together with --install-systemd"
+  fi
+  if [[ "$env_file" == *=* || "$data_dir" == *=* || "$install_dir" == *=* || "$systemd_dir" == *=* ]]; then
     usage_error "paths must not contain '='"
   fi
   return 0
+}
+
+# Docker Compose gives shell variables priority over --env-file, so an inherited HELEN_BIND_ADDRESS,
+# HELEN_UID or HELEN_DATA_DIR would silently change the stack. Every exported HELEN_* and COMPOSE_*
+# variable is removed from this process before any program runs; only the names are reported.
+clear_inherited_env() {
+  local name
+  while IFS= read -r name; do
+    case "$name" in
+      HELEN_DOCKER_BIN | HELEN_NVIDIA_SMI_BIN | HELEN_NVIDIA_HOOK_BIN)
+        unset "$name"
+        ;;
+      HELEN_* | COMPOSE_*)
+        inherited_vars+=("$name")
+        unset "$name"
+        ;;
+    esac
+  done < <(compgen -e)
+  if [[ ${#inherited_vars[@]} -gt 0 ]]; then
+    warn "ignored ${inherited_vars[*]} from the calling shell; settings come only from the env file"
+  fi
 }
 
 # --- Small helpers ---------------------------------------------------------------------------------
@@ -193,19 +269,124 @@ generate_secret() {
   od -An -N32 -tx1 /dev/urandom | tr -d ' \n'
 }
 
+# Owner, group and octal mode of a path, without following a final symbolic link.
+read_meta() {
+  local info
+  info="$(stat -c '%u %g %a' -- "$1" 2>/dev/null)" || refuse "cannot read the owner and mode of $1"
+  read -r meta_uid meta_gid meta_mode <<<"$info"
+  if [[ ! "$meta_uid" =~ $uint_re || ! "$meta_gid" =~ $uint_re || ! "$meta_mode" =~ $mode_re ]]; then
+    refuse "cannot read the owner and mode of $1"
+  fi
+}
+
+# Refuses when the path, or any existing folder above it, is a symbolic link (or a junction).
+refuse_links() {
+  local label="$1" path="$2" part="" seg
+  local -a parts=()
+  IFS=/ read -r -a parts <<<"${path#/}"
+  for seg in "${parts[@]}"; do
+    [[ -n "$seg" ]] || continue
+    part="$part/$seg"
+    if [[ -L "$part" ]]; then
+      refuse "$label: $part is a symbolic link; give the real folder path instead"
+    fi
+    [[ -e "$part" ]] || return 0
+  done
+}
+
+trusted_owner() {
+  [[ "$1" == 0 || ("$run_uid" != 0 && "$1" == "$run_uid") ]]
+}
+
+# A root service reads this path, so it and every folder above it up to / must be owned by root
+# (or by the user running this script, when that is not root) and must not be writable by group or
+# others. Parts that do not exist yet are skipped; this script creates them later.
+check_trusted_path() {
+  local label="$1" path="$2" owners
+  if [[ "$run_uid" == 0 ]]; then
+    owners="root"
+  else
+    owners="root or uid $run_uid"
+  fi
+  refuse_links "$label" "$path"
+  while [[ ! -e "$path" ]]; do
+    path="$(dirname -- "$path")"
+  done
+  while :; do
+    read_meta "$path"
+    if ! trusted_owner "$meta_uid"; then
+      refuse "$label: $path belongs to uid $meta_uid, but a systemd unit may only use paths owned by $owners"
+    fi
+    if ((8#$meta_mode & 8#022)); then
+      refuse "$label: $path can be changed by its group or by other users (mode $meta_mode); run: chmod go-w $path"
+    fi
+    [[ "$path" != / ]] || break
+    path="$(dirname -- "$path")"
+  done
+}
+
 compose_cmd() {
-  printf '%s compose --env-file %s -f %s %s' "$docker_path" "$env_file" "$compose_file" "${profile_args[*]}"
+  printf '%s compose --env-file %s -f %s/docker-compose.yml %s' "$docker_path" "$env_file" "$run_dir" \
+    "${profile_args[*]}"
+}
+
+# Prefix for printed commands: unsets the variables the calling shell had, so a copy-pasted command
+# behaves like the installer and the unit.
+env_prefix() {
+  local name
+  [[ ${#inherited_vars[@]} -gt 0 ]] || return 0
+  printf 'env'
+  for name in "${inherited_vars[@]}"; do
+    printf ' -u %s' "$name"
+  done
+  printf ' '
+}
+
+# Publishes a new file at $2 with the complete content of $1, in one step, and never replaces an
+# existing file. The copy is staged in the target folder (the same file system), compared with the
+# source, and hard-linked into place; where hard links are not supported it is renamed with
+# "mv -n" instead. An interrupted run or a full disk leaves no partial file under the final name.
+publish_new_file() {
+  local src="$1" dest="$2" mode="$3" dir tmp
+  dir="$(dirname -- "$dest")"
+  tmp="$(mktemp -- "$dir/.helen-stage.XXXXXXXXXX")" || refuse "cannot create a temporary file in $dir"
+  cleanup_paths+=("$tmp")
+  if ! cat -- "$src" >"$tmp" || ! cmp -s -- "$src" "$tmp"; then
+    refuse "could not write $dest completely (is the disk full?); nothing was put under that name"
+  fi
+  chmod "$mode" -- "$tmp"
+  if ln -- "$tmp" "$dest" 2>/dev/null; then
+    rm -f -- "$tmp"
+  elif [[ -e "$dest" || -L "$dest" ]]; then
+    refuse "$dest appeared while the installer was running; it was left untouched"
+  else
+    mv -n -- "$tmp" "$dest" 2>/dev/null || true
+    if [[ -e "$tmp" ]]; then
+      refuse "$dest appeared while the installer was running; it was left untouched"
+    fi
+  fi
+  cmp -s -- "$src" "$dest" || refuse "$dest does not hold what was written; check it by hand"
+}
+
+# Creates the private temporary folder once. It must run in this shell, never inside "$(...)", so
+# that the EXIT trap knows the folder and removes it.
+ensure_private_dir() {
+  if [[ -z "$private_dir" ]]; then
+    private_dir="$(mktemp -d)" || refuse "cannot create a private temporary folder"
+    chmod 700 -- "$private_dir"
+  fi
 }
 
 # --- Preflight -------------------------------------------------------------------------------------
 
 check_tools() {
   local tool
-  for tool in realpath od tr id mkdir chmod chown cat find stat dirname grep sed; do
+  for tool in realpath od tr id mkdir chmod chown cat stat dirname grep sed ln mv rm mktemp cmp; do
     command -v "$tool" >/dev/null 2>&1 || refuse "the required tool '$tool' was not found on PATH"
   done
   [[ -r /dev/urandom ]] || refuse "/dev/urandom is not readable, so no secrets can be generated"
   run_uid="$(id -u)"
+  run_gid="$(id -g)"
 }
 
 check_bundle() {
@@ -214,6 +395,7 @@ check_bundle() {
     refuse "the bundle folder $script_dir contains spaces or special characters; move it to a plain path"
   compose_file="$script_dir/docker-compose.yml"
   example_file="$script_dir/.env.example"
+  run_dir="$script_dir"
   [[ -f "$compose_file" && -r "$compose_file" ]] || refuse "docker-compose.yml is missing next to this script"
   [[ -f "$example_file" && -r "$example_file" ]] || refuse ".env.example is missing next to this script"
   local line key_re='^([A-Z][A-Z0-9_]*)='
@@ -261,16 +443,39 @@ check_gpu() {
   say "NVIDIA: $gpus GPU(s) and the NVIDIA Container Toolkit found"
 }
 
+resolve_install_dir() {
+  [[ $install_systemd -eq 1 ]] || return 0
+  if [[ -z "$install_dir" ]]; then
+    if [[ "$run_uid" == 0 ]]; then
+      install_dir="$root_install_dir"
+    else
+      install_dir="${XDG_DATA_HOME:-${HOME:?HOME is not set}/.local/share}/helen/server"
+    fi
+  fi
+  install_dir="$(absolute_path "--install-dir" "$install_dir")"
+  [[ "$install_dir" != "/" ]] || usage_error "--install-dir must not be /"
+  run_dir="$install_dir"
+}
+
 check_env_file() {
-  local default_env="$script_dir/.env"
+  local default_env="$script_dir/.env" env_dir env_name name
+  if [[ $install_systemd -eq 1 ]]; then
+    default_env="$install_dir/.env"
+  fi
   env_file="$(absolute_path "--env-file" "${env_file:-$default_env}")"
-  [[ "$env_file" != "$example_file" ]] || usage_error "--env-file must not be .env.example itself"
+  env_dir="$(dirname -- "$env_file")"
+  env_name="${env_file##*/}"
+  for name in "${bundle_files[@]}"; do
+    if [[ "$env_name" == "$name" && ("$env_dir" == "$script_dir" || "$env_dir" == "$run_dir") ]]; then
+      usage_error "--env-file must not be the bundle file $name itself"
+    fi
+  done
   if [[ -L "$env_file" && ! -e "$env_file" ]]; then
     refuse "$env_file is a dangling symbolic link"
   fi
   if [[ ! -e "$env_file" ]]; then
     local parent
-    parent="$(dirname -- "$env_file")"
+    parent="$env_dir"
     while [[ ! -e "$parent" ]]; do
       parent="$(dirname -- "$parent")"
     done
@@ -299,8 +504,9 @@ check_env_file() {
   if [[ ${#unset_values[@]} -gt 0 ]]; then
     refuse "$env_file still has empty or $placeholder values for: ${unset_values[*]}. Set them by hand; the file was left untouched."
   fi
-  if [[ -n "$(find "$env_file" -maxdepth 0 -perm /077 2>/dev/null)" ]]; then
-    warn "$env_file is readable by other users; run: chmod 600 $env_file"
+  read_meta "$(realpath -e -- "$env_file")"
+  if ((8#$meta_mode & 8#077)); then
+    warn "$env_file can be read or changed by other users (mode $meta_mode); run: chmod 600 $env_file"
   fi
   local bundle_tag env_tag
   bundle_tag="$(env_value "$example_file" HELEN_IMAGE_TAG || true)"
@@ -319,7 +525,7 @@ check_identity() {
     env_gid="$(env_value "$example_file" HELEN_GID)"
   else
     env_uid="$run_uid"
-    env_gid="$(id -g)"
+    env_gid="$run_gid"
   fi
   [[ "$env_uid" =~ $uint_re && "$env_gid" =~ $uint_re ]] || refuse "HELEN_UID and HELEN_GID must be numeric ids"
   if [[ "$env_uid" == 0 || "$env_gid" == 0 ]]; then
@@ -328,11 +534,15 @@ check_identity() {
 }
 
 check_data_dir() {
-  local from_env=""
+  local from_env="" canonical
   if [[ $env_exists -eq 1 ]]; then
     from_env="$(env_value "$env_file" HELEN_DATA_DIR)"
     [[ "$from_env" =~ $safe_path_re ]] ||
       refuse "HELEN_DATA_DIR in $env_file must be an absolute plain path, not '$from_env'"
+    canonical="$(realpath -m -s -- "$from_env")"
+    if [[ "$canonical" != "$from_env" ]]; then
+      refuse "HELEN_DATA_DIR=$from_env in $env_file is not in canonical form; write it as $canonical (no '.', '..', '//' or trailing '/'). The file was left untouched."
+    fi
   fi
   if [[ -n "$data_dir" ]]; then
     data_dir="$(absolute_path "--data-dir" "$data_dir")"
@@ -342,17 +552,21 @@ check_data_dir() {
   elif [[ -n "$from_env" ]]; then
     data_dir="$from_env"
   elif [[ "$run_uid" == 0 ]]; then
-    data_dir="/var/lib/helen/server"
+    data_dir="$root_data_dir"
   else
     data_dir="$(absolute_path "--data-dir" "${XDG_STATE_HOME:-${HOME:?HOME is not set}/.local/state}/helen/server")"
   fi
   [[ "$data_dir" != "/" ]] || refuse "the data dir must not be /"
 
-  if [[ -e "$data_dir" || -L "$data_dir" ]]; then
+  # Docker bind-mounts these folders as root, so a link anywhere in the path could hand a container
+  # some other part of the host.
+  refuse_links "data dir" "$data_dir"
+  if [[ -e "$data_dir" ]]; then
     [[ -d "$data_dir" ]] || refuse "data dir $data_dir exists and is not a folder"
     [[ -w "$data_dir" && -x "$data_dir" ]] ||
       refuse "data dir $data_dir is not writable by $(id -un); run as root or choose another --data-dir"
-    if [[ -n "$(find "$data_dir" -maxdepth 0 -perm -0002 2>/dev/null)" ]]; then
+    read_meta "$data_dir"
+    if ((8#$meta_mode & 8#002)); then
       refuse "data dir $data_dir is writable by every user; run: chmod o-w $data_dir"
     fi
   else
@@ -364,11 +578,65 @@ check_data_dir() {
     [[ -d "$parent" && -w "$parent" && -x "$parent" ]] ||
       refuse "cannot create data dir $data_dir: $parent is not writable by $(id -un); run as root or choose another --data-dir"
   fi
+
+  local sub path missing=0
+  for sub in "${service_dirs[@]}"; do
+    path="$data_dir/$sub"
+    if [[ -L "$path" ]]; then
+      refuse "data folder $path is a symbolic link; each service needs a real folder under $data_dir"
+    fi
+    if [[ ! -e "$path" ]]; then
+      missing=$((missing + 1))
+      continue
+    fi
+    [[ -d "$path" ]] || refuse "data folder $path exists and is not a folder"
+    read_meta "$path"
+    if [[ "$meta_uid" != "$env_uid" || "$meta_gid" != "$env_gid" ]]; then
+      refuse "data folder $path belongs to $meta_uid:$meta_gid, but the containers run as $env_uid:$env_gid (HELEN_UID:HELEN_GID); fix it with: chown -R $env_uid:$env_gid $path"
+    fi
+    if (((8#$meta_mode & 8#700) != 8#700)); then
+      refuse "data folder $path has mode $meta_mode, so its owner cannot read and write it; run: chmod u+rwx $path"
+    fi
+    if ((8#$meta_mode & 8#002)); then
+      refuse "data folder $path is writable by every user; run: chmod o-w $path"
+    fi
+  done
+  if ((missing > 0)) && [[ "$run_uid" != 0 ]] && [[ "$env_uid" != "$run_uid" || "$env_gid" != "$run_gid" ]]; then
+    refuse "the containers run as $env_uid:$env_gid (HELEN_UID:HELEN_GID) but this installer runs as $run_uid:$run_gid and cannot give new data folders to another user; run it as root, or set HELEN_UID and HELEN_GID to your own ids"
+  fi
+}
+
+check_install_dir() {
+  [[ $install_systemd -eq 1 ]] || return 0
+  local name path
+  # Same rule as the data dir: a link anywhere in the path could point the root unit at a folder
+  # someone else controls. Checked before the folder test so a link is named as a link.
+  refuse_links "install dir" "$install_dir"
+  if [[ -e "$install_dir" ]]; then
+    [[ -d "$install_dir" ]] || refuse "install dir $install_dir exists and is not a folder"
+    [[ -w "$install_dir" && -x "$install_dir" ]] ||
+      refuse "install dir $install_dir is not writable by $(id -un); run as root or choose another --install-dir"
+    for name in "${bundle_files[@]}"; do
+      path="$install_dir/$name"
+      if [[ -L "$path" || (-e "$path" && ! -f "$path") ]]; then
+        refuse "$path exists and is not a regular file; remove it and rerun"
+      fi
+    done
+  else
+    local parent
+    parent="$(dirname -- "$install_dir")"
+    while [[ ! -e "$parent" ]]; do
+      parent="$(dirname -- "$parent")"
+    done
+    [[ -d "$parent" && -w "$parent" && -x "$parent" ]] ||
+      refuse "cannot create install dir $install_dir: $parent is not writable by $(id -un); run as root or choose another --install-dir"
+  fi
 }
 
 render_unit() {
-  local compose
+  local compose unset_list
   compose="$(compose_cmd)"
+  unset_list="${example_keys[*]} ${compose_env_vars[*]}"
   unit_text="# Generated by install-helen-server.sh for profile '$profile'. Customise it with
 # \"systemctl edit $unit_name\" rather than editing this file.
 [Unit]
@@ -380,7 +648,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-WorkingDirectory=$script_dir
+WorkingDirectory=$install_dir
+# Settings come only from the env file: Docker Compose would let these variables override it.
+UnsetEnvironment=$unset_list
 ExecStart=$compose up -d --remove-orphans
 ExecStop=$compose down
 TimeoutStartSec=15min
@@ -415,20 +685,26 @@ check_systemd() {
   fi
 }
 
-# --- Actions ---------------------------------------------------------------------------------------
+check_trust() {
+  [[ $install_systemd -eq 1 ]] || return 0
+  check_trusted_path "install dir" "$install_dir"
+  check_trusted_path "env file" "$env_file"
+  check_trusted_path "data dir" "$data_dir"
+  check_trusted_path "unit folder" "$systemd_dir"
+}
 
-create_env_file() {
-  local dir tmp line key value secret generated=0
-  local kv_re='^([A-Z][A-Z0-9_]*)=(.*)$'
-  dir="$(dirname -- "$env_file")"
-  if [[ ! -d "$dir" ]]; then
-    mkdir -p -- "$dir"
+# The settings docker compose validates: the existing env file, or the new one built in a private
+# temporary folder that is removed when the script exits (dry run included).
+prepare_settings() {
+  if [[ $env_exists -eq 1 ]]; then
+    settings_file="$env_file"
+    return 0
   fi
-  # Built in a private temporary file first, so a refusal half way never leaves a partial .env.
-  tmp="$env_file.$$.tmp"
-  (set -o noclobber && : >"$tmp") 2>/dev/null || refuse "cannot create the temporary file $tmp"
-  cleanup_paths+=("$tmp")
-  chmod 600 -- "$tmp"
+  ensure_private_dir
+  settings_file="$private_dir/new-settings.env"
+  local line key value secret
+  local kv_re='^([A-Z][A-Z0-9_]*)=(.*)$'
+  : >"$settings_file"
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
     if [[ "$line" =~ $kv_re ]]; then
@@ -440,43 +716,95 @@ create_env_file() {
         HELEN_GID) value="$env_gid" ;;
         *)
           if is_placeholder "$value"; then
-            [[ "$key" =~ $secret_key_re ]] || refuse ".env.example has a placeholder for $key that the installer cannot fill"
+            [[ "$key" =~ $secret_key_re ]] || refuse ".env.example leaves $key empty, but the installer only fills in secrets"
             secret="$(generate_secret)"
             [[ "$secret" =~ $hex64_re ]] || refuse "could not read a random secret from /dev/urandom"
             value="$secret"
-            generated=$((generated + 1))
+            generated_count=$((generated_count + 1))
           fi
           ;;
       esac
       line="$key=$value"
     fi
-    printf '%s\n' "$line" >>"$tmp"
+    printf '%s\n' "$line" >>"$settings_file" || refuse "could not write the new settings to a temporary file"
   done <"$example_file"
-  # noclobber makes the final write fail if the file appeared meanwhile; it is never replaced.
-  if ! (set -o noclobber && cat -- "$tmp" >"$env_file") 2>/dev/null; then
-    refuse "$env_file appeared while the installer was running; it was left untouched"
+}
+
+validate_compose() {
+  if ! "$docker_path" compose --env-file "$settings_file" -f "$compose_file" "${profile_args[@]}" config --quiet; then
+    refuse "docker compose rejected the configuration (see the messages above)"
   fi
-  chmod 600 -- "$env_file"
-  rm -f -- "$tmp"
-  say "created $env_file (mode 600) with $generated new secret(s)"
+  say "docker compose config passed for profile $profile"
+}
+
+check_images() {
+  local listing image
+  if ! listing="$("$docker_path" compose --env-file "$settings_file" -f "$compose_file" "${profile_args[@]}" \
+    config --images 2>/dev/null)"; then
+    image_state="unknown"
+    return 0
+  fi
+  while IFS= read -r image; do
+    if [[ -n "$image" ]]; then
+      profile_images+=("$image")
+    fi
+  done <<<"$listing"
+  if [[ ${#profile_images[@]} -eq 0 ]]; then
+    image_state="unknown"
+    return 0
+  fi
+  for image in "${profile_images[@]}"; do
+    if ! "$docker_path" image inspect --format '{{.Id}}' "$image" >/dev/null 2>&1; then
+      missing_images+=("$image")
+    fi
+  done
+  if [[ ${#missing_images[@]} -eq 0 ]]; then
+    image_state="present"
+  else
+    image_state="missing"
+  fi
+}
+
+report_images() {
+  case "$image_state" in
+    present)
+      say "images: all ${#profile_images[@]} image(s) for profile $profile are on this host"
+      ;;
+    missing)
+      warn "${#missing_images[@]} of ${#profile_images[@]} image(s) for profile $profile are not on this host yet:"
+      printf '  %s\n' "${missing_images[@]}" >&2
+      warn "build them from the Helen sources or load an image archive with: docker load -i FILE; or set HELEN_IMAGE_PREFIX in $env_file to a registry that holds them and run: $(env_prefix)$(compose_cmd) pull"
+      ;;
+    *)
+      warn "could not list the images for profile $profile; check them with: $(env_prefix)$(compose_cmd) config --images"
+      ;;
+  esac
+}
+
+# --- Actions ---------------------------------------------------------------------------------------
+
+publish_env() {
+  local dir
+  dir="$(dirname -- "$env_file")"
+  if [[ ! -d "$dir" ]]; then
+    mkdir -p -- "$dir"
+  fi
+  publish_new_file "$settings_file" "$env_file" 600
+  say "created $env_file (mode 600) with $generated_count new secret(s)"
 }
 
 create_data_dirs() {
-  local sub path owner dirs=("${core_dirs[@]}")
-  if [[ "$profile" == gpu ]]; then
-    dirs+=("${gpu_dirs[@]}")
-  fi
+  local sub path
   if [[ ! -d "$data_dir" ]]; then
     mkdir -p -- "$data_dir"
     chmod 750 -- "$data_dir"
   fi
-  for sub in "${dirs[@]}"; do
+  for sub in "${service_dirs[@]}"; do
     path="$data_dir/$sub"
+    if [[ -L "$path" ]]; then
+      refuse "data folder $path became a symbolic link while the installer was running"
+    fi
     if [[ -d "$path" ]]; then
-      owner="$(stat -c %u -- "$path" 2>/dev/null || printf '?')"
-      if [[ "$owner" != "$env_uid" ]]; then
-        warn "$path is owned by uid $owner but the containers run as uid $env_uid; fix with: chown $env_uid:$env_gid $path"
-      fi
       say "kept $path"
       continue
     fi
@@ -485,56 +813,100 @@ create_data_dirs() {
     if [[ "$run_uid" == 0 ]]; then
       chown "$env_uid:$env_gid" -- "$path"
     fi
+    read_meta "$path"
+    if [[ "$meta_uid" != "$env_uid" || "$meta_gid" != "$env_gid" ]]; then
+      refuse "created $path, but it belongs to $meta_uid:$meta_gid instead of $env_uid:$env_gid; fix it with: chown $env_uid:$env_gid $path"
+    fi
     say "created $path"
   done
 }
 
-validate_compose() {
-  if ! "$docker_path" compose --env-file "$env_file" -f "$compose_file" "${profile_args[@]}" config --quiet; then
-    refuse "docker compose rejected the configuration (see the messages above)"
+# The install dir holds the bundle the unit runs. Each file is staged next to its target and renamed
+# over the previous copy in one step; the env file in the same folder is never touched.
+install_bundle() {
+  local name src dest tmp mode
+  if [[ "$install_dir" == "$script_dir" ]]; then
+    say "the bundle already runs from $install_dir"
+    return 0
   fi
-  say "docker compose config passed for profile $profile"
+  if [[ ! -d "$install_dir" ]]; then
+    mkdir -p -- "$install_dir"
+  fi
+  for name in "${bundle_files[@]}"; do
+    src="$script_dir/$name"
+    dest="$install_dir/$name"
+    if [[ ! -f "$src" ]]; then
+      continue
+    fi
+    if [[ -f "$dest" && ! -L "$dest" ]] && cmp -s -- "$src" "$dest"; then
+      say "kept $dest"
+      continue
+    fi
+    mode=644
+    if [[ "$name" == *.sh ]]; then
+      mode=755
+    fi
+    tmp="$(mktemp -- "$install_dir/.helen-stage.XXXXXXXXXX")" || refuse "cannot create a temporary file in $install_dir"
+    cleanup_paths+=("$tmp")
+    if ! cat -- "$src" >"$tmp" || ! cmp -s -- "$src" "$tmp"; then
+      refuse "could not copy $name into $install_dir completely (is the disk full?)"
+    fi
+    chmod "$mode" -- "$tmp"
+    mv -f -- "$tmp" "$dest"
+    say "installed $dest"
+  done
 }
 
 install_unit() {
   if [[ "$unit_state" == unchanged ]]; then
     say "kept $unit_file (already up to date)"
   else
-    if ! (set -o noclobber && printf '%s' "$unit_text" >"$unit_file") 2>/dev/null; then
-      refuse "$unit_file appeared while the installer was running; it was left untouched"
-    fi
-    chmod 644 -- "$unit_file"
+    local staged
+    ensure_private_dir
+    staged="$private_dir/$unit_name"
+    printf '%s' "$unit_text" >"$staged"
+    publish_new_file "$staged" "$unit_file" 644
     say "wrote $unit_file"
   fi
   if [[ "$systemd_dir" == "$system_unit_dir" ]]; then
     systemctl daemon-reload
     systemctl enable "$unit_name"
-    say "enabled $unit_name; start it now with: systemctl start $unit_name"
+    say "enabled $unit_name"
   else
     say "systemctl was not run because --systemd-dir is not $system_unit_dir"
   fi
 }
 
 print_dry_run() {
-  local sub dirs=("${core_dirs[@]}")
-  if [[ "$profile" == gpu ]]; then
-    dirs+=("${gpu_dirs[@]}")
-  fi
+  local sub name
   say "dry run: nothing was written"
   if [[ $env_exists -eq 1 ]]; then
     say "would keep $env_file unchanged"
   else
-    say "would create $env_file (mode 600) from .env.example with fresh random secrets"
+    say "would create $env_file (mode 600) from .env.example with $generated_count fresh random secret(s)"
   fi
-  for sub in "${dirs[@]}"; do
+  for sub in "${service_dirs[@]}"; do
     if [[ -d "$data_dir/$sub" ]]; then
       say "would keep $data_dir/$sub"
     else
       say "would create $data_dir/$sub (mode 750, uid $env_uid, gid $env_gid)"
     fi
   done
-  say "would run: $(compose_cmd) config --quiet"
   if [[ $install_systemd -eq 1 ]]; then
+    if [[ "$install_dir" == "$script_dir" ]]; then
+      say "would run the stack from $install_dir, where the bundle already is"
+    else
+      for name in "${bundle_files[@]}"; do
+        if [[ ! -f "$script_dir/$name" ]]; then
+          continue
+        fi
+        if [[ -f "$install_dir/$name" ]] && cmp -s -- "$script_dir/$name" "$install_dir/$name"; then
+          say "would keep $install_dir/$name"
+        else
+          say "would install $install_dir/$name"
+        fi
+      done
+    fi
     if [[ "$unit_state" == unchanged ]]; then
       say "would keep $unit_file (already up to date)"
     else
@@ -547,39 +919,57 @@ print_dry_run() {
   fi
 }
 
+print_outcome() {
+  case "$image_state" in
+    present) say "ready: profile $profile, settings $env_file, data $data_dir" ;;
+    missing) say "prepared, images missing: profile $profile, settings $env_file, data $data_dir; put the images listed above on this host before you start the stack" ;;
+    *) say "prepared: profile $profile, settings $env_file, data $data_dir; the images were not checked" ;;
+  esac
+  if [[ $install_systemd -eq 1 && "$systemd_dir" == "$system_unit_dir" ]]; then
+    say "start the stack with: systemctl start $unit_name"
+  else
+    say "start the stack with: $(env_prefix)$(compose_cmd) up -d"
+  fi
+}
+
 main() {
   parse_args "$@"
+  clear_inherited_env
   check_tools
   check_bundle
   check_docker
   if [[ "$profile" == gpu ]]; then
     check_gpu
   fi
+  resolve_install_dir
   check_env_file
   check_identity
   check_data_dir
+  check_install_dir
   check_systemd
+  check_trust
+  prepare_settings
+  validate_compose
+  check_images
 
   if [[ $dry_run -eq 1 ]]; then
-    if [[ $env_exists -eq 1 ]]; then
-      validate_compose
-    fi
     print_dry_run
+    report_images
     return 0
   fi
 
   if [[ $env_exists -eq 1 ]]; then
     say "kept $env_file (existing settings are never changed)"
   else
-    create_env_file
+    publish_env
   fi
   create_data_dirs
-  validate_compose
   if [[ $install_systemd -eq 1 ]]; then
+    install_bundle
     install_unit
   fi
-  say "ready: profile $profile, settings $env_file, data $data_dir"
-  say "start the stack with: $(compose_cmd) up -d"
+  report_images
+  print_outcome
 }
 
 main "$@"
