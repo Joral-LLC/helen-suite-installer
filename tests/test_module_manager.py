@@ -74,6 +74,7 @@ V2 = {
     "assets/shader.bin": bytes(range(255, 0, -1)),
 }
 OTHER = {"module.json": b'{"id": "2d-engine"}\n', "lib/vector.py": b"VECTOR = 2\n"}
+OWNER_MARKER_TEXT = b"Created by Helen Suite Setup for this module. Uninstalling Helen Suite deletes this folder.\r\n"
 
 
 def sha256(data: bytes) -> str:
@@ -220,9 +221,14 @@ class Box:
                 item["sha256"] = digests[key]
         return self.put(path or self.root / "manifest.json", json.dumps(doc, indent=2).encode("utf-8"))
 
-    def place(self, module: str, entries: dict[str, bytes]) -> Path:
-        """Copy a module folder the way Helen-Suite-Setup.exe does: plain files, no archive."""
+    def place(self, module: str, entries: dict[str, bytes], *, marker: bool = True) -> Path:
+        """Copy a module folder the way Helen-Suite-Setup.exe does: a folder that does not exist yet
+        is first created with the .helen-owned marker (helen-suite.iss MarkNewModuleFolders, before
+        any file is copied); then plain files are copied, no archive. marker=False copies into the
+        folder without marking it, as setup does for a folder that was already there."""
         folder = self.modules / module
+        if marker and not folder.exists():
+            self.put(folder / MM.OWNER_MARKER, OWNER_MARKER_TEXT)
         for name, data in expected_files(entries).items():
             self.put(folder / name, data)
         return folder
@@ -1596,7 +1602,8 @@ class SetupParityTests(unittest.TestCase):
         self.assertEqual(set(state), {"3d-engine", "cad-bridge"})
         for module_id, entry in state.items():
             self.assertEqual((entry["action"], entry["sha256"]), ("bundled", self.digests[module_id.replace("-", "_")]))
-            self.assertEqual(entry["files"], len(expected_files(self.payloads[module_id])))
+            # The payload files plus the .helen-owned marker setup wrote before copying them.
+            self.assertEqual(entry["files"], len(expected_files(self.payloads[module_id])) + 1)
         code, report = self.box.run("status")
         self.assertEqual({r["id"]: (r["status"], r["integrity"], r["action"]) for r in report["modules"]},
                          {"3d-engine": ("installed", "ok", "bundled"), "cad-bridge": ("installed", "ok", "bundled")})
@@ -1750,6 +1757,127 @@ class SetupParityTests(unittest.TestCase):
         self.assertEqual(self.box.tree(), before_tree)
         self.assertEqual(self.box.work_folders(), [])
         self.assertTrue(self.box.lock_is_free())
+
+    def test_a_folder_that_was_there_before_setup_is_never_adopted_or_deleted(self):
+        # The user's own files were in modules\cad-bridge before setup ran, so setup did not mark
+        # the folder (MarkNewModuleFolders only marks a folder it creates) and copied into it.
+        mine = self.box.put(self.box.modules / "cad-bridge" / "my-own-notes.md", b"the user's own file\n")
+        self.box.place("cad-bridge", self.payloads["cad-bridge"], marker=False)
+        self.box.place("3d-engine", V1)
+        [(code, report)] = [self.invoke(e) for e in self.register if e["Components"] == self.component("cad-bridge")]
+        self.assertEqual((code, report["error"]["code"]), (2, "not-owned"), report)
+        self.assertIn(MM.OWNER_MARKER, report["error"]["message"])
+        self.assertFalse(self.box.state_file.exists())
+        self.assertFalse(self.box.lock_file.exists())
+
+        # Without --module the other ticked module is still registered; this one is only reported.
+        code, report = self.box.run("register-bundled")
+        self.assertEqual(code, 0, report)
+        results = {r["id"]: r["result"] for r in report["modules"]}
+        self.assertEqual((results["cad-bridge"], results["3d-engine"]), ("not-owned", "registered"))
+        self.assertTrue(any(w.startswith("cad-bridge:") and "stays untracked" in w for w in report["warnings"]))
+        self.assertEqual(set(self.state()), {"3d-engine"})
+
+        # Uninstall removes only what Helen owns: the user's folder and file stay byte for byte.
+        cad_before = tree_of(self.box.modules / "cad-bridge")
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual([r["id"] for r in report["modules"]], ["3d-engine"])
+        self.assertFalse((self.box.modules / "3d-engine").exists())
+        self.assertEqual(tree_of(self.box.modules / "cad-bridge"), cad_before)
+        self.assertEqual(mine.read_bytes(), b"the user's own file\n")
+
+    def test_only_a_plain_marker_file_proves_ownership(self):
+        folder = self.box.place("cad-bridge", self.payloads["cad-bridge"], marker=False)
+        (folder / MM.OWNER_MARKER).mkdir()  # a folder with the marker's name is not the marker
+        code, report = self.box.run("register-bundled", "--module", "cad-bridge")
+        self.assertEqual((code, report["error"]["code"]), (2, "not-owned"), report)
+        self.assertFalse(MM.owned_by_setup(folder))
+        (folder / MM.OWNER_MARKER).rmdir()
+        self.box.put(folder / MM.OWNER_MARKER, OWNER_MARKER_TEXT)
+        self.assertTrue(MM.owned_by_setup(folder))
+        code, report = self.box.run("register-bundled", "--module", "cad-bridge", "--dry-run")
+        self.assertEqual((code, report["modules"][0]["result"]), (0, "would-register"), report)
+        self.assertFalse(self.box.state_file.exists())
+
+    def test_a_tracked_module_is_registered_again_without_a_marker(self):
+        # Installed from its archive (no marker), then setup copies the same module over it again.
+        path, digest = self.box.archive("bridge.zip", self.payloads["cad-bridge"])
+        self.box.write_manifest(**{**self.digests, "cad_bridge": digest})
+        self.assertEqual(self.box.run("install", "--module", "cad-bridge", "--archive", path)[0], 0)
+        self.assertFalse((self.box.modules / "cad-bridge" / MM.OWNER_MARKER).exists())
+        [(code, report)] = self.run_setup("cad-bridge")
+        self.assertEqual((code, report["modules"][0]["result"]), (0, "unchanged"), report)
+
+    def test_uninstall_keeps_every_work_folder_that_may_hold_the_only_copy(self):
+        self.run_setup("3d-engine")
+        safe = sorted([f".staging-cad-bridge-{TAG}", f".failed-3d-engine-{TAG}", f".old-3d-engine-{TAG}"])
+        unsafe = sorted([f".old-2d-engine-{TAG}", f".removing-cad-bridge-{TAG}", ".old-hand-made",
+                         f".removing-task-driver-{TAG}"])
+        for name in safe + unsafe:
+            self.box.put(self.box.modules / name / "module.json", f'{{"copy": "{name}"}}'.encode())
+        kept_before = {name: tree_of(self.box.modules / name) for name in unsafe}
+
+        code, report = self.box.run("remove-all", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(sorted(Path(p).name for p in report["workFolders"]), safe)
+        self.assertEqual(sorted(Path(r["path"]).name for r in report["keptWorkFolders"]), unsafe)
+
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(sorted(Path(p).name for p in report["workFolders"]), safe)
+        self.assertEqual(sorted(Path(r["path"]).name for r in report["keptWorkFolders"]), unsafe)
+        for row in report["keptWorkFolders"]:
+            self.assertFalse(row["safeToDelete"])
+            self.assertIn("do not delete", row["note"])
+            self.assertTrue(any(row["note"] in w for w in report["warnings"]))
+        self.assertEqual(sorted(p.name for p in self.box.modules.iterdir()), unsafe)
+        self.assertEqual({name: tree_of(self.box.modules / name) for name in unsafe}, kept_before)
+        self.assertEqual(self.state(), {})
+
+    def test_the_old_copy_of_a_modified_module_survives_uninstall(self):
+        self.run_setup("3d-engine")
+        old = self.box.put(self.box.modules / f".old-3d-engine-{TAG}" / "module.json", b"{}").parent
+        (self.box.modules / "3d-engine" / "bin" / "adapter.py").write_bytes(b"tampered\n")
+        code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["workFolders"], [])
+        self.assertEqual([Path(r["path"]).name for r in report["keptWorkFolders"]], [old.name])
+        self.assertEqual(tree_of(old), {"module.json": b"{}"})
+
+    def test_setup_marks_only_module_folders_it_creates(self):
+        text = ISS_FILE.read_text(encoding="utf-8-sig")
+        code = text[text.index("[Code]"):]
+        ids = dict(re.findall(r"(\d+): Result := '([a-z0-9-]+)';", code[code.index("function ModuleId"):
+                                                                          code.index("function ModuleComponent")]))
+        components = dict(re.findall(r"(\d+): Result := '(modules\\[a-z0-9_]+)';",
+                                     code[code.index("function ModuleComponent"):code.index("function InitializeUninstall")]))
+        self.assertEqual({components[i]: ids[i] for i in ids}, self.folders)
+        self.assertRegex(code, r"ModuleCount = 5;")
+        self.assertEqual(len(ids), len(MODULE_IDS))
+        mark = code[code.index("procedure MarkNewModuleFolders"):code.index("procedure CurStepChanged")]
+        self.assertIn("WizardIsComponentSelected(ModuleComponent(I))", mark)
+        self.assertIn("if not DirExists(Dir) and not FileExists(Dir) then", mark)
+        self.assertIn("OwnerMarker", mark)
+        self.assertIn("IsReparsePoint(Modules)", mark)
+        self.assertEqual(re.search(r"OwnerMarker = '([^']+)';", code).group(1), MM.OWNER_MARKER)
+        step = code[code.index("procedure CurStepChanged"):code.index("procedure DeleteOwnedFolder")]
+        install = step[step.index("if CurStep = ssInstall then"):step.index("else if (CurStep = ssPostInstall)")]
+        self.assertIn("MarkNewModuleFolders();", install)
+
+    def test_uninstall_refuses_to_run_elevated(self):
+        text = ISS_FILE.read_text(encoding="utf-8-sig")
+        setup = text[text.index("[Setup]"):text.index("[Languages]")]
+        self.assertIn("PrivilegesRequired=lowest", setup.splitlines())
+        self.assertNotIn("PrivilegesRequiredOverridesAllowed", text)
+        code = text[text.index("[Code]"):]
+        self.assertEqual(code.count("function InitializeUninstall(): Boolean;"), 1)
+        body = code[code.index("function InitializeUninstall(): Boolean;"):code.index("function CommandLineHas")]
+        self.assertIn("if IsAdmin or IsAdminInstallMode then", body)
+        refusal = body[body.index("if IsAdmin or IsAdminInstallMode then"):]
+        self.assertIn("Result := False;", refusal)
+        self.assertLess(body.index("Result := True;"), body.index("if IsAdmin or IsAdminInstallMode then"))
+        self.assertIn("if not UninstallSilent then", refusal)
 
 
 # ---------------------------------------------------------------------------

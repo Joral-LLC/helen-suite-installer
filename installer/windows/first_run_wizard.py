@@ -666,10 +666,15 @@ def check_local_pack_path(text: str, hops: int = 0) -> Path:
     (os.readlink, which contacts no server) and its target is checked the same way."""
     if hops > MAX_LINK_HOPS:
         raise OrgPackError("Org Pack file path goes through too many links; refused")
-    if _is_remote_text(text):
-        raise OrgPackError("Org Pack file must be on a local disk; network (UNC) and device paths are refused. "
+    # abspath only joins text with the current folder (no file system access). A relative path
+    # typed while the current folder is a network share becomes a UNC path here, so the check
+    # below sees the canonical path before anything on the way is opened.
+    absolute = os.path.abspath(text)
+    if _is_remote_text(text) or _is_remote_text(absolute):
+        raise OrgPackError("Org Pack file must be on a local disk; network (UNC) and device paths are refused, "
+                           "including a relative path while the current folder is on a network share. "
                            "Copy the pack to a local folder first")
-    path = Path(os.path.abspath(text))
+    path = Path(absolute)
     if _drive_is_remote(str(path)):
         raise OrgPackError(f"Org Pack file {path} is on a mapped network drive; copy it to a local folder first")
     probe = Path(path.anchor)
@@ -1029,12 +1034,85 @@ def copy_access_rules(src: Path, dst: str | os.PathLike[str]) -> None:
         raise _win_error("copying the access rules", dst)
 
 
+_SDDL_REVISION_1 = 1
+_TOKEN_QUERY = 0x0008
+_TOKEN_USER = 1
+_kernel32_lib: Any = None
+
+
+def _kernel32() -> Any:
+    global _kernel32_lib
+    if _kernel32_lib is None:
+        lib = ctypes.WinDLL("kernel32", use_last_error=True)
+        lib.GetCurrentProcess.restype = wintypes.HANDLE
+        lib.CloseHandle.argtypes = [wintypes.HANDLE]
+        lib.LocalFree.argtypes = [ctypes.c_void_p]
+        lib.LocalFree.restype = ctypes.c_void_p
+        _kernel32_lib = lib
+    return _kernel32_lib
+
+
+def current_user_sid() -> str:
+    """The SID string (S-1-5-...) of the user this process runs as (Windows only)."""
+    kernel32, advapi = _kernel32(), ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                           ctypes.POINTER(wintypes.DWORD)]
+    advapi.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    token = wintypes.HANDLE()
+    if not advapi.OpenProcessToken(kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)):
+        raise _win_error("reading the current user", "process token")
+    try:
+        needed = wintypes.DWORD(0)
+        advapi.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not needed.value or not advapi.GetTokenInformation(token, _TOKEN_USER, buffer, needed,
+                                                              ctypes.byref(needed)):
+            raise _win_error("reading the current user", "process token")
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER.User.Sid
+        text = wintypes.LPWSTR()
+        if not advapi.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise _win_error("reading the current user", "process token")
+        try:
+            return str(text.value)
+        finally:
+            kernel32.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def restrict_to_owner(path: str | os.PathLike[str]) -> None:
+    """Make path readable and writable by the current user only, before any byte is written to
+    it: a protected Windows DACL with one full-control entry for the current user (no inherited
+    entries), or POSIX mode 0600. copy_access_rules can then give the finished file the target's
+    own rules, so sensitive bytes are never in a file other accounts could read while it is written."""
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+        return
+    lib, kernel32 = _advapi32(), _kernel32()
+    convert = ctypes.WinDLL("advapi32", use_last_error=True).ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(wintypes.ULONG)]
+    convert.restype = wintypes.BOOL
+    descriptor = ctypes.c_void_p()
+    if not convert(f"D:P(A;;FA;;;{current_user_sid()})", _SDDL_REVISION_1, ctypes.byref(descriptor), None):
+        raise _win_error("building owner-only access rules", path)
+    try:
+        if not lib.SetFileSecurityW(os.fspath(path), _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+                                    descriptor):
+            raise _win_error("restricting the access rules", path)
+    finally:
+        kernel32.LocalFree(descriptor)
+
+
 def atomic_write(path: Path, data: bytes) -> None:
-    """Write next to the target, flush to disk, copy the target's access rules, then replace in
-    one step."""
+    """Write next to the target into a temporary file that only the current user can open
+    (restrict_to_owner, applied before the first byte), flush to disk, give it the target's own
+    access rules, then replace in one step. A new file keeps the owner-only rules."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".helen-tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
+            restrict_to_owner(tmp)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1050,7 +1128,8 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 def write_backup(path: Path, data: bytes, stamp: str) -> Path:
-    """Copy the original bytes to <name>.bak-<stamp>; never overwrite an existing backup."""
+    """Copy the original bytes to <name>.bak-<stamp>; never overwrite an existing backup. The new
+    backup is restricted to the current user (restrict_to_owner) before the bytes are written."""
     for attempt in range(1, 1000):
         suffix = f".bak-{stamp}" if attempt == 1 else f".bak-{stamp}-{attempt}"
         candidate = path.with_name(path.name + suffix)
@@ -1060,6 +1139,7 @@ def write_backup(path: Path, data: bytes, stamp: str) -> Path:
             continue
         try:
             with os.fdopen(fd, "wb") as handle:
+                restrict_to_owner(candidate)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1084,6 +1164,44 @@ def _rmdir_if_empty(path: Path) -> None:
         retry_transient(os.rmdir, path)
     except OSError:
         pass
+
+
+def folder_fingerprint(folder: Path) -> str:
+    """SHA-256 over every path (links recorded, never followed) and file digest under folder. A
+    folder that cannot be listed raises instead of being left out."""
+    rows: list[str] = []
+
+    def unreadable(exc: OSError) -> None:
+        raise exc
+
+    for dirpath, dirnames, filenames in os.walk(folder, onerror=unreadable, followlinks=False):
+        base = Path(dirpath)
+        for name in sorted(dirnames):
+            rows.append(f"{'L' if _is_link_path(base / name) else 'D'}\0{(base / name).relative_to(folder).as_posix()}")
+        dirnames[:] = sorted(n for n in dirnames if not _is_link_path(base / n))
+        for name in sorted(filenames):
+            path = base / name
+            rel = path.relative_to(folder).as_posix()
+            if _is_link_path(path):
+                rows.append(f"L\0{rel}")
+                continue
+            rows.append(f"F\0{rel}\0{hashlib.sha256(path.read_bytes()).hexdigest()}")
+    return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def remove_tree(path: Path) -> None:
+    """shutil.rmtree that clears the read-only flag and rides out brief Windows refusals; any
+    other error is raised, never ignored."""
+    def retry_writable(func: Callable[..., Any], target: str, exc: BaseException) -> None:
+        if isinstance(exc, FileNotFoundError):
+            return
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            retry_transient(func, target)
+        except OSError:
+            raise exc from None
+
+    shutil.rmtree(path, onexc=retry_writable)
 
 
 @dataclass
@@ -1124,6 +1242,7 @@ class Transaction:
     def __init__(self, stamp: str) -> None:
         self.stamp = stamp
         self.backups: dict[Path, Path] = {}
+        self.warnings: list[str] = []
         self._undo: list[Callable[[], None]] = []
         self._on_commit: list[Callable[[], None]] = []
 
@@ -1151,6 +1270,7 @@ class Transaction:
         self._undo.append(lambda p=planned.path, new=planned.new, old=planned.original: _restore_if_ours(p, new, old))
 
     def swap_in_dir(self, staging: Path, final: Path) -> None:
+        written = folder_fingerprint(staging)
         old = None
         if final.exists():
             old = final.with_name(f".old-{final.name}-{secrets.token_hex(4)}")
@@ -1163,13 +1283,31 @@ class Transaction:
             raise
 
         def undo(final: Path = final, old: Path | None = old) -> None:
-            shutil.rmtree(final, ignore_errors=True)
+            # Delete the folder the wizard swapped in only while it still holds exactly what the
+            # wizard wrote; an edit made since then is left alone, and so is the previous copy.
+            keep = f"; the previous copy is kept in {old}" if old is not None else ""
+            if os.path.lexists(final):
+                if _is_link_path(final) or folder_fingerprint(final) != written:
+                    raise SeatConfigError(f"{final} was changed by another program after the wizard wrote it; it "
+                                          f"was left as it is{keep}")
+                try:
+                    remove_tree(final)
+                except OSError as exc:  # a half-deleted folder is reported, never hidden
+                    raise SeatConfigError(f"could not remove {final} while rolling back "
+                                          f"({exc.strerror or exc}){keep}") from exc
             if old is not None:
                 replace_path(old, final)
 
         self._undo.append(undo)
         if old is not None:
-            self._on_commit.append(lambda o=old: shutil.rmtree(o, ignore_errors=True))
+            self._on_commit.append(lambda o=old: self._cleanup(o))
+
+    def _cleanup(self, folder: Path) -> None:
+        try:
+            remove_tree(folder)
+        except OSError as exc:
+            self.warnings.append(f"could not delete the previous copy {folder} ({exc.strerror or exc}); delete it "
+                                 "by hand")
 
     def rollback(self) -> list[str]:
         problems: list[str] = []
@@ -1642,6 +1780,7 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
                 check_confined(root, target)
 
         _apply([*state_writes, *(s.write for s in seats if s.write is not None)], txn, prepare)
+        warnings.extend(txn.warnings)
 
     return {
         "tool": TOOL, "version": VERSION, "ok": True, "action": "setup", "dryRun": opts.dry_run,

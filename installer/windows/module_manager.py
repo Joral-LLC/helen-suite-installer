@@ -19,9 +19,15 @@ register-bundled records a module folder that Helen-Suite-Setup.exe copied (a ti
 component) in installed-modules.json: the release archive digest from the manifest, plus the file
 tree the setup program placed, so status reports it as installed and checks its integrity. The
 setup program runs it once per ticked module. A manifest without a real digest for the module
-leaves the folder untracked. remove-all is what the uninstaller runs: it removes every module the
-state file tracks (also modules added later with this tool, and modules a newer manifest no
-longer lists) and this tool's own leftover work folders. Folders it does not track are left alone.
+leaves the folder untracked. A folder is adopted only when Helen already owns it: it is tracked
+already, or it holds the .helen-owned marker the setup program writes into a module folder it
+creates (before it copies a file). A folder that was there before setup ran (it may hold the
+user's own files) is never adopted, so remove-all can never delete it. remove-all is what the
+uninstaller runs: it removes every module the state file tracks (also modules added later with
+this tool, and modules a newer manifest no longer lists) and this tool's own leftover work
+folders that are safe to delete. An .old- or .removing- folder that may hold the only copy of a
+module, and any work folder this tool cannot identify, is kept and reported. Folders it does not
+track are left alone.
 
 Only the optional modules listed in manifest.json wave2OptionalModules are installed. A module the
 state file still tracks after a newer manifest retired it can still be removed. Wave 1 Core
@@ -137,6 +143,9 @@ CORE_FOLDERS = ("launcher", "ui", "operating-layer", "mnemonic-vault", "gut-laye
                 "uninstall", "logs", "cache", STATE_DIRNAME, MODULES_DIRNAME)
 # Prefixes of the temporary sibling folders this tool creates inside <install root>\modules.
 WORK_PREFIXES = (".staging-", ".old-", ".failed-", ".removing-")
+# Written by helen-suite.iss into a module folder it creates, before any file is copied into it.
+# register-bundled adopts an untracked folder only when this marker is a plain file in it.
+OWNER_MARKER = ".helen-owned"
 
 STATE_ENTRY_KEYS = ("sha256", "treeSha256", "files", "bytes", "releaseVersion", "installedAt", "action")
 # "bundled": copied by Helen-Suite-Setup.exe and recorded with register-bundled.
@@ -213,6 +222,10 @@ class ConflictError(RefusedError):
 
 class LockedError(RefusedError):
     code = "locked"
+
+
+class NotOwnedError(RefusedError):
+    code = "not-owned"
 
 
 # ---------------------------------------------------------------------------
@@ -948,7 +961,11 @@ def tree_digest(folder: Path) -> tuple[str, int, int]:
     rows: list[tuple[str, str, str]] = []
     files = 0
     total = 0
-    for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+
+    def unreadable(exc: OSError) -> None:
+        raise exc  # a folder that cannot be listed must not drop out of the recorded tree
+
+    for dirpath, dirnames, filenames in os.walk(folder, onerror=unreadable, followlinks=False):
         base = Path(dirpath)
         keep: list[str] = []
         for name in sorted(dirnames):
@@ -1322,6 +1339,16 @@ def run_remove(ctx: Context, opts: Options) -> dict[str, Any]:
     return report
 
 
+def owned_by_setup(folder: Path) -> bool:
+    """True when folder holds the setup program's ownership marker as a plain file (not a link)."""
+    marker = folder / OWNER_MARKER
+    try:
+        info = os.lstat(marker)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and not _is_link(marker)
+
+
 def run_register_bundled(ctx: Context, opts: Options) -> dict[str, Any]:
     """Record module folders Helen-Suite-Setup.exe copied. Each gets the manifest's archive digest
     and the file tree that is on disk now, so status can tell later whether it was changed."""
@@ -1348,6 +1375,16 @@ def run_register_bundled(ctx: Context, opts: Options) -> dict[str, Any]:
             ctx.warnings.append(f"{spec.id}: the manifest has no real SHA-256 ({spec.digest_note}); left untracked")
             row["result"] = "skipped"
             continue
+        if spec.id not in ctx.state.modules and not owned_by_setup(folder):
+            note = (f"{folder} has no {OWNER_MARKER} marker, so it was there before the setup program copied "
+                    f"{spec.id!r} and may hold files that are not Helen's; it stays untracked so uninstalling "
+                    "Helen never deletes them. Move your own files out and run setup again, or install the module "
+                    "with 'install --module ID --archive FILE.zip' into an empty folder")
+            if explicit:
+                raise NotOwnedError(note)
+            ctx.warnings.append(f"{spec.id}: {note}")
+            row["result"] = "not-owned"
+            continue
         wanted.append(spec)
         row["result"] = "pending"
 
@@ -1361,7 +1398,11 @@ def run_register_bundled(ctx: Context, opts: Options) -> dict[str, Any]:
         by_id = {row["id"]: row for row in rows}
         for spec in wanted:
             row = by_id[spec.id]
-            tree, files, total = tree_digest(check_targets(ctx, spec.id))
+            folder = check_targets(ctx, spec.id)
+            if spec.id not in modules and not owned_by_setup(folder):
+                raise NotOwnedError(f"the {OWNER_MARKER} marker in {folder} disappeared while the module manager was "
+                                    "running; nothing was recorded")
+            tree, files, total = tree_digest(folder)
             row.update(files=files, bytes=total, treeSha256=tree)
             previous = modules.get(spec.id)
             if previous and previous["sha256"] == spec.sha256 and hmac.compare_digest(previous["treeSha256"], tree):
@@ -1413,13 +1454,27 @@ def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
         else:
             row["result"] = "would-unregister" if opts.dry_run else "unregistered"
         rows.append(row)
-    work = []
-    if ctx.modules_dir.is_dir():
-        work = [child for child in sorted(ctx.modules_dir.iterdir())
-                if child.name.startswith(WORK_PREFIXES) and not _is_link(child) and child.is_dir()]
+    # A work folder is deleted only when describe_leftover calls it safe: .staging- and .failed-
+    # folders hold only files unpacked from an archive, and an .old- or .removing- copy is
+    # superseded only while its module is installed and intact. Any other one may be the only
+    # surviving copy of a module after a rollback that did not finish, so it is kept and reported.
+    # Safety is decided before any tracked module is moved, against the install as it is now.
+    work: list[Path] = []
+    kept: list[dict[str, Any]] = []
+    if ctx.modules_dir.is_dir() and not _is_link(ctx.modules_dir):
+        for child in sorted(ctx.modules_dir.iterdir()):
+            if not child.name.startswith(WORK_PREFIXES) or _is_link(child) or not child.is_dir():
+                continue
+            leftover = describe_leftover(ctx, child)
+            if leftover["safeToDelete"]:
+                work.append(child)
+            else:
+                kept.append(leftover)
+                ctx.warnings.append(f"kept {leftover['note']}")
     report = _base_report("remove-all", ctx, opts.dry_run)
     report["modules"] = rows
     report["workFolders"] = [str(child) for child in work]
+    report["keptWorkFolders"] = kept
     if opts.dry_run or (not rows and not work):
         return report
 

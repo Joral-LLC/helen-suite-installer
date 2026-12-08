@@ -23,15 +23,20 @@ and a second build aimed at the same --out is refused while the lock is held:
      checked here and later written into dist/manifest.json.
   2. Copies the payload (a folder, or a zip verified by SHA-256 before it is opened) into the
      private stage, reading each source file once. Every later check reads the staged copy, so a
-     source file swapped during the build cannot reach the release. Transient files (__pycache__,
-     *.pyc, editor and OS litter) are left out. Secret-looking files (.env files, SSH and
-     certificate key stores, credential files) are left out and listed in the report.
+     source file swapped during the build cannot reach the release. A folder that cannot be listed
+     stops the build. Transient files (__pycache__, *.pyc, editor and OS litter) are left out.
+     Secret-looking files (.env files, SSH and certificate key stores, credential files) are left
+     out. The report and the console name each left-out file only by its reason and the SHA-256
+     of its payload-relative path, never by the path itself.
   3. Checks the staged payload: every folder the .iss installs is present and not empty, the
      launcher, runtime and MCP entry points exist, nothing lies outside the layout, there are no
      links or junctions, every name can be stored on Windows, and no file holds a private key.
      --release also refuses a smoke payload (SMOKE-PAYLOAD.txt, or required files that are empty or
-     smoke-payload stand-ins) and requires every required .exe to be a real PE executable.
-  4. Stages server/ the same way. docker-compose.yml and install-helen-server.sh are required.
+     smoke-payload stand-ins) and requires every required .exe to be a real x64 PE executable with
+     a code section. Whenever the manifest (after the pins) holds a real embedded Python SHA-256,
+     it must equal the tree digest of the staged runtime/python folder (runtime_tree_digest).
+  4. Stages server/ the same way. docker-compose.yml, install-helen-server.sh and .env.example are
+     required.
   5. Runs tools/privacy_leak_scan.py over every staged byte (payload and server bundle, text and
      binary, UTF-16 strings included) with the denylist from HELEN_LEAKSCAN_DENYLIST and
      --denylist. Any finding refuses the build; --require-denylist refuses an empty denylist.
@@ -111,8 +116,9 @@ PINS_SCHEMA = "helen.installer.release-pins/1"
 PINS_KEYS = ("schema", "version", "embeddedPython", "pinnedCommits")
 PINS_PYTHON_KEYS = ("version", "sha256")
 MAX_PINS_BYTES = 64 * 1024
-# The server bundle is useless without these two; build and verify both require them.
-SERVER_REQUIRED_FILES = ("docker-compose.yml", "install-helen-server.sh")
+# The server bundle is useless without these; build and verify both require them. .env.example is
+# the documented template install-helen-server.sh copies to .env on first install.
+SERVER_REQUIRED_FILES = ("docker-compose.yml", "install-helen-server.sh", ".env.example")
 REPORT_NAME = "build-report.json"
 SUMS_NAME = "SHA256SUMS.txt"
 MANIFEST_NAME = "manifest.json"
@@ -153,12 +159,17 @@ MAX_INPUT_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_INPUT_UNPACKED_BYTES = 16 * 1024 * 1024 * 1024
 MAX_INPUT_ENTRIES = 200000
 
-# A required .exe in a --release payload must be a real Windows PE executable, not a stand-in.
+# A required .exe in a --release payload must be a real Windows PE executable, not a stand-in. It
+# must be built for x64: helen-suite.iss sets ArchitecturesAllowed=x64compatible, so an x86 or
+# ARM64 launcher or runtime would install and then fail to run (or run emulated) on every PC.
 MIN_PE_BYTES = 1024
 PE_MACHINES = {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"}
+PE_REQUIRED_MACHINE = 0x8664
 PE_SUBSYSTEMS = {2: "windows-gui", 3: "windows-console"}
 _PE_EXECUTABLE_IMAGE = 0x0002
 _PE_DLL = 0x2000
+_PE_SCN_CNT_CODE = 0x00000020
+_PE_SCN_MEM_EXECUTE = 0x20000000
 
 # Files the installed suite needs inside the payload beyond "the folder is not empty": the embedded
 # runtime (Run-First-Run-Wizard.cmd), the launcher (helen-suite.iss LauncherExe) and the three MCP
@@ -268,6 +279,13 @@ class LockedError(RefusedError):
     code = "locked"
 
 
+class RecoveryError(BuildError):
+    """A move back during a rollback failed. What could not be moved back is left where it is (and
+    the work folder is kept), so nothing is deleted that may be the only copy."""
+
+    code = "recovery"
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -341,6 +359,23 @@ def classify(name: str, is_dir: bool) -> str | None:
     if lowered in SECRET_FILE_NAMES or lowered.startswith(".env.") or lowered.endswith(SECRET_SUFFIXES):
         return "secret"
     return None
+
+
+def path_digest(rel: str) -> str:
+    """SHA-256 of a payload-relative POSIX path: how the report and the console name a file that
+    was left out or refused for holding a secret, so its name never reaches a CI log or artifact."""
+    return hashlib.sha256(rel.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def excluded_entry(rel: str, reason: str) -> dict[str, str]:
+    return {"reason": reason, "pathSha256": path_digest(rel)}
+
+
+def excluded_counts(entries: Iterable[Mapping[str, str]]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[entry["reason"]] = counts.get(entry["reason"], 0) + 1
+    return dict(sorted(counts.items()))
 
 
 def holds_private_key(path: Path) -> bool:
@@ -602,10 +637,25 @@ def apply_pins(doc: Mapping[str, Any], pins: ReleasePins) -> dict[str, Any]:
 # Windows PE executables (--release)
 # ---------------------------------------------------------------------------
 
+def _has_nonzero_bytes(handle: Any, offset: int, length: int) -> bool:
+    handle.seek(offset)
+    remaining = length
+    while remaining > 0:
+        chunk = handle.read(min(CHUNK_BYTES, remaining))
+        if not chunk:
+            return False
+        if chunk.strip(b"\0"):
+            return True
+        remaining -= len(chunk)
+    return False
+
+
 def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
-    """Refuse anything but a Windows PE executable image with at least one section of real data:
-    DOS 'MZ' header, 'PE\\0\\0' signature, a known machine, the executable-image flag without the
-    DLL flag, a PE32 or PE32+ optional header with the GUI or console subsystem."""
+    """Refuse anything but a Windows x64 PE executable image with real code: DOS 'MZ' header,
+    'PE\\0\\0' signature, the x64 machine type (helen-suite.iss ArchitecturesAllowed=x64compatible),
+    the executable-image flag without the DLL flag, a PE32 or PE32+ optional header with the GUI or
+    console subsystem, and at least one code section (IMAGE_SCN_CNT_CODE or IMAGE_SCN_MEM_EXECUTE)
+    whose raw data lies inside the file and is not all zero bytes."""
     try:
         size = path.stat().st_size
         with open(path, "rb") as handle:
@@ -622,10 +672,21 @@ def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
             machine, sections, _, _, _, optional_size, flags = struct.unpack_from("<HHIIIHH", header, 4)
             optional = handle.read(optional_size)
             section_table = handle.read(40 * sections)
+            code_sections: list[tuple[int, int]] = []
+            for index in range(len(section_table) // 40):
+                raw_size, raw_pointer = struct.unpack_from("<II", section_table, 40 * index + 16)
+                characteristics = struct.unpack_from("<I", section_table, 40 * index + 36)[0]
+                if raw_size and characteristics & (_PE_SCN_CNT_CODE | _PE_SCN_MEM_EXECUTE) \
+                        and raw_pointer + raw_size <= size:
+                    code_sections.append((raw_pointer, raw_size))
+            has_code = any(_has_nonzero_bytes(handle, pointer, length) for pointer, length in code_sections)
     except OSError as exc:
         raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
     if machine not in PE_MACHINES:
         raise ExecutableError(f"{label} targets an unknown machine type 0x{machine:04x}")
+    if machine != PE_REQUIRED_MACHINE:
+        raise ExecutableError(f"{label} is built for {PE_MACHINES[machine]}, but helen-suite.iss installs only on x64 "
+                              "(ArchitecturesAllowed=x64compatible); a release needs the x64 program")
     if not flags & _PE_EXECUTABLE_IMAGE or flags & _PE_DLL:
         raise ExecutableError(f"{label} is not an executable image (a DLL or an object file)")
     if len(optional) != optional_size or optional_size < 70:
@@ -646,7 +707,34 @@ def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
         has_data = has_data or raw_size > 0
     if not has_data or size < MIN_PE_BYTES:
         raise ExecutableError(f"{label} is a stub ({size} bytes, no section data); a release needs the real program")
+    if not has_code:
+        raise ExecutableError(f"{label} has no code section with real (non-zero) code bytes; a release needs the real "
+                              "program")
     return {"machine": PE_MACHINES[machine], "subsystem": PE_SUBSYSTEMS[subsystem], "bytes": size}
+
+
+def runtime_tree_digest(folder: Path) -> str:
+    """The embedded Python SHA-256 a release pins: the module manager's tree digest (every path and
+    file SHA-256, links recorded and never followed) of the staged runtime/python folder."""
+    return module_manager().tree_digest(folder)[0]
+
+
+def check_runtime_pin(stage: Path, doc: Mapping[str, Any]) -> str | None:
+    """When the manifest (pins applied) holds a real embedded Python SHA-256, it must be the tree
+    digest of the runtime that was actually staged, not just a value copied from the pins file.
+    Returns the staged digest, or None when the manifest still holds the placeholder."""
+    pinned = doc["runtime"]["embeddedPython"]["sha256"]
+    if pinned == validator().DIGEST_PLACEHOLDER:
+        return None
+    folder = stage / "runtime" / "python"
+    try:
+        actual = runtime_tree_digest(folder)
+    except OSError as exc:
+        raise IOFailure(f"cannot read the staged runtime {folder}: {exc.strerror or exc}") from exc
+    if not hmac.compare_digest(actual, str(pinned)):
+        raise PinsError(f"embeddedPython.sha256 is {pinned}, but the staged runtime/python tree hashes to {actual}; "
+                        "the pinned runtime is not the one in this payload; refused")
+    return actual
 
 
 # ---------------------------------------------------------------------------
@@ -789,7 +877,9 @@ class Tree:
 
 def collect_tree(root: Path, label: str) -> Tree:
     """Walk root without following links. Refuses links, junctions, special files, names Windows
-    cannot store, case-insensitive duplicates and private keys; drops transient and secret files."""
+    cannot store, case-insensitive duplicates and private keys; drops transient and secret files.
+    A folder that cannot be listed stops the walk (fail closed): os.walk would otherwise skip it
+    and its files would silently be missing from the release."""
     if _is_link(root):
         raise UnsafeInputError(f"{label} folder {root} is a link or junction; refused")
     if not root.is_dir():
@@ -803,7 +893,11 @@ def collect_tree(root: Path, label: str) -> Tree:
             raise UnsafeInputError(f"{label}: {rel!r} and {seen[key]!r} differ only in letter case")
         seen[key] = rel
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def unreadable(exc: OSError) -> None:
+        raise IOFailure(f"cannot list a {label} folder ({exc.filename or root}): {exc.strerror or exc}; the build "
+                        "stops instead of leaving its files out") from exc
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
         base = Path(dirpath)
         keep: list[str] = []
         for name in sorted(dirnames):
@@ -813,7 +907,7 @@ def collect_tree(root: Path, label: str) -> Tree:
                 raise UnsafeInputError(f"{label}: {rel} is a link or junction; refused")
             reason = classify(name, is_dir=True)
             if reason:
-                tree.excluded.append({"path": rel + "/", "reason": reason})
+                tree.excluded.append(excluded_entry(rel + "/", reason))
                 continue
             remember(rel)
             tree.dirs.append(rel)
@@ -826,7 +920,7 @@ def collect_tree(root: Path, label: str) -> Tree:
                 raise UnsafeInputError(f"{label}: {rel} is a link; refused")
             reason = classify(name, is_dir=False)
             if reason:
-                tree.excluded.append({"path": rel, "reason": reason})
+                tree.excluded.append(excluded_entry(rel, reason))
                 continue
             try:
                 info = os.lstat(path)
@@ -836,14 +930,16 @@ def collect_tree(root: Path, label: str) -> Tree:
                 raise UnsafeInputError(f"{label}: {rel} is not a regular file; refused")
             try:
                 if holds_private_key(path):
-                    raise SecretError(f"{label}: {rel} contains a private key; remove it from the payload")
+                    raise SecretError(f"{label}: a file contains a private key (path SHA-256 {path_digest(rel)}); "
+                                      "remove it from the payload. To find it on a private machine run "
+                                      "tools/privacy_leak_scan.py --payload <folder> --show-matches")
             except OSError as exc:
-                raise IOFailure(f"cannot read {path}: {exc.strerror or exc}") from exc
+                raise IOFailure(f"cannot read a {label} file: {exc.strerror or exc}") from exc
             remember(rel)
             tree.files.append(FileEntry(rel, path, info.st_size))
     tree.files.sort(key=lambda e: e.rel)
     tree.dirs.sort()
-    tree.excluded.sort(key=lambda e: e["path"])
+    tree.excluded.sort(key=lambda e: (e["reason"], e["pathSha256"]))
     return tree
 
 
@@ -917,7 +1013,9 @@ def _set_zip_level(info: zipfile.ZipInfo) -> None:
 
 
 def write_zip(dest: Path, files: Sequence[FileEntry], dirs: Sequence[str], epoch: int) -> None:
-    """Sorted entries, one timestamp, Unix permission bits, no comment and no extra fields."""
+    """Sorted entries, one timestamp, Unix permission bits, no comment and no extra fields. Folder
+    entries are kept (empty folders too), so privacy_scan scans every staged folder name as well
+    (tools/privacy_leak_scan.py scans folder names in a --payload walk)."""
     when = zip_date_time(epoch)
     names: list[tuple[str, FileEntry | None]] = [(d + "/", None) for d in dirs]
     names += [(f.rel, f) for f in files]
@@ -1360,7 +1458,9 @@ def _acquire_lock(out: Path) -> Path:
 def _publish(work: Path, out: Path, names: Sequence[str]) -> None:
     """Move the finished stage/, dist/ and report from the private work folder into --out. --out is
     checked again under the lock; a failure part-way moves everything back. Each move, and each
-    move back, rides out the brief refusals a virus scanner or indexer causes (retry_transient)."""
+    move back, rides out the brief refusals a virus scanner or indexer causes (retry_transient).
+    A move back that still fails is never hidden: what it could not move stays in --out, nothing
+    is deleted, and RecoveryError names every item left behind."""
     existed = _empty_target(out, "--out")
     if not existed:
         out.mkdir()
@@ -1369,12 +1469,17 @@ def _publish(work: Path, out: Path, names: Sequence[str]) -> None:
         for name in names:
             _replace(work / name, out / name)
             moved.append(name)
-    except BaseException:
+    except BaseException as exc:
+        stuck: list[str] = []
         for name in reversed(moved):
             try:
                 _replace(out / name, work / name)
-            except OSError:
-                pass
+            except OSError as back:
+                stuck.append(f"{out / name} ({back.strerror or back})")
+        if stuck:
+            raise RecoveryError(f"publishing into --out failed ({exc}), and moving the published items back also "
+                                f"failed, so they were left in place for you to remove by hand: {'; '.join(stuck)}. "
+                                f"The work folder {work} is kept as well") from exc
         if not existed:
             try:
                 out.rmdir()
@@ -1446,23 +1551,30 @@ def run_build(opts: Options) -> dict[str, Any]:
     out.parent.mkdir(parents=True, exist_ok=True)
     lock = _acquire_lock(out)
     work: Path | None = None
+    keep_work = False
     try:
         _empty_target(out, "--out")
         work = Path(tempfile.mkdtemp(prefix=f".{out.name}{WORK_INFIX}", dir=out.parent))
         report = _build_in(work, out, opts, doc, layout, pins, privacy, server_dir)
-        _publish(work, out, (STAGE_DIRNAME, DIST_DIRNAME, REPORT_NAME))
+        try:
+            _publish(work, out, (STAGE_DIRNAME, DIST_DIRNAME, REPORT_NAME))
+        except RecoveryError:
+            keep_work = True  # a rollback that did not finish: delete nothing
+            raise
     finally:
-        problem = None
-        if work is not None and os.path.lexists(work):
+        problems: list[str] = []
+        if keep_work:
+            problems.append(f"the work folder {work} was kept because the rollback did not finish")
+        elif work is not None and os.path.lexists(work):
             try:
                 _rmtree(work)
             except OSError as exc:
-                problem = f"could not remove the work folder {work}: {exc.strerror or exc}"
+                problems.append(f"could not remove the work folder {work}: {exc.strerror or exc}")
         try:
             lock.unlink()
         except OSError as exc:
-            problem = f"could not remove the build lock {lock}: {exc.strerror or exc}"
-        if problem:
+            problems.append(f"could not remove the build lock {lock}: {exc.strerror or exc}")
+        for problem in problems:
             print(f"{TOOL}: warning: {problem}", file=sys.stderr)
     return report
 
@@ -1503,6 +1615,7 @@ def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout:
     if smoke:
         payload_kind = "smoke"
         warnings.append("smoke-test payload: the installer and archives are for pipeline tests only")
+    runtime_sha256 = check_runtime_pin(stage, doc)
 
     server_source = collect_tree(server_dir, "server bundle")
     server_stage = work / SERVER_STAGE_DIRNAME
@@ -1512,7 +1625,7 @@ def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout:
     missing = [name for name in SERVER_REQUIRED_FILES if name not in present]
     if missing:
         raise LayoutError(f"server bundle folder {server_dir} is missing {', '.join(missing)}; the Wave 3 bundle "
-                          "needs both")
+                          f"needs {', '.join(SERVER_REQUIRED_FILES)}")
 
     scanned = privacy_scan([("payload", stage), ("server", server_stage)], privacy)
 
@@ -1564,11 +1677,14 @@ def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout:
     report.update(
         releaseVersion=release, release=opts.release, payload=payload_kind, sourceDateEpoch=opts.epoch,
         stageDir=str(out / STAGE_DIRNAME), distDir=str(final_dist),
-        stage={"files": len(tree.files), "bytes": tree.bytes, "excluded": source_tree.excluded},
+        stage={"files": len(tree.files), "bytes": tree.bytes, "excluded": source_tree.excluded,
+               "excludedCounts": excluded_counts(source_tree.excluded)},
         executables=executables,
+        runtime={"treeSha256": runtime_sha256},
         modules=modules,
         server={"archive": server_name, "sha256": sha256_file(server_path), "files": stats.files,
-                "bytes": server_tree.bytes, "excluded": server_source.excluded},
+                "bytes": server_tree.bytes, "excluded": server_source.excluded,
+                "excludedCounts": excluded_counts(server_source.excluded)},
         privacyScan=scanned,
         manifest={"path": str(final_dist / MANIFEST_NAME), "sha256": hashlib.sha256(manifest_data).hexdigest(),
                   "placeholders": list(result.placeholders),
@@ -1644,10 +1760,11 @@ def render_text(report: dict[str, Any]) -> str:
         if report["manifest"].get("pins"):
             lines.append(f"  pins     sha256 {report['manifest']['pins']['sha256']}")
         lines.append(f"  sums     {report['checksums']['path']} ({report['checksums']['entries']} entries)")
-        excluded = report["stage"]["excluded"] + report["server"]["excluded"]
-        for item in excluded:
-            if item["reason"] == "secret":
-                lines.append(f"  left out {item['path']} (secret-looking file)")
+        secrets_left_out = sum(part.get("excludedCounts", {}).get("secret", 0)
+                               for part in (report["stage"], report["server"]))
+        if secrets_left_out:
+            lines.append(f"  left out {secrets_left_out} secret-looking file(s); {REPORT_NAME} lists each one by the "
+                         "SHA-256 of its path only")
     elif action == "checksums":
         lines.append(f"{report['path']} lists {report['entries']} file(s)")
     else:

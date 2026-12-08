@@ -7,7 +7,9 @@
 ; /DManifestFile=<release manifest>. Without /DManifestFile the repository manifest.json is used.
 ;
 ; Per-user install into {localappdata}\Helen with no administrator rights (no command-line
-; override to an all-users install). The only programs it runs are the bundled
+; override to an all-users install). Every file under {app} is therefore writable by the user, so
+; the uninstaller refuses to run elevated (InitializeUninstall below): an administrator token must
+; never run the .cmd and .py files a standard user can change. The only programs it runs are the bundled
 ; runtime\python\python.exe in isolated mode (-I -B), started directly for module_manager.py and
 ; through cmd.exe for Run-First-Run-Wizard.cmd. No other Python or scripting host is used, and
 ; both scripts get --install-root "{app}" so they never guess the install folder.
@@ -137,6 +139,10 @@ Name: "{autodesktop}\Helen"; Filename: "{app}\launcher\{#LauncherExe}"; WorkingD
 [Run]
 ; Record each optional module this setup copied in {app}\State\installed-modules.json, with the
 ; manifest's SHA-256 and the tree on disk, so module_manager.py can upgrade, check and remove it.
+; module_manager.py adopts a folder only when it is tracked already or holds the .helen-owned
+; marker CurStepChanged writes into a module folder this setup creates, before any file is copied.
+; A module folder that was there before (it may hold the user's own files) stays untracked, so
+; uninstall never deletes it.
 Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module 3d-engine"; WorkingDir: "{app}"; StatusMsg: "Registering optional module 3d-engine..."; Flags: runhidden waituntilterminated logoutput; Components: modules\engine_3d
 Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module 2d-engine"; WorkingDir: "{app}"; StatusMsg: "Registering optional module 2d-engine..."; Flags: runhidden waituntilterminated logoutput; Components: modules\engine_2d
 Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\module_manager.py"" register-bundled --install-root ""{app}"" --module cad-bridge"; WorkingDir: "{app}"; StatusMsg: "Registering optional module cad-bridge..."; Flags: runhidden waituntilterminated logoutput; Components: modules\cad_bridge
@@ -177,6 +183,7 @@ const
   PurgeSwitch = '/PURGEUSERDATA';
   OwnerMarker = '.helen-owned';
   OwnedFolderCount = 9;
+  ModuleCount = 5;
   ReparsePointAttribute = $400;
 
 var
@@ -199,6 +206,51 @@ begin
     8: Result := 'cache';
   else
     Result := '';
+  end;
+end;
+
+{ Wave 2 module folders under {app}\modules and the component that copies each one ([Files]). }
+function ModuleId(I: Integer): String;
+begin
+  case I of
+    0: Result := '3d-engine';
+    1: Result := '2d-engine';
+    2: Result := 'cad-bridge';
+    3: Result := 'expense-reporter';
+    4: Result := 'task-driver';
+  else
+    Result := '';
+  end;
+end;
+
+function ModuleComponent(I: Integer): String;
+begin
+  case I of
+    0: Result := 'modules\engine_3d';
+    1: Result := 'modules\engine_2d';
+    2: Result := 'modules\cad_bridge';
+    3: Result := 'modules\expense_reporter';
+    4: Result := 'modules\task_driver';
+  else
+    Result := '';
+  end;
+end;
+
+{ The uninstaller runs the .cmd and .py files under {app}, which a per-user install leaves writable
+  by the user. Run with an administrator token it would execute files a standard user can change,
+  so an elevated uninstall is refused; uninstall Helen from the user's own, non-elevated session. }
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  if IsAdmin or IsAdminInstallMode then
+  begin
+    Log('Refused: the uninstaller is running with administrator rights, but ' + ExpandConstant('{app}') +
+      ' is a per-user folder the user can change.');
+    if not UninstallSilent then
+      MsgBox('Helen Suite is installed for one user in:' + #13#10 + ExpandConstant('{app}') + #13#10#13#10 +
+        'Uninstall it from that user''s own Windows session, without "Run as administrator".',
+        mbError, MB_OK);
+    Result := False;
   end;
 end;
 
@@ -228,6 +280,36 @@ begin
   end;
 end;
 
+{ Before any file is copied: a ticked module whose folder does not exist yet is created here with
+  the ownership marker, so module_manager.py register-bundled knows every file in it came from this
+  setup. An existing module folder is never marked (it is either tracked already, or it may hold
+  the user's own files and must stay untracked). }
+procedure MarkNewModuleFolders();
+var
+  I: Integer;
+  Modules, Dir: String;
+begin
+  Modules := ExpandConstant('{app}\modules');
+  if DirExists(Modules) and IsReparsePoint(Modules) then
+  begin
+    Log('Left ' + Modules + ' unmarked: it is a link or junction');
+    Exit;
+  end;
+  for I := 0 to ModuleCount - 1 do
+    if WizardIsComponentSelected(ModuleComponent(I)) then
+    begin
+      Dir := Modules + '\' + ModuleId(I);
+      if not DirExists(Dir) and not FileExists(Dir) then
+      begin
+        if not ForceDirectories(Dir) then
+          Log('Could not create ' + Dir)
+        else if not SaveStringToFile(Dir + '\' + OwnerMarker,
+          'Created by Helen Suite Setup for this module. Uninstalling Helen Suite deletes this folder.' + #13#10, False) then
+          Log('Could not mark ' + Dir);
+      end;
+    end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   I: Integer;
@@ -242,6 +324,7 @@ begin
       Dir := ExpandConstant('{app}\') + OwnedFolder(I);
       FolderForeign[I] := DirExists(Dir) and (IsReparsePoint(Dir) or not FileExists(Dir + '\' + OwnerMarker));
     end;
+    MarkNewModuleFolders();
   end
   else if (CurStep = ssPostInstall) and (GetArrayLength(FolderForeign) = OwnedFolderCount) then
   begin

@@ -47,6 +47,7 @@ HOST_WORD = "".join(["p", "o", "wer", "s", "hell"])
 SHORT_HOST = "".join(["p", "w", "sh"])
 HOST_EXT = "".join([".", "p", "s1"])
 DEFAULT_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+TAG_PUSH = "github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')"
 
 
 def manifest_doc() -> dict:
@@ -59,35 +60,53 @@ RELEASE = manifest_doc()["version"]
 
 
 def pinned_manifest() -> dict:
-    """The repository manifest with every placeholder except the module digests filled in."""
+    """The repository manifest with every placeholder except the module digests filled in. The
+    embedded Python digest is the tree digest of the runtime write_payload stages."""
     doc = manifest_doc()
     for component in doc["wave1Core"]["components"]:
         component["pinnedCommit"] = hashlib.sha1(component["id"].encode("utf-8")).hexdigest()
-    doc["runtime"]["embeddedPython"] = {"version": "3.14.6",
-                                        "sha256": hashlib.sha256(b"embedded runtime").hexdigest()}
+    doc["runtime"]["embeddedPython"] = {"version": "3.14.6", "sha256": runtime_sha256()}
     return doc
 
 
 def release_pins(**overrides: object) -> dict:
-    """A pins file for every Wave 1 component of manifest.example.json."""
+    """A pins file for every Wave 1 component of manifest.example.json, pinning the runtime that
+    write_payload stages."""
     components = json.loads(EXAMPLE.read_text(encoding="utf-8"))["wave1Core"]["components"]
     doc = {
         "schema": BR.PINS_SCHEMA,
         "version": RELEASE,
-        "embeddedPython": {"version": "3.14.6", "sha256": hashlib.sha256(b"embedded runtime").hexdigest()},
+        "embeddedPython": {"version": "3.14.6", "sha256": runtime_sha256()},
         "pinnedCommits": {c["id"]: hashlib.sha1(c["id"].encode("utf-8")).hexdigest() for c in components},
     }
     doc.update(overrides)
     return doc
 
 
+_RUNTIME_SHA256: list[str] = []
+
+
+def runtime_sha256() -> str:
+    """BR.runtime_tree_digest of the runtime/python folder write_payload writes (computed once)."""
+    if not _RUNTIME_SHA256:
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = write_payload(Path(tmp) / "payload")
+            _RUNTIME_SHA256.append(BR.runtime_tree_digest(payload / "runtime" / "python"))
+    return _RUNTIME_SHA256[0]
+
+
+X64_CODE = bytes.fromhex("4883ec28b8000000004883c428c3")  # sub rsp,40; mov eax,0; add rsp,40; ret
+
+
 def pe_image(*, machine: int = 0x8664, characteristics: int = 0x0022, magic: int = 0x20B, subsystem: int = 3,
              sections: int = 1, raw_size: int = 0x200, raw_pointer: int = 0x400, total: int = 2048,
-             signature: bytes = b"PE\0\0", e_lfanew: int = 0x80) -> bytes:
+             signature: bytes = b"PE\0\0", e_lfanew: int = 0x80, section_flags: int = 0x60000020,
+             code: bytes = X64_CODE) -> bytes:
     """A minimal Windows PE image (DOS header, PE signature, COFF and optional headers, sections).
 
-    The image is always exactly total bytes. When e_lfanew leaves no room for the headers and the
-    section table, only the DOS pointer is written, the way a damaged or truncated file looks."""
+    Each section is a .text code section (section_flags) whose raw data starts with code. The image
+    is always exactly total bytes. When e_lfanew leaves no room for the headers and the section
+    table, only the DOS pointer is written, the way a damaged or truncated file looks."""
     data = bytearray(total)
     data[0:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, e_lfanew)
@@ -103,6 +122,9 @@ def pe_image(*, machine: int = 0x8664, characteristics: int = 0x0022, magic: int
         base = optional + optional_size + 40 * index
         data[base:base + 8] = b".text\0\0\0"
         struct.pack_into("<II", data, base + 16, raw_size, raw_pointer)
+        struct.pack_into("<I", data, base + 36, section_flags)
+    if sections and raw_size and raw_pointer + len(code) <= total:
+        data[raw_pointer:raw_pointer + len(code)] = code
     return bytes(data)
 
 
@@ -452,11 +474,15 @@ class ExclusionTests(TempCase):
             self.assertNotIn(f"{module_dir}/{name}", zipped)
         self.assertIn(f"{module_dir}/.env.example", zipped)
 
-        reasons = {item["path"]: item["reason"] for item in report["stage"]["excluded"]}
+        # The report names each left-out file only by its reason and the SHA-256 of its path.
+        for item in report["stage"]["excluded"] + report["server"]["excluded"]:
+            self.assertEqual(sorted(item), ["pathSha256", "reason"], item)
+        reasons = {item["pathSha256"]: item["reason"] for item in report["stage"]["excluded"]}
         for name in SECRET_NAMES:
-            self.assertEqual(reasons[f"launcher/{name}"], "secret")
-        self.assertEqual(reasons["launcher/__pycache__/"], "transient")
-        self.assertNotIn("launcher/.env.example", reasons)
+            self.assertEqual(reasons[BR.path_digest(f"launcher/{name}")], "secret")
+        self.assertEqual(reasons[BR.path_digest("launcher/__pycache__/")], "transient")
+        self.assertNotIn(BR.path_digest("launcher/.env.example"), reasons)
+        self.assertEqual(report["stage"]["excludedCounts"]["secret"], 2 * len(SECRET_NAMES))
 
     def test_server_bundle_excludes_secrets_and_keeps_env_template(self):
         server = write_server(self.tmp / "server")
@@ -473,9 +499,37 @@ class ExclusionTests(TempCase):
                                          f"{prefix}/docker-compose.yml", f"{prefix}/install-helen-server.sh"])
         self.assertEqual(modes[f"{prefix}/install-helen-server.sh"], 0o755)
         self.assertEqual(modes[f"{prefix}/README.md"], 0o644)
-        excluded = {item["path"] for item in report["server"]["excluded"] if item["reason"] == "secret"}
-        self.assertEqual(excluded, set(SECRET_NAMES))
+        excluded = {item["pathSha256"] for item in report["server"]["excluded"] if item["reason"] == "secret"}
+        self.assertEqual(excluded, {BR.path_digest(name) for name in SECRET_NAMES})
         self.assertEqual(report["warnings"], [])
+
+    def test_secret_file_names_never_reach_the_console_the_report_or_an_error(self):
+        payload = self.payload()
+        server = write_server(self.tmp / "server")
+        # Names that would themselves leak (a customer and a host in the file name).
+        names = [f".env.{TERM}-prod", f"{TERM}-signing.pfx", "id_rsa", f"deploy-{TERM}.key"]
+        for name in names:
+            put(payload, f"launcher/{name}", "do not ship\n")
+            put(server, name, "do not ship\n")
+        put(payload, f"launcher/{TERM}-cache.tmp", "litter\n")
+        out = self.tmp / "out"
+        code, stdout, stderr = run_main("build", "--input", payload, "--out", out, "--server-dir", server)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(f"left out {2 * len(names)} secret-looking file(s)", stdout)
+        report_text = (out / BR.REPORT_NAME).read_text(encoding="utf-8")
+        code, json_stdout, json_stderr = run_main("build", "--input", payload, "--out", self.tmp / "out-json",
+                                                  "--server-dir", server, "--json")
+        self.assertEqual(code, 0, json_stderr)
+        for text in (stdout, stderr, report_text, json_stdout, json_stderr):
+            self.assertNotIn(TERM, text)
+            self.assertNotIn("id_rsa", text)
+            for name in names:
+                self.assertNotIn(name, text)
+        report = json.loads(report_text)
+        self.assertEqual(report["server"]["excludedCounts"], {"secret": len(names)})
+        self.assertEqual(report["stage"]["excludedCounts"], {"secret": len(names), "transient": 1})
+        self.assertIn(BR.path_digest(f"launcher/{TERM}-signing.pfx"),
+                      {e["pathSha256"] for e in report["stage"]["excluded"]})
 
     def test_private_key_content_in_payload_is_refused(self):
         for header in private_key_headers():
@@ -485,7 +539,8 @@ class ExclusionTests(TempCase):
                 out = self.tmp / f"out-{len(list(self.tmp.iterdir()))}"
                 code, report = self.build(payload, out)
                 self.assert_refused(code, report, "secret")
-                self.assertIn("launcher/notes.txt", report["error"]["message"])
+                self.assertIn(BR.path_digest("launcher/notes.txt"), report["error"]["message"])
+                self.assertNotIn("notes.txt", report["error"]["message"])
                 self.assertFalse(out.exists())
 
     def test_private_key_content_in_server_bundle_is_refused(self):
@@ -495,6 +550,45 @@ class ExclusionTests(TempCase):
         code, report = self.build(self.payload(), out, server=server)
         self.assert_refused(code, report, "secret")
         self.assertFalse(out.exists())
+
+    def test_server_without_its_env_template_is_refused(self):
+        self.assertEqual(BR.SERVER_REQUIRED_FILES, ("docker-compose.yml", "install-helen-server.sh", ".env.example"))
+        server = write_server(self.tmp / "server")
+        (server / ".env.example").unlink()
+        out = self.tmp / "out"
+        code, report = self.build(self.payload(), out, server=server)
+        self.assert_refused(code, report, "layout")
+        self.assertIn(".env.example", report["error"]["message"])
+        self.assertFalse(out.exists())
+        self.assertTrue((support.REPO_ROOT / "server" / ".env.example").is_file())
+
+    def test_a_folder_that_cannot_be_listed_stops_the_build(self):
+        """os.walk skips a folder it cannot list unless onerror raises; the build must fail closed
+        instead of shipping a release with that folder's files silently missing."""
+        payload = self.payload()
+        blocked = payload / "ui" / "assets"
+        real_scandir = os.scandir
+
+        def scandir(path="."):
+            if Path(os.fsdecode(path)) == blocked:
+                raise PermissionError(13, "Permission denied", os.fsdecode(path))
+            return real_scandir(path)
+
+        out = self.tmp / "out"
+        with mock.patch.object(BR.os, "scandir", side_effect=scandir):
+            with self.assertRaises(BR.IOFailure) as caught:
+                BR.collect_tree(payload, "payload")
+            code, report = self.build(payload, out)
+        self.assertIn("cannot list a payload folder", str(caught.exception))
+        self.assertIn(str(blocked), str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, PermissionError)
+        self.assertEqual(code, BR.EXIT_ERROR, report)
+        self.assertEqual(report["error"]["code"], "io")
+        self.assertIn("cannot list", report["error"]["message"])
+        self.assertFalse(out.exists())
+        # Without the blocked folder the same payload builds.
+        code, report = self.build(payload, self.tmp / "out-ok")
+        self.assertEqual(code, 0, report)
 
     def test_public_pem_blocks_are_allowed(self):
         path = put(self.tmp, "cert.txt", DASHES + "BEGIN CERTIFICATE" + DASHES + "\n" +
@@ -937,6 +1031,7 @@ class ReleasePinsTests(TempCase):
 
     def test_tag_build_injects_pins_and_module_digests_then_passes_strict(self):
         pins_path = self.pins()
+        example_before = EXAMPLE.read_bytes()
         code, report = self.build(self.payload(), self.tmp / "out", "--release", "--expect-version", RELEASE,
                                   "--pins-file", pins_path, manifest=EXAMPLE)
         self.assertEqual(code, 0, report)
@@ -952,7 +1047,34 @@ class ReleasePinsTests(TempCase):
         proc = support.run_python(VALIDATOR_SCRIPT, "--strict-release", report["manifest"]["path"],
                                   env=support.clean_env())
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(json.loads(EXAMPLE.read_text(encoding="utf-8")), json.loads(EXAMPLE.read_text("utf-8")))
+        self.assertEqual(report["runtime"], {"treeSha256": pins["embeddedPython"]["sha256"]})
+        self.assertEqual(EXAMPLE.read_bytes(), example_before)  # the build never writes its input manifest
+
+    def test_pinned_python_digest_must_be_the_staged_runtime(self):
+        """The pins file alone is not trusted: its embeddedPython.sha256 must be the tree digest of the
+        runtime/python folder this payload actually stages."""
+        payload = self.payload()
+        self.assertEqual(BR.runtime_tree_digest(payload / "runtime" / "python"), runtime_sha256())
+        wrong = release_pins(embeddedPython={"version": "3.14.6", "sha256": hashlib.sha256(b"other").hexdigest()})
+        for label, extra in (("release", ("--release",)), ("default", ())):
+            with self.subTest(label):
+                out = self.tmp / f"out-{label}"
+                code, report = self.build(payload, out, *extra, "--pins-file", self.pins(wrong, f"{label}.json"),
+                                          manifest=EXAMPLE)
+                self.assert_refused(code, report, "pins")
+                self.assertIn("staged runtime/python tree", report["error"]["message"])
+                self.assertFalse(out.exists())
+        # A runtime file swapped after the pins were cut is caught the same way.
+        put(payload, "runtime/python/python314._pth", "python314.zip\n.\n")
+        code, report = self.build(payload, self.tmp / "out-swapped", "--release", "--pins-file", self.pins(),
+                                  manifest=EXAMPLE)
+        self.assert_refused(code, report, "pins")
+        # A manifest that pins the digest itself (no pins file) is held to the same rule.
+        doc = pinned_manifest()
+        doc["runtime"]["embeddedPython"]["sha256"] = hashlib.sha256(b"other").hexdigest()
+        code, report = self.build(self.payload("p2"), self.tmp / "out-manifest", "--release",
+                                  manifest=write_json(self.tmp / "m.json", doc))
+        self.assert_refused(code, report, "pins")
 
     def test_default_build_with_pins_leaves_no_placeholder(self):
         code, report = self.build(self.payload(), self.tmp / "out", "--pins-file", self.pins(), manifest=EXAMPLE)
@@ -1066,8 +1188,45 @@ class ExecutableCheckTests(TempCase):
 
     def test_valid_images_pass(self):
         self.assertEqual(self.check(pe_image()), {"machine": "x64", "subsystem": "windows-console", "bytes": 2048})
-        self.assertEqual(self.check(pe_image(machine=0x014C, magic=0x10B, subsystem=2))["subsystem"], "windows-gui")
-        self.assertEqual(self.check(pe_image(machine=0xAA64))["machine"], "arm64")
+        self.assertEqual(self.check(pe_image(subsystem=2))["subsystem"], "windows-gui")
+        self.assertEqual(self.check(pe_image(magic=0x10B))["machine"], "x64")
+        # IMAGE_SCN_MEM_EXECUTE alone marks a code section too.
+        self.assertEqual(self.check(pe_image(section_flags=0x20000000))["machine"], "x64")
+
+    def test_only_x64_programs_pass_because_setup_installs_only_on_x64(self):
+        iss = ISS.read_text(encoding="utf-8-sig").splitlines()
+        self.assertIn("ArchitecturesAllowed=x64compatible", iss)
+        self.assertEqual(BR.PE_REQUIRED_MACHINE, 0x8664)
+        for machine, name in ((0xAA64, "arm64"), (0x014C, "x86")):
+            with self.subTest(name):
+                with self.assertRaises(BR.ExecutableError) as caught:
+                    self.check(pe_image(machine=machine, magic=0x10B if name == "x86" else 0x20B))
+                self.assertIn(f"built for {name}", str(caught.exception))
+                self.assertIn("x64compatible", str(caught.exception))
+
+    def test_a_program_needs_a_code_section_with_real_code(self):
+        cases = {
+            "data section only": pe_image(section_flags=0x40000040),
+            "code section of zero bytes": pe_image(code=b""),
+            "code section past the data": pe_image(sections=2, raw_size=0x10, raw_pointer=0x7F0, code=b""),
+        }
+        for label, data in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(BR.ExecutableError) as caught:
+                    self.check(data)
+                self.assertIn("code section", str(caught.exception))
+        # A real code byte deep inside a long section still counts.
+        late = bytearray(pe_image(raw_size=0x400, code=b"", total=4096))
+        late[0x400 + 0x3FF] = 0xC3
+        self.assertEqual(self.check(bytes(late))["machine"], "x64")
+
+    def test_release_refuses_an_arm64_runtime(self):
+        manifest = write_json(self.tmp / "manifest.json", pinned_manifest())
+        payload = self.payload()
+        put(payload, "runtime/python/python.exe", pe_image(machine=0xAA64))
+        code, report = self.build(payload, self.tmp / "out", "--release", manifest=manifest)
+        self.assert_refused(code, report, "executable")
+        self.assertIn("arm64", report["error"]["message"])
 
     def test_stubs_and_non_programs_are_refused(self):
         image = pe_image()
@@ -1080,6 +1239,7 @@ class ExecutableCheckTests(TempCase):
             "DLL": (pe_image(characteristics=0x2022), "DLL"),
             "object file": (pe_image(characteristics=0x0020), "not an executable image"),
             "unknown machine": (pe_image(machine=0x1234), "machine"),
+            "ARM64 machine": (pe_image(machine=0xAA64), "x64"),
             "ROM optional header": (pe_image(magic=0x107), "neither PE32"),
             "native subsystem": (pe_image(subsystem=1), "subsystem"),
             "no sections": (pe_image(sections=0), "section table"),
@@ -1475,6 +1635,45 @@ class PublishRetryTests(TempCase):
         self.assertLess(sum(pauses), 1.0)
         self.assert_rolled_back()
 
+    def test_a_move_back_that_fails_keeps_both_copies_and_raises_a_recovery_error(self):
+        full = OSError(28, "No space left on device")
+        stuck = PermissionError(13, "Permission denied")
+        patch, log = self.flaky_replace({f"out/{BR.DIST_DIRNAME}": [full], f"work/{BR.STAGE_DIRNAME}": [stuck]})
+        with patch, self.assertRaises(BR.RecoveryError) as caught:
+            BR._publish(self.work, self.out, self.NAMES)
+        error = caught.exception
+        self.assertIs(error.__cause__, full)
+        self.assertEqual(error.code, "recovery")
+        message = str(error)
+        self.assertIn(str(self.out / BR.STAGE_DIRNAME), message)
+        self.assertIn("Permission denied", message)
+        self.assertIn(f"work folder {self.work} is kept", message)
+        # Nothing was deleted: the stage that could not move back is still whole in --out, and the
+        # rest is still in the work folder.
+        survived = {f"{BR.STAGE_DIRNAME}/{k}": v for k, v in self.files(self.out / BR.STAGE_DIRNAME).items()}
+        survived.update(self.files(self.work))
+        self.assertEqual(survived, self.before)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), [BR.STAGE_DIRNAME])
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), sorted([BR.DIST_DIRNAME, BR.REPORT_NAME]))
+        self.assertEqual([key for key, outcome in log if outcome == "injected"],
+                         [f"out/{BR.DIST_DIRNAME}", f"work/{BR.STAGE_DIRNAME}"])
+
+    def test_build_keeps_its_work_folder_when_the_rollback_does_not_finish(self):
+        def broken_publish(work, out, names):
+            raise BR.RecoveryError(f"publishing into --out failed; the work folder {work} is kept as well")
+
+        with mock.patch.object(BR, "_publish", side_effect=broken_publish):
+            code, stdout, stderr = run_main("build", "--input", self.payload(), "--out", self.out, "--json")
+        report = json.loads(stdout)
+        self.assertEqual(code, BR.EXIT_ERROR, report)
+        self.assertEqual(report["error"]["code"], "recovery")
+        kept = [p for p in self.tmp.iterdir() if p.name.startswith(f".out{BR.WORK_INFIX}")]
+        self.assertEqual(len(kept), 1, stderr)
+        self.assertTrue((kept[0] / BR.STAGE_DIRNAME).is_dir())
+        self.assertTrue((kept[0] / BR.DIST_DIRNAME / BR.SUMS_NAME).is_file())
+        self.assertIn(f"the work folder {kept[0]} was kept because the rollback did not finish", stderr)
+        self.assertFalse(any(p.name.endswith(".lock") for p in self.tmp.iterdir()), list(self.tmp.iterdir()))
+
     def test_off_windows_nothing_is_retried(self):
         tries = []
 
@@ -1817,7 +2016,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("windows-latest", self.jobs["checks"]["keys"]["runs-on"])
 
     def test_release_flag_is_defined_once_for_every_job(self):
-        self.assertEqual(self.workflow_env()["RELEASE_BUILD"], "${{ startsWith(github.ref, 'refs/tags/v') }}")
+        self.assertEqual(self.workflow_env()["RELEASE_BUILD"], "${{ " + TAG_PUSH + " }}")
         for name, job in self.jobs.items():
             self.assertNotIn("RELEASE_BUILD:", job["text"], name)
 
@@ -1825,9 +2024,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
         for job, step in self.run_steps():
             with self.subTest(job=job, step=step.get("name")):
                 self.assertNotIn("${{", step["run"])
+        allowed = (r"^ +[A-Z0-9_]+: \$\{\{ (" + re.escape(TAG_PUSH) + r" && )?"
+                   r"secrets\.[A-Z0-9_]+( != '' && secrets\.[A-Z0-9_]+ != '')? \}\}$")
         for line in self.text.splitlines():
             if "secrets." in line and not line.lstrip().startswith("#"):
-                self.assertRegex(line, r"^ +[A-Z0-9_]+: \$\{\{ secrets\.[A-Z0-9_]+( != '' && secrets\.[A-Z0-9_]+ != '')? \}\}$")
+                self.assertRegex(line, allowed)
 
     def test_repository_leak_scan_requires_the_denylist_on_tags(self):
         step = self.step_named("checks", "Privacy leak scan")
@@ -1946,23 +2147,76 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
     def test_signing_is_optional_and_gated_on_the_secret(self):
         job_text = self.jobs["build"]["text"]
-        self.assertIn("SIGNING_CONFIGURED: ${{ secrets.HELEN_SIGNING_PFX_BASE64 != '' && "
+        self.assertIn("SIGNING_CONFIGURED: ${{ " + TAG_PUSH + " && secrets.HELEN_SIGNING_PFX_BASE64 != '' && "
                       "secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}", job_text)
         signed = [s for s in self.build_steps if "secrets.HELEN_SIGNING" in json.dumps(s)]
         self.assertGreaterEqual(len(signed), 2)
         for step in signed:
-            self.assertIn("env.SIGNING_CONFIGURED == 'true'", step.get("if", ""), step.get("name"))
+            self.assertIn("env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'", step.get("if", ""),
+                          step.get("name"))
         unsigned = next(s for s in self.build_steps if s.get("name") == "Compile installer (unsigned)")
-        self.assertIn("env.SIGNING_CONFIGURED != 'true'", unsigned["if"])
+        self.assertIn("(env.RELEASE_BUILD != 'true' || env.SIGNING_CONFIGURED != 'true')", unsigned["if"])
         cleanup = next(s for s in self.build_steps if s.get("name") == "Remove signing certificate")
-        self.assertTrue(cleanup["if"].startswith("always()"))
+        self.assertEqual(cleanup["if"], "always() && env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'")
         sign = next(s for s in self.build_steps if s.get("name") == "Compile and sign installer")
         self.assertIn('"/DSignToolName=helensign"', sign["run"])
         self.assertIn("verify /pa", sign["run"])
 
+    def test_only_a_v_tag_push_can_reach_the_signing_certificate(self):
+        """Branch pushes, pull requests and manual runs never decode the certificate or sign: every
+        step that touches the signing secrets, the decoded certificate or signtool checks
+        RELEASE_BUILD itself, and RELEASE_BUILD is true only for a push of a refs/tags/v* tag."""
+        markers = ("secrets.HELEN_SIGNING", "SIGN_PASSWORD", "PFX_BASE64:", "helen-signing", "/DSignToolName")
+        touching = [s for s in self.build_steps if any(m in json.dumps(s) for m in markers)]
+        self.assertEqual([s.get("name") for s in touching],
+                         ["Prepare signing certificate", "Compile and sign installer", "Remove signing certificate"])
+        for step in touching:
+            self.assertIn("env.RELEASE_BUILD == 'true'", step.get("if", ""), step.get("name"))
+        release_build = self.workflow_env()["RELEASE_BUILD"]
+        for clause in ("github.event_name == 'push'", "github.ref_type == 'tag'",
+                       "startsWith(github.ref, 'refs/tags/v')"):
+            self.assertIn(clause, release_build)
+        self.assertNotIn("||", release_build)
+        self.assertNotIn("!", release_build)
+        # The signing state is reported as signed only on a tag build with the secrets present.
+        record = self.step_named("build", "Record signing state")["run"]
+        self.assertIn('[ "$RELEASE_BUILD" = "true" ] && [ "$INNO_AVAILABLE" = "true" ] && '
+                      '[ "$SIGNING_CONFIGURED" = "true" ]', record)
+
+    def test_build_report_check_rejects_named_left_out_files(self):
+        """The CI step before upload runs a one-liner over build-report.json; run that exact code
+        against a real report (passes) and a report that names a file (fails)."""
+        step = self.step_named("build", "Check the build report names no left-out file")
+        self.assertEqual(step["shell"], "bash")
+        names = [s.get("name") for s in self.build_steps]
+        upload = next(i for i, s in enumerate(self.build_steps) if s.get("uses", "").startswith("actions/upload-artifact"))
+        self.assertLess(names.index(step["name"]), upload)
+        match = re.search(r'python -I -B -c "(.+)" build/ci/out/build-report\.json', step["run"])
+        self.assertIsNotNone(match, step["run"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            check = root / "check_report.py"
+            check.write_text(match.group(1) + "\n", encoding="utf-8")
+            payload = write_payload(root / "payload")
+            put(payload, f"ui/.env.{TERM}", "TOKEN=1\n")
+            code, report = run_json("build", "--input", payload, "--out", root / "out")
+            self.assertEqual(code, 0, report)
+            report_path = root / "out" / "build-report.json"
+            self.assertTrue(report_path.is_file())
+            proc = support.run_python(check, report_path, env=support.clean_env())
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("0 left-out entries", proc.stdout)
+            doc = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["stage"]["excludedCounts"], {"secret": 1})
+            doc["stage"]["excluded"][0]["path"] = f"ui/.env.{TERM}"
+            leaky = write_json(root / "leaky.json", doc)
+            proc = support.run_python(check, leaky, env=support.clean_env())
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("1 left-out entries", proc.stdout)
+
     def test_release_job_creates_a_draft_with_least_privilege(self):
         release = self.jobs["release"]
-        self.assertEqual(release["keys"]["if"], "startsWith(github.ref, 'refs/tags/v')")
+        self.assertEqual(release["keys"]["if"], TAG_PUSH)
         self.assertIn("contents: write", release["text"])
         self.assertNotIn("contents: write", self.jobs["build"]["text"] + self.jobs["checks"]["text"])
         create = "\n".join(s.get("run", "") for s in release["steps"])

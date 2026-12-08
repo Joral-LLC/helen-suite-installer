@@ -32,8 +32,12 @@
 #   secrets.HELEN_SIGNING_PFX_PASSWORD          its password (no double quote or line break, and it
 #                                               must not end in a backslash)
 #
-# Signing policy: without both signing secrets a tag build still produces a draft, marked UNSIGNED
-# in the job log and in the release notes. CONSTRAINTS.md section 4 forbids publishing it.
+# Signing policy: only a v* tag push (RELEASE_BUILD) ever reads the signing secrets, decodes the
+# certificate or signs. Pull requests, branch pushes and manual runs build an unsigned smoke
+# installer and never touch them: SIGNING_CONFIGURED is false unless RELEASE_BUILD is true, and
+# every signing step also checks RELEASE_BUILD itself. Without both signing secrets a tag build
+# still produces a draft, marked UNSIGNED in the job log and in the release notes.
+# CONSTRAINTS.md section 4 forbids publishing it.
 # signtool.exe takes a .pfx password only as an argument, so the password does reach the signtool
 # command line; cmd reads it with delayed expansion (never parsed as script text), ISCC runs with
 # /Q (the sign command is not echoed), and GitHub masks the secret in the log.
@@ -57,7 +61,7 @@ concurrency:
 env:
   PYTHONUTF8: "1"
   SOURCE_DATE_EPOCH: "315532800"
-  RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') }}
+  RELEASE_BUILD: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   checks:
@@ -107,7 +111,7 @@ jobs:
       version: ${{ steps.build.outputs.version }}
       signed: ${{ steps.signed.outputs.signed }}
     env:
-      SIGNING_CONFIGURED: ${{ secrets.HELEN_SIGNING_PFX_BASE64 != '' && secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}
+      SIGNING_CONFIGURED: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && secrets.HELEN_SIGNING_PFX_BASE64 != '' && secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}
       INNO_PINNED: ${{ vars.INNO_SETUP_URL != '' && vars.INNO_SETUP_SHA256 != '' }}
       HELEN_STAGE: ${{ github.workspace }}\build\ci\out\stage
       HELEN_DIST: ${{ github.workspace }}\build\ci\out\dist
@@ -256,7 +260,7 @@ jobs:
           fi
 
       - name: Compile installer (unsigned)
-        if: steps.inno.outputs.available == 'true' && env.SIGNING_CONFIGURED != 'true'
+        if: steps.inno.outputs.available == 'true' && (env.RELEASE_BUILD != 'true' || env.SIGNING_CONFIGURED != 'true')
         shell: cmd
         env:
           ISCC: ${{ steps.find-iscc.outputs.iscc }}
@@ -266,7 +270,7 @@ jobs:
 
       - name: Prepare signing certificate
         id: cert
-        if: steps.inno.outputs.available == 'true' && env.SIGNING_CONFIGURED == 'true'
+        if: steps.inno.outputs.available == 'true' && env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'
         shell: bash
         env:
           PFX_BASE64: ${{ secrets.HELEN_SIGNING_PFX_BASE64 }}
@@ -285,7 +289,7 @@ jobs:
           echo "pfx=$(cygpath -w "$cert_dir/signing.pfx")" >> "$GITHUB_OUTPUT"
 
       - name: Compile and sign installer
-        if: steps.inno.outputs.available == 'true' && env.SIGNING_CONFIGURED == 'true'
+        if: steps.inno.outputs.available == 'true' && env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'
         shell: cmd
         env:
           ISCC: ${{ steps.find-iscc.outputs.iscc }}
@@ -310,7 +314,7 @@ jobs:
           exit /b 1
 
       - name: Remove signing certificate
-        if: always() && env.SIGNING_CONFIGURED == 'true'
+        if: always() && env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'
         shell: bash
         run: rm -rf "$(cygpath -u "$RUNNER_TEMP")/helen-signing"
 
@@ -320,7 +324,7 @@ jobs:
         env:
           INNO_AVAILABLE: ${{ steps.inno.outputs.available }}
         run: |
-          if [ "$INNO_AVAILABLE" = "true" ] && [ "$SIGNING_CONFIGURED" = "true" ]; then
+          if [ "$RELEASE_BUILD" = "true" ] && [ "$INNO_AVAILABLE" = "true" ] && [ "$SIGNING_CONFIGURED" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
@@ -344,6 +348,11 @@ jobs:
           python -I -B installer/windows/build_release.py verify --dist build/ci/out/dist
           cat build/ci/out/dist/SHA256SUMS.txt
 
+      - name: Check the build report names no left-out file
+        shell: bash
+        run: |
+          python -I -B -c "import json, sys; r = json.load(open(sys.argv[1], encoding='utf-8')); bad = [e for part in ('stage', 'server') for e in r[part]['excluded'] if sorted(e) != ['pathSha256', 'reason']]; print(f'build report: {len(bad)} left-out entries carry more than a reason and a path digest'); sys.exit(1 if bad else 0)" build/ci/out/build-report.json
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v5
         with:
@@ -357,7 +366,7 @@ jobs:
   release:
     name: Create draft GitHub release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

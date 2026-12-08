@@ -13,7 +13,13 @@ Every tracked file and every untracked file that git does not ignore is scanned,
 file path. Outside a git work tree the scanner walks the directory instead. ``--staged`` (alias
 ``--git-index``) reads every blob recorded in the git index instead of the work-tree bytes.
 ``--payload`` walks a folder with no git and no skipped folder names, for build outputs and
-extracted release payloads.
+extracted release payloads. A folder walk (``--payload`` or ``--no-git``) also scans every folder
+name, empty folders included. ``--payload`` also opens every nested ``.zip``, ``.whl``, ``.tar``,
+``.tar.gz`` and ``.tgz`` file and scans each member's name and bytes the same way (reported as
+``archive.zip!/member``), within fixed bounds: nesting depth, member count, total unpacked bytes,
+per-member size and compression ratio. An archive that is corrupt, encrypted, uses an unsupported
+method, names a member that climbs out of the archive, or exceeds a bound is reported as
+``unscannable`` instead of being skipped.
 
 The scan fails closed: a folder or file that cannot be read, a non-regular file, a file above the
 size limit and a scan that finds no files at all are errors, never a silent skip. Strings are also
@@ -64,6 +70,7 @@ import argparse
 import codecs
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -71,7 +78,10 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import unicodedata
+import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator, Mapping, Sequence
@@ -88,6 +98,15 @@ MIN_STRING_RUN = 6
 DECODE_ROUNDS = 4
 # Folders a repository walk leaves out. A --payload walk leaves out nothing.
 WALK_SKIP_DIRS = frozenset({".git", "__pycache__"})
+# Nested archives inside a --payload walk. Every member is read into memory, so each bound caps
+# memory and time; exceeding any of them makes the archive "unscannable" (fail closed).
+ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar", ".zip", ".whl")
+MAX_ARCHIVE_DEPTH = 3  # an archive inside an archive inside an archive
+MAX_ARCHIVE_MEMBERS = 20000  # per top-level file, across every nesting level
+MAX_ARCHIVE_UNPACKED = 512 * 1024 * 1024  # per top-level file, across every nesting level
+MAX_COMPRESSION_RATIO = 200  # unpacked : packed, checked once a member or archive unpacks past 1 MiB
+RATIO_FLOOR = 1024 * 1024
+ARCHIVE_SEPARATOR = "!/"
 DENYLIST_ENV = "HELEN_LEAKSCAN_DENYLIST"
 DENYLIST_FILE_ENV = "HELEN_LEAKSCAN_DENYLIST_FILE"
 DEFAULT_DENYLIST_NAME = "leakscan-denylist.txt"
@@ -194,6 +213,8 @@ class ScanReport:
     root: str
     files_scanned: int = 0
     binary_files: int = 0
+    dirs_scanned: int = 0
+    archive_members: int = 0
     findings: list[Finding] = field(default_factory=list)
     source: str = "worktree"  # worktree | walk | index | payload
 
@@ -862,7 +883,13 @@ def _binary_strings(data: bytes) -> Iterator[tuple[int, str]]:
 
 def scan_bytes(rel: str, data: bytes, config: ScanConfig) -> tuple[list[Finding], bool]:
     """Scan one file's bytes. Returns (findings, is_binary)."""
-    findings = scan_path_name(rel, config)
+    findings, is_binary = _scan_content(rel, data, config)
+    return scan_path_name(rel, config) + findings, is_binary
+
+
+def _scan_content(rel: str, data: bytes, config: ScanConfig) -> tuple[list[Finding], bool]:
+    """scan_bytes without the path check: the bytes of the file reported as rel."""
+    findings: list[Finding] = []
     text, wide = _decode_text(data)
     if text is None:
         if not config.text_only:
@@ -883,6 +910,148 @@ def scan_bytes(rel: str, data: bytes, config: ScanConfig) -> tuple[list[Finding]
 
 def scan_text(rel: str, text: str, config: ScanConfig | None = None) -> list[Finding]:
     findings, _ = scan_bytes(rel, text.encode("utf-8"), config or ScanConfig())
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Nested archives in a --payload walk (zip, wheel, tar, tar.gz, tgz)
+# ---------------------------------------------------------------------------
+
+class _ArchiveRefused(Exception):
+    """A nested archive cannot be scanned completely and safely; reported as unscannable."""
+
+
+@dataclass
+class _ArchiveBudget:
+    members: int = 0
+    unpacked: int = 0
+
+    def take(self, size: int) -> None:
+        self.members += 1
+        if self.members > MAX_ARCHIVE_MEMBERS:
+            raise _ArchiveRefused(f"more than {MAX_ARCHIVE_MEMBERS} archive members in one payload file")
+        if size > MAX_SCAN_BYTES:
+            raise _ArchiveRefused(f"a member unpacks to {size} bytes, above the {MAX_SCAN_BYTES}-byte limit")
+        self.unpacked += size
+        if self.unpacked > MAX_ARCHIVE_UNPACKED:
+            raise _ArchiveRefused(f"archives in one payload file unpack to more than {MAX_ARCHIVE_UNPACKED} bytes")
+
+
+def is_archive_name(rel: str) -> bool:
+    return rel.lower().endswith(ARCHIVE_SUFFIXES)
+
+
+def _ratio_exceeded(unpacked: int, packed: int) -> bool:
+    return unpacked > RATIO_FLOOR and unpacked > MAX_COMPRESSION_RATIO * max(packed, 1)
+
+
+def _member_name(raw: str) -> str:
+    """A member name normalised for reporting: forward slashes, no empty or '.' segments. A name
+    that is absolute, carries a drive or UNC prefix or climbs out with '..' is refused."""
+    name = raw.replace("\\", "/")
+    if "\x00" in name or name.startswith("/") or (len(name) >= 2 and name[1] == ":"):
+        raise _ArchiveRefused("a member name is absolute or carries a drive prefix")
+    parts = [part for part in name.split("/") if part not in ("", ".")]
+    if ".." in parts:
+        raise _ArchiveRefused("a member name climbs out of the archive (path traversal)")
+    if not parts:
+        raise _ArchiveRefused("a member has an empty name")
+    return "/".join(parts)
+
+
+def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, bool, bytes]]:
+    """(name, is_dir, bytes) for every member, read with the declared sizes as hard limits."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for info in archive.infolist():
+                name = _member_name(info.filename)
+                if info.flag_bits & 0x1:
+                    raise _ArchiveRefused("a member is encrypted")
+                if info.is_dir():
+                    budget.take(0)
+                    yield name, True, b""
+                    continue
+                budget.take(info.file_size)
+                if _ratio_exceeded(info.file_size, info.compress_size):
+                    raise _ArchiveRefused("a member's compression ratio is above "
+                                          f"{MAX_COMPRESSION_RATIO}:1 (zip bomb guard)")
+                with archive.open(info) as handle:
+                    body = handle.read(info.file_size + 1)
+                if len(body) != info.file_size:
+                    raise _ArchiveRefused("a member unpacks to a size other than the one it declares")
+                yield name, False, body
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error,
+            ValueError, OSError) as exc:
+        raise _ArchiveRefused(f"zip archive cannot be read ({type(exc).__name__})") from exc
+
+
+def _tar_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, bool, bytes]]:
+    unpacked = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+            for member in archive:
+                name = _member_name(member.name)
+                if member.isdir():
+                    budget.take(0)
+                    yield name, True, b""
+                    continue
+                if member.issym() or member.islnk():
+                    budget.take(len(member.linkname))
+                    yield name, False, member.linkname.encode("utf-8", "surrogateescape")
+                    continue
+                if not member.isreg():
+                    raise _ArchiveRefused("a member is a device, pipe or other special file")
+                budget.take(member.size)
+                unpacked += member.size
+                if _ratio_exceeded(unpacked, len(data)):
+                    raise _ArchiveRefused(f"the archive's compression ratio is above {MAX_COMPRESSION_RATIO}:1 "
+                                          "(bomb guard)")
+                handle = archive.extractfile(member)
+                if handle is None:
+                    raise _ArchiveRefused("a member cannot be read")
+                with handle:
+                    body = handle.read(member.size + 1)
+                if len(body) != member.size:
+                    raise _ArchiveRefused("a member unpacks to a size other than the one it declares")
+                yield name, False, body
+    except (tarfile.TarError, EOFError, zlib.error, ValueError, OSError) as exc:
+        raise _ArchiveRefused(f"tar archive cannot be read ({type(exc).__name__})") from exc
+
+
+def _relabel(findings: Iterable[Finding], path: str) -> list[Finding]:
+    return [Finding(path, f.line, f.column, f.rule, f.detail, f.match, f.offset) for f in findings]
+
+
+def scan_archive(rel: str, data: bytes, config: ScanConfig, report: ScanReport,
+                 budget: _ArchiveBudget | None = None, depth: int = 1) -> list[Finding]:
+    """Findings for every member of the archive whose bytes are data, reported as rel!/member.
+    Nested archives are opened up to MAX_ARCHIVE_DEPTH. Any problem ends the scan of this
+    archive with one 'unscannable' finding on rel; nothing is skipped silently."""
+    budget = budget or _ArchiveBudget()
+    if depth > MAX_ARCHIVE_DEPTH:
+        return [Finding(rel, 0, 0, "unscannable", f"archive nested more than {MAX_ARCHIVE_DEPTH} levels deep", rel)]
+    lowered = rel.lower()
+    reader = _zip_members if lowered.endswith((".zip", ".whl")) else _tar_members
+    findings: list[Finding] = []
+    seen: set[str] = set()
+    try:
+        for name, is_dir, body in reader(data, budget):
+            path = f"{rel}{ARCHIVE_SEPARATOR}{name}" + ("/" if is_dir else "")
+            key = unicodedata.normalize("NFC", name).casefold()
+            if key in seen and not is_dir:
+                raise _ArchiveRefused("two members share one name")
+            seen.add(key)
+            report.archive_members += 1
+            findings.extend(_relabel(scan_path_name(name, config), path))
+            if is_dir:
+                continue
+            content, is_binary = _scan_content(path, body, config)
+            findings.extend(content)
+            report.binary_files += int(is_binary)
+            if is_archive_name(name):
+                findings.extend(scan_archive(path, body, config, report, budget, depth + 1))
+    except _ArchiveRefused as exc:
+        findings.append(Finding(rel, 0, 0, "unscannable", f"nested archive not scanned: {exc}", rel))
     return findings
 
 
@@ -920,10 +1089,11 @@ def _rel_to(full: Path, root: Path) -> str:
 
 
 def _walk_listing(base: Path, root: Path, problems: list[tuple[str, str]],
-                  skip_dirs: frozenset[str] = WALK_SKIP_DIRS) -> list[str]:
+                  skip_dirs: frozenset[str] = WALK_SKIP_DIRS, dirs: list[str] | None = None) -> list[str]:
     """Files under base, relative to root. Links and junctions to folders are listed as entries
     (their target text is scanned) and never followed. A folder that cannot be listed is recorded
-    in problems so the scan fails closed instead of skipping it."""
+    in problems so the scan fails closed instead of skipping it. When dirs is given, every folder
+    walked (empty ones too) is added to it, so its name is scanned as well."""
     found: list[str] = []
 
     def on_error(exc: OSError) -> None:
@@ -938,6 +1108,8 @@ def _walk_listing(base: Path, root: Path, problems: list[tuple[str, str]],
                 found.append(_rel_to(full, root))
             elif name not in skip_dirs:
                 keep.append(name)
+                if dirs is not None:
+                    dirs.append(_rel_to(full, root))
         dirnames[:] = keep
         for name in sorted(filenames):
             found.append(_rel_to(Path(dirpath) / name, root))
@@ -945,20 +1117,24 @@ def _walk_listing(base: Path, root: Path, problems: list[tuple[str, str]],
 
 
 def _resolve_targets(root: Path, paths: Sequence[str], use_git: bool, problems: list[tuple[str, str]],
-                     skip_dirs: frozenset[str] = WALK_SKIP_DIRS) -> tuple[list[str], bool]:
+                     skip_dirs: frozenset[str] = WALK_SKIP_DIRS,
+                     dirs: list[str] | None = None) -> tuple[list[str], bool]:
     """Returns (relative paths, from_git). Paths git lists may be missing from the work tree
-    (deleted but still in the index); every other listed path must exist when it is read."""
+    (deleted but still in the index); every other listed path must exist when it is read. A
+    folder walk adds the folders it walked to dirs."""
     if not paths:
         listing = _git_listing(root) if use_git else None
         if listing is not None:
             return listing, True
-        return _walk_listing(root, root, problems, skip_dirs), False
+        return _walk_listing(root, root, problems, skip_dirs, dirs=dirs), False
     targets: list[str] = []
     for raw in paths:
         p = Path(raw)
         full = p if p.is_absolute() else root / p
         if full.is_dir() and not _is_link(full):
-            targets.extend(_walk_listing(full, root, problems, skip_dirs))
+            if dirs is not None and full != root:
+                dirs.append(_rel_to(full, root))
+            targets.extend(_walk_listing(full, root, problems, skip_dirs, dirs=dirs))
         elif os.path.lexists(full):
             targets.append(_rel_to(full, root))
         else:
@@ -977,16 +1153,21 @@ def _finish(report: ScanReport) -> ScanReport:
 
 def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
               config: ScanConfig | None = None, payload: bool = False) -> ScanReport:
-    """Scan work-tree bytes. payload=True walks every file under root (no git, no skipped folders)."""
+    """Scan work-tree bytes. payload=True walks every file under root (no git, no skipped folders)
+    and opens nested archives (scan_archive). A folder walk scans every folder name too."""
     config = config or ScanConfig()
     report = ScanReport(root=str(root), source="payload" if payload else "worktree")
     problems: list[tuple[str, str]] = []
+    dirs: list[str] = []
     targets, from_git = _resolve_targets(root, paths, use_git and not payload, problems,
-                                         frozenset() if payload else WALK_SKIP_DIRS)
+                                         frozenset() if payload else WALK_SKIP_DIRS, dirs=dirs)
     if not from_git and report.source == "worktree":
         report.source = "walk"
     for rel, detail in problems:
         report.findings.extend(_unscannable(rel, detail, config))
+    for rel in sorted(set(dirs)):
+        report.dirs_scanned += 1
+        report.findings.extend(_relabel(scan_path_name(rel, config), rel + "/"))
     for rel in targets:
         full = Path(rel) if Path(rel).is_absolute() else root / rel
         if not os.path.lexists(full):
@@ -1007,7 +1188,10 @@ def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
                     report.findings.extend(_unscannable(
                         rel, f"file is {info.st_size} bytes, above the {MAX_SCAN_BYTES}-byte limit", config))
                     continue
-                findings, is_binary = scan_bytes(rel, full.read_bytes(), config)
+                data = full.read_bytes()
+                findings, is_binary = scan_bytes(rel, data, config)
+                if payload and is_archive_name(rel):
+                    findings.extend(scan_archive(rel, data, config, report))
         except OSError as exc:
             report.findings.extend(_unscannable(rel, f"cannot read file: {_os_reason(exc)}", config))
             continue
@@ -1475,7 +1659,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         print(json.dumps({
             "tool": TOOL, "version": VERSION, "source": report.source, "files_scanned": report.files_scanned,
-            "binary_files": report.binary_files, "denylist_entries": len(entries), "denylist_sources": len(sources),
+            "binary_files": report.binary_files, "dirs_scanned": report.dirs_scanned,
+            "archive_members": report.archive_members,
+            "denylist_entries": len(entries), "denylist_sources": len(sources),
             "findings": [f.as_dict(args.show_matches, shown.get(f.path)) for f in report.findings],
             "exit_code": code,
         }, indent=2, ensure_ascii=False))
@@ -1485,6 +1671,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     deny = f"denylist entries: {len(entries)}" if entries else "denylist entries: 0 (structural rules only)"
     files = {f.path for f in report.findings}
     what = f"scanned {report.files_scanned} {'index blob' if report.source == 'index' else 'file'}(s)"
+    if report.dirs_scanned:
+        what += f", {report.dirs_scanned} folder name(s)"
+    if report.archive_members:
+        what += f", {report.archive_members} archive member(s)"
     if report.findings:
         print(f"{TOOL}: {len(report.findings)} finding(s) in {len(files)} file(s); {what} "
               f"({report.binary_files} binary); {deny}")

@@ -10,8 +10,10 @@ import io
 import json
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -580,7 +582,10 @@ class CliTests(unittest.TestCase):
         text = self.run_cli(*args)
         self.assertEqual(text.returncode, 2, text.stdout + text.stderr)
         self.assertNotIn(TERM, text.stdout.lower())
-        self.assertIn("[redacted-1.1]/[redacted-1.2]", text.stdout)
+        # The folder itself is reported too (a walk scans folder names), so it takes number 1.
+        self.assertIn("[redacted-1.1]/:", text.stdout)
+        self.assertIn("[redacted-2.1]/[redacted-2.2]", text.stdout)
+        self.assertIn("1 folder name(s)", text.stdout)
         self.assertIn("[private-ip]", text.stdout)
         self.assertIn("[denylist]", text.stdout)
         as_json = self.run_cli(*args, "--json")
@@ -833,6 +838,196 @@ class PayloadScanTests(unittest.TestCase):
         empty = self.root / "empty"
         empty.mkdir()
         self.assertEqual(self.cli("--payload", empty).returncode, 1)
+
+    def test_every_folder_name_is_scanned_even_an_empty_one(self):
+        payload = self.root / "payload"
+        (payload / "logs" / f"{TERM}-share").mkdir(parents=True)
+        (payload / "bin").mkdir()
+        (payload / "bin" / "ok.txt").write_text("fine\n", encoding="utf-8")
+        report = SCAN.scan_tree(payload, config=deny(TERM), payload=True)
+        self.assertEqual([(f.path, f.rule) for f in report.findings], [(f"logs/{TERM}-share/", "denylist")])
+        self.assertEqual((report.dirs_scanned, report.files_scanned), (3, 1))
+        listing = self.root / "list.txt"
+        listing.write_text(TERM + "\n", encoding="utf-8")
+        proc = self.cli("--payload", payload, "--denylist", listing, "--json")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual(doc["dirs_scanned"], 3)
+        self.assertEqual([f["rule"] for f in doc["findings"]], ["denylist"])
+        self.assertNotIn(TERM, proc.stdout.lower())  # the folder name itself stays redacted
+        (payload / "logs" / f"{TERM}-share").rmdir()
+        proc = self.cli("--payload", payload, "--denylist", listing)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 folder name(s)", proc.stdout)
+
+
+SEP = SCAN.ARCHIVE_SEPARATOR
+ONE_MIB = 1024 * 1024
+
+
+def leak_line(last: str) -> bytes:
+    return ("ip " + ".".join(["10", "5", "5", last]) + "\n").encode("ascii")
+
+
+def zip_bytes(members: dict[str, bytes | None], compression: int = zipfile.ZIP_DEFLATED) -> bytes:
+    """A zip whose members are {name: bytes}; a name ending in '/' with None is a folder entry."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression) as archive:
+        for name, data in members.items():
+            archive.writestr(name, b"" if data is None else data)
+    return buf.getvalue()
+
+
+def tar_bytes(members: dict[str, bytes | None], mode: str = "w") -> bytes:
+    """A tar (mode 'w') or gzip tar (mode 'w:gz'); None makes a folder entry."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode=mode) as archive:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                archive.addfile(info)
+            else:
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def encrypted_zip() -> bytes:
+    """A zip whose only member carries the 'encrypted' flag bit in its local and central headers
+    (zipfile cannot write encrypted members, so the bit is set in the finished bytes)."""
+    data = bytearray(zip_bytes({"sealed.txt": b"cipher bytes"}, zipfile.ZIP_STORED))
+    data[data.find(b"PK\x03\x04") + 6] |= 0x1
+    data[data.find(b"PK\x01\x02") + 8] |= 0x1
+    return bytes(data)
+
+
+def special_tar() -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        info = tarfile.TarInfo("dev/pipe")
+        info.type = tarfile.FIFOTYPE
+        archive.addfile(info)
+    return buf.getvalue()
+
+
+class NestedArchiveTests(unittest.TestCase):
+    """--payload opens .zip, .whl, .tar, .tar.gz and .tgz files (nested up to three deep) and scans
+    every member's name and bytes; anything it cannot open completely and safely fails closed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def put(self, rel: str, data: bytes) -> None:
+        target = self.root.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    def scan(self, config=None):
+        return SCAN.scan_tree(self.root, config=config, payload=True)
+
+    @staticmethod
+    def pairs(report) -> set[tuple[str, str]]:
+        return {(f.path, f.rule) for f in report.findings}
+
+    def test_leaks_inside_every_archive_kind_are_found(self):
+        members = {"lib/": None, "lib/config.txt": leak_line("1"), f"lib/{TERM}-notes.txt": b"fine\n"}
+        kinds = {"pkg.zip": zip_bytes(members), "pkg.whl": zip_bytes(members), "pkg.tar": tar_bytes(members),
+                 "pkg.tar.gz": tar_bytes(members, "w:gz"), "pkg.tgz": tar_bytes(members, "w:gz")}
+        for name, data in kinds.items():
+            self.put(f"site/{name}", data)
+        report = self.scan(deny(TERM))
+        found = self.pairs(report)
+        for name in kinds:
+            with self.subTest(name):
+                self.assertIn((f"site/{name}{SEP}lib/config.txt", "private-ip"), found)
+                self.assertIn((f"site/{name}{SEP}lib/{TERM}-notes.txt", "denylist"), found)
+        self.assertEqual(report.archive_members, 3 * len(kinds))
+        self.assertFalse([f for f in report.findings if f.rule == "unscannable"])
+        # A repository walk (not --payload) treats the same files as plain bytes and never opens them.
+        self.assertFalse([f for f in SCAN.scan_tree(self.root, use_git=False).findings if SEP in f.path])
+
+    def test_three_levels_of_nesting_are_opened_and_a_fourth_is_refused(self):
+        deep = zip_bytes({"deep.txt": leak_line("2")})
+        self.put("a.zip", zip_bytes({"b.tar.gz": tar_bytes({"c.zip": deep}, "w:gz")}))
+        report = self.scan()
+        self.assertIn((f"a.zip{SEP}b.tar.gz{SEP}c.zip{SEP}deep.txt", "private-ip"), self.pairs(report))
+        self.assertEqual(report.archive_members, 3)
+        too_deep = zip_bytes({"d.zip": zip_bytes({"x.txt": b"fine\n"})})
+        (self.root / "a.zip").unlink()
+        self.put("e.zip", zip_bytes({"b.tar.gz": tar_bytes({"c.zip": too_deep}, "w:gz")}))
+        report = self.scan()
+        refused = [f for f in report.findings if f.rule == "unscannable"]
+        self.assertEqual([f.path for f in refused], [f"e.zip{SEP}b.tar.gz{SEP}c.zip{SEP}d.zip"])
+        self.assertIn("nested more than 3 levels deep", refused[0].detail)
+
+    def test_archives_that_cannot_be_opened_safely_fail_closed(self):
+        climb = "/".join(["..", "outside.txt"])
+        cases = {
+            "encrypted.zip": (encrypted_zip(), "encrypted"),
+            "corrupt.zip": (b"PK\x03\x04" + b"\x00" * 64, "cannot be read"),
+            "corrupt.whl": (b"not a wheel at all", "cannot be read"),
+            "truncated.tar.gz": (tar_bytes({"a.txt": b"x" * 4096}, "w:gz")[:40], "cannot be read"),
+            "traversal.zip": (zip_bytes({climb: b"fine\n"}), "path traversal"),
+            "traversal.tar": (tar_bytes({climb: b"fine\n"}), "path traversal"),
+            "absolute.tar": (tar_bytes({"/" + "srv/data.txt": b"fine\n"}), "absolute"),
+            "drive.zip": (zip_bytes({DRIVE + "/data.txt": b"fine\n"}), "drive prefix"),
+            "bomb.zip": (zip_bytes({"zeros.bin": b"\x00" * (2 * ONE_MIB)}), "zip bomb guard"),
+            "bomb.tgz": (tar_bytes({"zeros.bin": b"\x00" * (2 * ONE_MIB)}, "w:gz"), "bomb guard"),
+            "device.tar": (special_tar(), "special file"),
+            "twins.zip": (zip_bytes({"Readme.txt": b"a\n", "README.TXT": b"b\n"}), "share one name"),
+        }
+        for name, (data, _) in cases.items():
+            self.put(name, data)
+        report = self.scan()
+        refused = {f.path: f.detail for f in report.findings if f.rule == "unscannable"}
+        self.assertEqual(sorted(refused), sorted(cases))
+        for name, (_, reason) in cases.items():
+            with self.subTest(name):
+                self.assertIn(reason, refused[name])
+                self.assertTrue(refused[name].startswith("nested archive not scanned: "), refused[name])
+        code, stdout, _ = run_main("--payload", self.root, "--no-default-denylist")
+        self.assertEqual(code, SCAN.EXIT_FINDINGS, stdout)
+        self.assertEqual(stdout.count("[unscannable]"), len(cases))
+
+    def test_member_count_and_unpacked_size_budgets_are_enforced(self):
+        self.put("many.zip", zip_bytes({f"f{i}.txt": b"fine\n" for i in range(5)}))
+        with mock.patch.object(SCAN, "MAX_ARCHIVE_MEMBERS", 3):
+            refused = [f for f in self.scan().findings if f.rule == "unscannable"]
+        self.assertEqual([f.path for f in refused], ["many.zip"])
+        self.assertIn("more than 3 archive members", refused[0].detail)
+        # The member budget is shared by every nesting level of one payload file.
+        (self.root / "many.zip").unlink()
+        self.put("outer.zip", zip_bytes({"a.txt": b"fine\n", "inner.zip": zip_bytes({"b.txt": b"x\n", "c.txt": b"y\n"})}))
+        with mock.patch.object(SCAN, "MAX_ARCHIVE_MEMBERS", 3):
+            refused = [f.path for f in self.scan().findings if f.rule == "unscannable"]
+        self.assertEqual(refused, [f"outer.zip{SEP}inner.zip"])
+        (self.root / "outer.zip").unlink()
+        self.put("big.zip", zip_bytes({"a.txt": b"a" * 600, "b.txt": b"b" * 600}))
+        with mock.patch.object(SCAN, "MAX_ARCHIVE_UNPACKED", 1000):
+            refused = [f for f in self.scan().findings if f.rule == "unscannable"]
+        self.assertEqual([f.path for f in refused], ["big.zip"])
+        self.assertIn("unpack to more than 1000 bytes", refused[0].detail)
+        with mock.patch.object(SCAN, "MAX_SCAN_BYTES", 500):
+            refused = [f for f in self.scan().findings if f.rule == "unscannable"]
+        self.assertEqual([f.path for f in refused], ["big.zip"])
+        self.assertIn("above the 500-byte limit", refused[0].detail)
+
+    def test_clean_nested_archives_pass_and_are_counted(self):
+        self.put("app.zip", zip_bytes({"lib/": None, "lib/a.txt": b"fine\n",
+                                       "inner.tar.gz": tar_bytes({"b.txt": b"ok\n"}, "w:gz")}))
+        (self.root / "data" / "cache").mkdir(parents=True)
+        proc = support.run_python(SCRIPT, "--no-default-denylist", "--payload", self.root, "--json",
+                                  env=support.clean_env())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        doc = json.loads(proc.stdout)
+        self.assertEqual((doc["files_scanned"], doc["dirs_scanned"], doc["archive_members"]), (1, 2, 4))
+        self.assertEqual(doc["findings"], [])
+        proc = support.run_python(SCRIPT, "--no-default-denylist", "--payload", self.root, env=support.clean_env())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("2 folder name(s), 4 archive member(s)", proc.stdout)
 
 
 class RepositoryCleanTests(unittest.TestCase):

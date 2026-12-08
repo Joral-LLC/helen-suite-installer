@@ -672,6 +672,27 @@ class OrgPackTests(unittest.TestCase):
                 self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
                 self.assertIn("local disk", report["error"]["message"])
 
+    def test_a_relative_path_is_made_absolute_before_the_network_check(self):
+        """A relative path typed while the current folder is a network share: abspath turns it into
+        a UNC path, and that is refused before anything on the way is opened."""
+        share = UNC_PREFIX + win("packserver", "share")
+        typed = win("packs", "org.zip")
+        seen: list[str] = []
+
+        def abspath(text):
+            seen.append(os.fspath(text))
+            return share + BS + os.fspath(text)
+
+        with mock.patch.object(WIZ.os.path, "abspath", side_effect=abspath), \
+                mock.patch.object(WIZ.os, "lstat", side_effect=AssertionError("a path was opened")) as lstat, \
+                mock.patch.object(WIZ, "_drive_is_remote", side_effect=AssertionError("drive asked")) as drive:
+            with self.assertRaises(WIZ.OrgPackError) as caught:
+                WIZ.check_local_pack_path(typed)
+        self.assertIn("relative path while the current folder is on a network share", str(caught.exception))
+        self.assertEqual(seen, [typed])
+        lstat.assert_not_called()
+        drive.assert_not_called()
+
     def test_mapped_network_drives_and_links_to_shares_are_refused(self):
         data = b"{}"
         path = self.pack_file("org.json", data)
@@ -1226,6 +1247,135 @@ class FailClosedTests(unittest.TestCase):
         else:
             self.assertEqual(config.stat().st_mode & 0o777, 0o600)
             self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+
+
+class OwnerOnlyWriteTests(unittest.TestCase):
+    """Temporary and backup files are locked to the current user before the first byte lands."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def assert_owner_only(self, path: Path) -> None:
+        if os.name == "nt":
+            sid = WIZ.current_user_sid()
+            self.assertTrue(sid.startswith("S-1-"), sid)
+            dacl = get_sddl_dacl(path)
+            match = re.fullmatch(r"D:P\(A;;FA;;;([^)]+)\)", dacl)
+            self.assertIsNotNone(match, dacl)
+            # SDDL shows a few well-known accounts by alias (SY for the system account).
+            self.assertIn(match.group(1), (sid, {"S-1-5-18": "SY"}.get(sid, sid)))
+        else:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_rules_are_set_while_the_file_is_still_empty(self):
+        existing = self.base / "seat.json"
+        existing.write_bytes(b'{"theme": "dark"}\n')
+        target = self.base / "fresh.json"
+        real = WIZ.restrict_to_owner
+        seen: list[tuple[str, int]] = []
+
+        def spy(path):
+            seen.append((Path(path).name, os.path.getsize(path)))
+            real(path)
+            self.assert_owner_only(Path(path))
+
+        with mock.patch.object(WIZ, "restrict_to_owner", side_effect=spy):
+            WIZ.atomic_write(target, b'{"token-free": true}\n')
+            backup = WIZ.write_backup(existing, existing.read_bytes(), "20260101T000000Z")
+        self.assertEqual(len(seen), 2, seen)
+        self.assertTrue(seen[0][0].startswith(".fresh.json.") and seen[0][0].endswith(".helen-tmp"), seen)
+        self.assertEqual(seen[1][0], backup.name)
+        self.assertEqual([size for _, size in seen], [0, 0])
+        self.assertEqual(target.read_bytes(), b'{"token-free": true}\n')
+        self.assert_owner_only(target)  # a new file keeps the owner-only rules
+        self.assertEqual(backup.read_bytes(), b'{"theme": "dark"}\n')
+
+    def test_a_file_that_cannot_be_restricted_is_never_written(self):
+        target = self.base / "fresh.json"
+        existing = self.base / "seat.json"
+        existing.write_bytes(b"{}\n")
+        refused = OSError(5, "Access is denied")
+        with mock.patch.object(WIZ, "restrict_to_owner", side_effect=refused):
+            with self.assertRaises(OSError):
+                WIZ.atomic_write(target, b"secret-free bytes\n")
+            with self.assertRaises(OSError):
+                WIZ.write_backup(existing, b"{}\n", "20260101T000000Z")
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["seat.json"])
+
+
+class OrgPackSwapRollbackTests(unittest.TestCase):
+    """Rolling back an Org Pack folder swap deletes only what the wizard wrote and says so when it cannot."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.final = self.base / "org-pack"
+        self.fill(self.final, {"skills/old.md": b"old\n"})
+        self.staging = self.base / ".staging-test"
+        self.fill(self.staging, {"skills/new.md": b"new\n"})
+        self.txn = WIZ.Transaction("20260101T000000Z")
+        self.txn.swap_in_dir(self.staging, self.final)
+
+    @staticmethod
+    def fill(folder: Path, files: dict[str, bytes]) -> None:
+        for rel, data in files.items():
+            path = folder.joinpath(*rel.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    @staticmethod
+    def contents(folder: Path) -> dict[str, bytes]:
+        return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    def old_copies(self) -> list[Path]:
+        return [p for p in self.base.iterdir() if p.name.startswith(".old-org-pack-")]
+
+    def test_rollback_restores_the_previous_copy(self):
+        self.assertEqual(self.contents(self.final), {"skills/new.md": b"new\n"})
+        self.assertEqual(self.txn.rollback(), [])
+        self.assertEqual(self.contents(self.final), {"skills/old.md": b"old\n"})
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), ["org-pack"])
+
+    def test_a_folder_edited_since_the_swap_is_left_and_reported(self):
+        for label, edit in (("added", lambda: self.fill(self.final, {"skills/mine.md": b"by hand\n"})),
+                            ("changed", lambda: self.fill(self.final, {"skills/new.md": b"edited\n"})),
+                            ("emptied", lambda: (self.final / "skills" / "new.md").unlink())):
+            with self.subTest(label):
+                self.setUp()
+                edit()
+                after_edit = self.contents(self.final)
+                problems = self.txn.rollback()
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("changed by another program", problems[0])
+                old = self.old_copies()
+                self.assertEqual(len(old), 1)
+                self.assertIn(str(old[0]), problems[0])
+                self.assertEqual(self.contents(old[0]), {"skills/old.md": b"old\n"})
+                self.assertEqual(self.contents(self.final), after_edit)
+
+    def test_a_folder_that_cannot_be_deleted_is_reported_not_ignored(self):
+        with mock.patch.object(WIZ.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):
+            problems = self.txn.rollback()
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn(f"could not remove {self.final} while rolling back (Permission denied)", problems[0])
+        old = self.old_copies()
+        self.assertEqual(len(old), 1)
+        self.assertIn(f"the previous copy is kept in {old[0]}", problems[0])
+        self.assertEqual(self.contents(old[0]), {"skills/old.md": b"old\n"})
+        self.assertEqual(self.contents(self.final), {"skills/new.md": b"new\n"})
+
+    def test_an_old_copy_that_cannot_be_deleted_after_commit_becomes_a_warning(self):
+        with mock.patch.object(WIZ.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):
+            self.txn.commit()
+        old = self.old_copies()
+        self.assertEqual(len(old), 1)
+        self.assertEqual(len(self.txn.warnings), 1)
+        self.assertIn(f"could not delete the previous copy {old[0]}", self.txn.warnings[0])
+        self.txn.commit()  # a second commit has nothing left to do
+        self.assertEqual(self.contents(self.final), {"skills/new.md": b"new\n"})
 
 
 # ---------------------------------------------------------------------------
