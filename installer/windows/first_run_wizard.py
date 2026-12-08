@@ -480,9 +480,17 @@ def read_org_pack_source(source: str, opener: Any = None) -> tuple[bytes, str, s
     if not text:
         raise OrgPackError("Org Pack source is empty")
     if "://" in text:
-        parts = urlsplit(text)
+        # Same contract as tools/validate_manifest.py for orgPack.sourceUrl: https only, a host
+        # name, no user name or password, a valid port. A local pack is a file path, never file://.
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+            raise OrgPackError("Org Pack URL must not contain spaces or control characters")
+        try:
+            parts = urlsplit(text)
+            _ = parts.port  # raises ValueError for a malformed port
+        except ValueError as exc:
+            raise OrgPackError("Org Pack URL is not a valid URL") from exc
         if parts.scheme.lower() != "https":
-            raise OrgPackError("Org Pack URL must use https://")
+            raise OrgPackError("Org Pack URL must use https:// (pass a local pack as a file path, not a file:// URL)")
         if "@" in parts.netloc or not parts.hostname:
             raise OrgPackError("Org Pack URL must name a host and must not contain a user name or password")
         data = _download(text, opener)

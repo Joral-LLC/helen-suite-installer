@@ -42,27 +42,32 @@
     {
       "id": "3d-engine",
       "name": "3D Render Client Adapter",
-      "defaultSelected": false
+      "defaultSelected": false,
+      "sha256": "REPLACE_IN_CI"
     },
     {
       "id": "2d-engine",
       "name": "2D Asset & Vector Adapter",
-      "defaultSelected": false
+      "defaultSelected": false,
+      "sha256": "REPLACE_IN_CI"
     },
     {
       "id": "cad-bridge",
       "name": "Parametric CAD MCP Bridge",
-      "defaultSelected": false
+      "defaultSelected": false,
+      "sha256": "REPLACE_IN_CI"
     },
     {
       "id": "expense-reporter",
       "name": "Expense Reporter Helper",
-      "defaultSelected": false
+      "defaultSelected": false,
+      "sha256": "REPLACE_IN_CI"
     },
     {
       "id": "task-driver",
       "name": "Task & Planning Companion",
-      "defaultSelected": false
+      "defaultSelected": false,
+      "sha256": "REPLACE_IN_CI"
     }
   ],
   "wave3Server": {

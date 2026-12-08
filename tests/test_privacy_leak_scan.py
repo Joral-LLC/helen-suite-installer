@@ -5,6 +5,8 @@ banned literal and the repository-wide clean scan covers it too.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -165,13 +167,14 @@ class HostAndAddressTests(unittest.TestCase):
 
 
 class IdentifierTests(unittest.TestCase):
-    UUID = "-".join(["1b4e28ba", "2fa1", "11d2", "883f", "0016d3cca427"])
+    # Clearly synthetic (1111..., 2222, 4333, 8444, 5555...); never a real record id.
+    UUID = "-".join(["11111111", "2222", "4333", "8444", "555555555555"])
 
     def test_uuid_forms(self):
         for text in (self.UUID, self.UUID.upper(), "{" + self.UUID + "}", "https://x.example/p/" + self.UUID):
             with self.subTest(text):
                 self.assertEqual(rules_of("a.txt", text), {"private-uuid"})
-        self.assertEqual(rules_of("a.md", "page-" + "3ec35c13f4f38157" + "96d9e1f77a90c2ba"), {"private-uuid"})
+        self.assertEqual(rules_of("a.md", "page-" + "1111111122224333" + "8444555555555555"), {"private-uuid"})
 
     def test_hashes_and_placeholders_are_clean(self):
         for text in ("-".join(["00000000", "0000", "0000", "0000", "000000000000"]),
@@ -238,6 +241,38 @@ class SecretTests(unittest.TestCase):
         for rel, text in cases:
             with self.subTest(text):
                 self.assertEqual(rules_of(rel, text), set())
+
+    def test_documented_placeholders_are_clean(self):
+        cases = [
+            ("a.env", "API_KEY=changeme"),
+            ("a.env", "CLIENT_SECRET=<your-client-secret>"),
+            ("a.env", "TOKEN=" + "x" * 16),
+            ("a.env", "PASSWORD=$HELEN_DB_PASSWORD"),
+            ("a.env", "API_KEY=%HELEN_API_KEY%"),
+            ("a.env", "API_KEY=${HELEN_API_KEY}"),
+            ("a.env", "SECRET=your_secret_here"),
+        ]
+        for rel, text in cases:
+            with self.subTest(text):
+                self.assertEqual(rules_of(rel, text), set())
+
+    def test_placeholder_words_do_not_hide_a_real_secret(self):
+        """A placeholder word next to real secret material is still a secret: only an exact
+        placeholder (vocabulary words, a reference, one repeated character) is let through."""
+        cases = [
+            ("a.env", "API_TOKEN=" + "test_" + "a8F3k2L9q0Z7x6C5v4B1"),
+            ("a.env", "SECRET_KEY=" + "changeme" + "A1b2C3d4E5f6G7h8"),
+            ("a.yml", "token: " + "your-token-" + "a8F3k2L9q0Z7x6C5"),
+            ("a.py", "password = '" + "dummy" + "Hunter" + "2024!'"),
+            ("a.py", 'password = "' + "Password" + "2024!" + '"'),
+            ("a.env", "API_TOKEN=" + "example" + "9f8e7d6c5b4a3f2e1d0c"),
+            ("a.env", "CLIENT_SECRET=" + "<your-" + "a8F3k2L9q0Z7x6C5>"),
+            ("a.env", "API_KEY=" + "REPLACE_ME_" + "a8F3k2L9q0Z7x6C5"),
+            ("a.txt", "https://bot:" + "example" + "Q7f2" * 4 + "@git.example.org/x"),
+        ]
+        for rel, text in cases:
+            with self.subTest(text):
+                self.assertIn("secret", rules_of(rel, text))
 
 
 class BannedShellTests(unittest.TestCase):
@@ -354,6 +389,28 @@ class EncodingAndBinaryTests(unittest.TestCase):
         findings = SCAN.scan_text("a.txt", line)
         self.assertEqual([f.column for f in findings], [8])
 
+    def test_utf16_segments_inside_text_prefixed_files(self):
+        """UTF-16 strings are found anywhere in a file: after an ASCII header, in big-endian
+        order, and far past the sniffed prefix of an otherwise plain text file."""
+        header = b"header line\n"
+        late = b"a" * (SCAN.BINARY_SNIFF_BYTES + 100) + b"\n"
+        cases = {
+            "little-endian after a text header": (header, self.LEAK.encode("utf-16-le"), len(header)),
+            "big-endian after a text header": (header, self.LEAK.encode("utf-16-be"), len(header)),
+            "little-endian after the sniffed prefix": (late, self.LEAK.encode("utf-16-le"), len(late)),
+            "big-endian after the sniffed prefix": (late, self.LEAK.encode("utf-16-be"), len(late)),
+            "big-endian in a binary file": (b"\x00\x01\x02\xff", self.LEAK.encode("utf-16-be"), 4),
+        }
+        for label, (prefix, wide, offset) in cases.items():
+            with self.subTest(label):
+                findings, _ = SCAN.scan_bytes("notes.txt", prefix + wide + b"\n", SCAN.ScanConfig())
+                self.assertEqual([(f.rule, f.offset) for f in findings], [("dev-drive-path", offset)])
+
+    def test_wide_strings_resolve_overlapping_runs(self):
+        data = b"\x00" + "abcdefgh".encode("utf-16-le") + b"\x00"
+        found = list(SCAN._wide_strings(data))
+        self.assertEqual([text for _, text in found], ["abcdefgh"])
+
 
 class DenylistTests(unittest.TestCase):
     def test_term_variants(self):
@@ -408,6 +465,43 @@ class DenylistTests(unittest.TestCase):
                 self.assertEqual((entries, sources), ([], 0))
             with self.assertRaises(SCAN.ConfigError):
                 SCAN.load_denylist([str(Path(tmp) / "missing.txt")], use_env=False, use_default=False)
+
+    def test_sources_read_the_given_environment_only(self):
+        with mock.patch.dict(os.environ, {SCAN.DENYLIST_ENV: TERM}, clear=False):
+            self.assertEqual(SCAN.load_denylist_sources(use_default=False, environ={}), [])
+            sources = SCAN.load_denylist_sources(use_default=False, environ={SCAN.DENYLIST_ENV: "word:zfl"})
+        self.assertEqual([(label, [e.kind for e in parsed]) for label, parsed in sources],
+                         [("environment", ["word"])])
+
+    def test_require_denylist_fails_closed_on_any_empty_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty-list.txt"
+            empty.write_text("", encoding="utf-8")
+            comments = Path(tmp) / "comments-list.txt"
+            comments.write_text("# only a comment\n\n", encoding="utf-8")
+            good = Path(tmp) / "good-list.txt"
+            good.write_text(TERM + "\n", encoding="utf-8")
+            cases = {
+                "no source at all": ([], {}, "no denylist source"),
+                "empty secret variable": ([], {SCAN.DENYLIST_ENV: ""}, "environment"),
+                "blank secret variable": ([], {SCAN.DENYLIST_ENV: "  \n# x\n"}, "environment"),
+                "file variable naming no file": ([], {SCAN.DENYLIST_FILE_ENV: os.pathsep}, "names no file"),
+                "empty file": ([str(empty)], {}, "file 1"),
+                "comment-only file beside a good one": ([str(good), str(comments)], {}, "file 2"),
+                "empty variable beside a good file": ([str(good)], {SCAN.DENYLIST_ENV: ""}, "environment"),
+            }
+            for label, (files, environ, fragment) in cases.items():
+                with self.subTest(label):
+                    sources = SCAN.load_denylist_sources(files, use_default=False, environ=environ)
+                    with self.assertRaises(SCAN.ConfigError) as caught:
+                        SCAN.require_active_sources(sources)
+                    message = str(caught.exception)
+                    self.assertIn(fragment, message)
+                    self.assertNotIn(tmp, message)
+            sources = SCAN.load_denylist_sources([str(good)], use_default=False,
+                                                 environ={SCAN.DENYLIST_ENV: "word:zfl"})
+            SCAN.require_active_sources(sources)
+            self.assertEqual([label for label, _ in sources], ["environment", "file 1"])
 
 
 class CliTests(unittest.TestCase):
@@ -466,6 +560,52 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("denylist entries: 2", proc.stdout)
 
+    def test_require_denylist_with_an_empty_secret_exits_one(self):
+        (self.root / "ok.txt").write_text("fine\n", encoding="utf-8")
+        proc = self.run_cli("--no-git", "--require-denylist", env=support.clean_env(**{SCAN.DENYLIST_ENV: ""}))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("environment", proc.stderr)
+        proc = self.run_cli("--no-git", env=support.clean_env(**{SCAN.DENYLIST_ENV: ""}))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)  # without the flag: structural rules only
+
+    def test_leaking_file_names_are_redacted_unless_show_matches(self):
+        folder = self.root / ("client-" + TERM)
+        folder.mkdir()
+        (folder / (TERM + "-notes.txt")).write_text("ip " + ".".join(["10", "1", "2", "3"]) + "\n", encoding="utf-8")
+        lists = tempfile.TemporaryDirectory()  # the denylist lives outside the scanned tree
+        self.addCleanup(lists.cleanup)
+        listed = Path(lists.name) / "list.txt"
+        listed.write_text(TERM + "\n", encoding="utf-8")
+        args = ("--no-git", "--denylist", str(listed))
+        text = self.run_cli(*args)
+        self.assertEqual(text.returncode, 2, text.stdout + text.stderr)
+        self.assertNotIn(TERM, text.stdout.lower())
+        self.assertIn("[redacted-1.1]/[redacted-1.2]", text.stdout)
+        self.assertIn("[private-ip]", text.stdout)
+        self.assertIn("[denylist]", text.stdout)
+        as_json = self.run_cli(*args, "--json")
+        self.assertEqual(as_json.returncode, 2, as_json.stdout + as_json.stderr)
+        self.assertNotIn(TERM, as_json.stdout.lower())
+        findings = json.loads(as_json.stdout)["findings"]
+        self.assertTrue(findings)
+        self.assertTrue(all(f["path"].startswith("[redacted-") and f.get("path_redacted") for f in findings))
+        shown = self.run_cli(*args, "--json", "--show-matches")
+        self.assertIn(TERM, shown.stdout.lower())
+        self.assertFalse(any(f.get("path_redacted") for f in json.loads(shown.stdout)["findings"]))
+
+    def test_path_display_names(self):
+        config = deny(TERM)
+        names = SCAN.path_display_names(["docs/" + TERM + "/a.txt", "ok/clean.txt", "x/" + TERM + "-b.md"], config)
+        self.assertEqual(names, {"docs/" + TERM + "/a.txt": "docs/[redacted-1.2]/a.txt",
+                                 "x/" + TERM + "-b.md": "x/[redacted-2.2]"})
+        home = "home/" + "alice" + "/notes.txt"  # a leak that only shows across segments
+        self.assertEqual(SCAN.path_display_names(["/" + home], SCAN.ScanConfig()), {"/" + home: "[redacted-1]"})
+
+    def test_empty_listing_is_an_error_not_a_clean_result(self):
+        proc = self.run_cli("--no-git")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("no files were scanned", proc.stderr)
+
     def test_list_rules_and_hash_term(self):
         listed = support.run_python(SCRIPT, "--list-rules")
         self.assertEqual(listed.returncode, 0)
@@ -497,6 +637,202 @@ class CliTests(unittest.TestCase):
         proc = self.run_cli("--json")
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertEqual({f["path"] for f in json.loads(proc.stdout)["findings"]}, {"untracked.txt"})
+
+
+def run_main(*argv: object) -> tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = SCAN.main([str(a) for a in argv])
+    return code, out.getvalue(), err.getvalue()
+
+
+class FailClosedWalkTests(unittest.TestCase):
+    """Nothing the walk cannot read is skipped quietly: it becomes an 'unscannable' finding."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "ok.txt").write_text("fine\n", encoding="utf-8")
+
+    def test_unlistable_folder_fails_closed(self):
+        real_walk = os.walk
+
+        def walk(top, onerror=None, followlinks=False):
+            for dirpath, dirnames, filenames in real_walk(top, followlinks=followlinks):
+                if "locked" in dirnames:
+                    dirnames.remove("locked")
+                    onerror(PermissionError(13, "Permission denied", os.path.join(dirpath, "locked")))
+                yield dirpath, dirnames, filenames
+
+        (self.root / "locked").mkdir()
+        (self.root / "locked" / "hidden.txt").write_text("x\n", encoding="utf-8")
+        with mock.patch.object(SCAN.os, "walk", walk):
+            report = SCAN.scan_tree(self.root, use_git=False)
+            code, stdout, _ = run_main("--root", self.root, "--no-git", "--no-default-denylist")
+        self.assertEqual([(f.path, f.rule) for f in report.findings], [("locked", "unscannable")])
+        self.assertIn("cannot list folder", report.findings[0].detail)
+        self.assertEqual(code, SCAN.EXIT_FINDINGS, stdout)
+        self.assertIn("[unscannable]", stdout)
+
+    def test_unreadable_file_fails_closed(self):
+        (self.root / "secret-store.bin").write_bytes(b"\x00" * 8)
+        real_read = Path.read_bytes
+
+        def read_bytes(path):
+            if path.name == "secret-store.bin":
+                raise PermissionError(13, "Permission denied")
+            return real_read(path)
+
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            report = SCAN.scan_tree(self.root, use_git=False)
+        self.assertEqual([(f.path, f.rule) for f in report.findings], [("secret-store.bin", "unscannable")])
+        self.assertIn("cannot read file", report.findings[0].detail)
+
+    def test_file_that_vanishes_after_listing_fails_closed(self):
+        with mock.patch.object(SCAN, "_walk_listing", lambda *a, **k: ["ok.txt", "gone.txt"]):
+            report = SCAN.scan_tree(self.root, use_git=False)
+        self.assertEqual([(f.path, f.rule) for f in report.findings], [("gone.txt", "unscannable")])
+
+    def test_unscannable_path_is_redacted_too(self):
+        name = TERM + "-ledger.bin"
+        (self.root / name).write_bytes(b"x" * 64)
+        (self.root / "list.txt").write_text(TERM + "\n", encoding="utf-8")
+        with mock.patch.object(SCAN, "MAX_SCAN_BYTES", 32):
+            code, stdout, _ = run_main("--root", self.root, "--no-git", "--no-default-denylist",
+                                       "--denylist", self.root / "list.txt")
+        self.assertEqual(code, SCAN.EXIT_FINDINGS)
+        self.assertIn("[unscannable]", stdout)
+        self.assertNotIn(TERM, stdout.lower())
+
+    def test_folder_link_is_scanned_as_text_and_never_followed(self):
+        with tempfile.TemporaryDirectory() as outside:
+            target = Path(outside) / "elsewhere"
+            target.mkdir()
+            (target / "leak.txt").write_text("ip " + ".".join(["10", "4", "4", "4"]) + "\n", encoding="utf-8")
+            link = self.root / "linked"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))
+            else:
+                os.symlink(target, link, target_is_directory=True)
+            try:
+                report = SCAN.scan_tree(self.root, use_git=False)
+            finally:
+                os.rmdir(link) if os.name == "nt" else os.unlink(link)
+        self.assertEqual(report.files_scanned, 2)
+        self.assertFalse([f for f in report.findings if f.path.startswith("linked/")])
+        self.assertNotIn("private-ip", {f.rule for f in report.findings})
+
+
+class StagedIndexTests(unittest.TestCase):
+    """--staged scans the blobs in the git index, which may differ from the work tree."""
+
+    def setUp(self):
+        self.assertTrue(support.git_available(), "git must be on PATH for the index tests")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-q")
+        self.git("config", "core.autocrlf", "false")
+
+    def git(self, *args: str) -> None:
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+    def cli(self, *args: str):
+        return support.run_python(SCRIPT, "--root", self.root, "--no-default-denylist", *args,
+                                  env=support.clean_env())
+
+    def leak(self, last: str) -> str:
+        return "ip " + ".".join(["10", "7", "7", last]) + "\n"
+
+    def test_index_blob_is_scanned_not_the_work_tree(self):
+        staged = self.root / "staged.txt"
+        staged.write_text(self.leak("1"), encoding="utf-8")
+        (self.root / "clean.txt").write_text("fine\n", encoding="utf-8")
+        self.git("add", "staged.txt", "clean.txt")
+        staged.write_text("fixed in the work tree only\n", encoding="utf-8")
+        proc = self.cli("--staged", "--json")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["source"], "index")
+        self.assertEqual(report["files_scanned"], 2)
+        self.assertEqual([(f["path"], f["rule"]) for f in report["findings"]], [("staged.txt", "private-ip")])
+        self.assertEqual(self.cli().returncode, 0)  # the work tree itself is clean
+
+    def test_work_tree_leak_that_is_not_staged_passes_staged(self):
+        clean = self.root / "clean.txt"
+        clean.write_text("fine\n", encoding="utf-8")
+        self.git("add", "clean.txt")
+        clean.write_text(self.leak("2"), encoding="utf-8")
+        self.assertEqual(self.cli("--staged").returncode, 0)
+        self.assertEqual(self.cli().returncode, 2)
+
+    def test_pathspecs_limit_the_index_scan(self):
+        (self.root / "a.txt").write_text(self.leak("3"), encoding="utf-8")
+        (self.root / "b.txt").write_text("fine\n", encoding="utf-8")
+        self.git("add", "a.txt", "b.txt")
+        self.assertEqual(self.cli("--staged", "b.txt").returncode, 0)
+        self.assertEqual(self.cli("--staged", "a.txt").returncode, 2)
+        self.assertEqual(self.cli("--git-index").returncode, 2)
+
+    def test_empty_index_and_bad_combinations_exit_one(self):
+        self.assertEqual(self.cli("--staged").returncode, 1)
+        (self.root / "b.txt").write_text("fine\n", encoding="utf-8")
+        self.git("add", "b.txt")
+        self.assertEqual(self.cli("--staged", "--no-git").returncode, 1)
+        self.assertEqual(self.cli("--staged", "missing-path.txt").returncode, 1)
+
+    def test_outside_a_git_work_tree_exits_one(self):
+        with tempfile.TemporaryDirectory() as plain:
+            (Path(plain) / "x.txt").write_text("fine\n", encoding="utf-8")
+            proc = support.run_python(SCRIPT, "--root", plain, "--staged", "--no-default-denylist",
+                                      env=support.clean_env(GIT_CEILING_DIRECTORIES=str(Path(plain).parent)))
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+
+class PayloadScanTests(unittest.TestCase):
+    """--payload DIR walks every file of an external build folder: no git, nothing skipped."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def cli(self, *args: object):
+        return support.run_python(SCRIPT, "--no-default-denylist", *args, env=support.clean_env())
+
+    def test_payload_scan_covers_folders_a_repository_walk_skips(self):
+        leak = "ip " + ".".join(["10", "6", "6", "6"]) + "\n"
+        for rel in (".git/config", "__pycache__/cache.txt", "bin/ok.txt"):
+            target = self.root.joinpath(*rel.split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(leak if rel != "bin/ok.txt" else "fine\n", encoding="utf-8")
+        proc = self.cli("--payload", self.root, "--json")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["source"], "payload")
+        self.assertEqual(report["files_scanned"], 3)
+        self.assertEqual({f["path"] for f in report["findings"]}, {".git/config", "__pycache__/cache.txt"})
+        walk = SCAN.scan_tree(self.root, use_git=False)
+        self.assertEqual(walk.files_scanned, 1)
+
+    def test_clean_payload_exits_zero(self):
+        (self.root / "app.dll").write_bytes(b"MZ\x00\x00" + "plain".encode("utf-16-le"))
+        proc = self.cli("--payload", self.root)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("clean", proc.stdout)
+
+    def test_payload_option_combinations_and_errors_exit_one(self):
+        (self.root / "x.txt").write_text("fine\n", encoding="utf-8")
+        for extra in (("--root", self.root), ("--staged",), ("--no-git",)):
+            with self.subTest(extra):
+                self.assertEqual(self.cli("--payload", self.root, *extra).returncode, 1)
+        self.assertEqual(self.cli("--payload", self.root / "x.txt").returncode, 1)
+        self.assertEqual(self.cli("--payload", self.root / "missing").returncode, 1)
+        empty = self.root / "empty"
+        empty.mkdir()
+        self.assertEqual(self.cli("--payload", empty).returncode, 1)
 
 
 class RepositoryCleanTests(unittest.TestCase):

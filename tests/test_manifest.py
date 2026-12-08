@@ -15,6 +15,7 @@ from pathlib import Path
 import support
 
 VALIDATOR = support.manifest_validator()
+WIZARD = support.wizard()
 SCRIPT = support.TOOLS_DIR / "validate_manifest.py"
 MANIFEST = support.REPO_ROOT / "manifest.json"
 EXAMPLE = support.REPO_ROOT / "manifest.example.json"
@@ -25,6 +26,13 @@ OTHER_DRIVE = "".join(["D", ":"])
 ENV_ROOT = "%LOCALAPPDATA%"
 CORE_IDS = ("desktop-launcher", "operating-layer", "mnemonic-vault", "gut-layer")
 MODULE_COUNT = 5
+# Every value CI pins at release time. manifest.example.json holds all of them as placeholders;
+# the tracked manifest.json may hold any subset (none once a release commit pins them).
+PLACEHOLDER_PATHS = frozenset(
+    {f"$.wave1Core.components[{i}].pinnedCommit" for i in range(len(CORE_IDS))}
+    | {"$.runtime.embeddedPython.version", "$.runtime.embeddedPython.sha256"}
+    | {f"$.wave2OptionalModules[{i}].sha256" for i in range(MODULE_COUNT)}
+)
 
 
 def load(path: Path) -> dict:
@@ -41,8 +49,8 @@ def fake_digest(label: str) -> str:
 
 
 def release_ready() -> dict:
-    """manifest.json with every placeholder replaced by a real-shaped value."""
-    data = load(MANIFEST)
+    """manifest.example.json with every placeholder replaced by a real-shaped value."""
+    data = load(EXAMPLE)
     for component in data["wave1Core"]["components"]:
         component["pinnedCommit"] = fake_commit(component["id"])
     data["runtime"]["embeddedPython"] = {"version": "3.14.2", "sha256": fake_digest("python")}
@@ -70,14 +78,17 @@ def drop_component(data: dict, component_id: str) -> dict:
 
 class ShippedManifestTests(unittest.TestCase):
     def test_repository_manifest_is_valid(self):
+        """Default mode only: a v* tag commit may pin real values, and the tag build injects the
+        rest from the release pins file, so the count of placeholders here is not fixed."""
         result = result_of(load(MANIFEST))
         self.assertEqual(result.issues, [])
-        self.assertEqual(len(result.placeholders), 4 + 2 + MODULE_COUNT)
+        self.assertLessEqual(set(result.placeholders), PLACEHOLDER_PATHS)
 
-    def test_example_manifest_is_valid(self):
+    def test_example_manifest_is_valid_and_holds_every_placeholder(self):
         result = result_of(load(EXAMPLE))
         self.assertEqual(result.issues, [])
-        self.assertEqual(len(result.placeholders), 4 + 2)
+        self.assertEqual(len(result.placeholders), 4 + 2 + MODULE_COUNT)
+        self.assertEqual(set(result.placeholders), PLACEHOLDER_PATHS)
 
     def test_manifest_follows_example_structure(self):
         manifest, example = load(MANIFEST), load(EXAMPLE)
@@ -94,16 +105,22 @@ class ShippedManifestTests(unittest.TestCase):
 
 class StrictReleaseTests(unittest.TestCase):
     def test_placeholders_are_rejected(self):
-        expected = {f"$.wave1Core.components[{i}].pinnedCommit" for i in range(len(CORE_IDS))}
-        expected |= {"$.runtime.embeddedPython.version", "$.runtime.embeddedPython.sha256"}
-        expected |= {f"$.wave2OptionalModules[{i}].sha256" for i in range(MODULE_COUNT)}
-        result = result_of(load(MANIFEST), strict=True)
-        self.assertEqual({issue.path for issue in result.issues}, expected)
+        result = result_of(load(EXAMPLE), strict=True)
+        self.assertEqual({issue.path for issue in result.issues}, set(PLACEHOLDER_PATHS))
         self.assertTrue(all("--strict-release" in issue.message for issue in result.issues))
         self.assertEqual(result.placeholders, [])
 
-    def test_example_fails_strict_release(self):
-        paths = issue_paths(load(EXAMPLE), strict=True)
+    def test_repository_manifest_strict_issues_are_only_placeholders(self):
+        """Whatever manifest.json still leaves to CI, strict mode names only pinnable values."""
+        result = result_of(load(MANIFEST), strict=True)
+        self.assertLessEqual({issue.path for issue in result.issues}, PLACEHOLDER_PATHS)
+        self.assertTrue(all("--strict-release" in issue.message for issue in result.issues))
+
+    def test_example_without_module_digests_fails_strict_release(self):
+        data = load(EXAMPLE)
+        for module in data["wave2OptionalModules"]:
+            del module["sha256"]
+        paths = issue_paths(data, strict=True)
         self.assertIn("$.wave1Core.components[2].pinnedCommit", paths)
         self.assertIn("$.runtime.embeddedPython.sha256", paths)
         for i in range(MODULE_COUNT):  # no digest at all for the module archives
@@ -338,8 +355,6 @@ class OrgPackTests(unittest.TestCase):
             {"sourceUrl": None, "sha256": None},
             {"sourceUrl": self.HTTPS, "sha256": digest},
             {"sourceUrl": "HTTPS://" + "packs.example.com:8443/p.zip", "sha256": digest},
-            {"sourceUrl": "file:///" + DRIVE + "/ProgramData/Helen/org-pack.zip", "sha256": digest},
-            {"sourceUrl": "file://" + "localhost/opt/helen/org-pack.zip", "sha256": digest},
             {"sourceUrl": None, "sha256": digest, "required": True},
         ]
         for values in cases:
@@ -355,11 +370,29 @@ class OrgPackTests(unittest.TestCase):
                     "https://", "", " " + self.HTTPS, "https://" + "packs.example.com:99999/x.zip"):
             with self.subTest(url):
                 self.assertEqual(issue_paths(self.org_pack(sourceUrl=url, sha256=digest)), {self.PATH + ".sourceUrl"})
-        for scheme in ("http", "ftp"):
+        for scheme in ("http", "ftp", "file"):
             with self.subTest(scheme=scheme):
                 data = self.org_pack(sourceUrl=scheme + "://" + "packs.example.com/org-pack.zip", sha256=digest)
                 self.assertEqual(messages_at(data, self.PATH + ".sourceUrl"),
-                                 [f"scheme {scheme!r} is not allowed; use an https:// URL or a local file:// URL"])
+                                 [f"scheme {scheme!r} is not allowed; use an https:// URL (a local Org Pack is "
+                                  "passed to the First-Run Wizard with --org-pack FILE instead)"])
+
+    def test_local_file_urls_are_rejected_like_the_wizard_does(self):
+        """The First-Run Wizard downloads https only, so the manifest may not name a file:// pack
+        (local drive, localhost or a UNC share) that the wizard would refuse at install time."""
+        digest = fake_digest("org-pack")
+        for url in ("file:///" + DRIVE + "/ProgramData/Helen/org-pack.zip",
+                    "file://" + "localhost/opt/helen/org-pack.zip",
+                    "FILE:///" + "opt/helen/org-pack.zip"):
+            with self.subTest(url):
+                data = self.org_pack(sourceUrl=url, sha256=digest)
+                self.assertEqual(issue_paths(data), {self.PATH + ".sourceUrl"})
+                with self.assertRaises(WIZARD.OrgPackError):
+                    WIZARD.read_org_pack_source(url, opener=self.no_download)
+
+    @staticmethod
+    def no_download(*_args, **_kwargs):
+        raise AssertionError("the wizard must refuse the URL before any download")
 
     def test_url_requires_a_real_digest(self):
         for digest in (None, "REPLACE_IN_CI", fake_digest("x")[:63], fake_digest("x").upper(), "0" * 64, 42):
@@ -536,10 +569,11 @@ class CliTests(unittest.TestCase):
                 proc = self.run_cli(*args)
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 self.assertIn("OK", proc.stdout)
-                self.assertIn("placeholder", proc.stdout)
+        proc = self.run_cli(EXAMPLE)
+        self.assertIn("placeholder", proc.stdout)
 
     def test_strict_release_exit_codes(self):
-        proc = self.run_cli("--strict-release", MANIFEST)
+        proc = self.run_cli("--strict-release", EXAMPLE)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("$.wave1Core.components[0].pinnedCommit", proc.stdout)
         self.assertIn("FAIL", proc.stdout)

@@ -7,36 +7,48 @@ Standard library only. Runs in isolated mode from anywhere:
     python -I -B installer/windows/build_release.py smoke-payload --dest build/input
     python -I -B installer/windows/build_release.py build --input build/input --out build/release
     python -I -B installer/windows/build_release.py build --input-archive payload.zip --input-sha256 HEX \
-        --out build/release --release --expect-version 1.2.3
+        --out build/release --release --expect-version 1.2.3 --pins-file release-pins.json --require-denylist
     python -I -B installer/windows/build_release.py checksums --dist build/release/dist
     python -I -B installer/windows/build_release.py verify --dist build/release/dist
 
-What "build" does, in order. Every check runs before the first byte is written:
+What "build" does, in order. It takes an exclusive lock next to --out (.<out name>.helen-build.lock),
+does all of its work in a private folder beside --out, and moves stage/, dist/ and the report into
+--out only after every check has passed. A refused or failed build leaves --out as it found it,
+and a second build aimed at the same --out is refused while the lock is held:
   1. Reads helen-suite.iss. Each "{#StageDir}\<folder>\*" entry in [Files] is a folder the payload
      must hold, installed to the same path under {app}. The module folders must match manifest.json
      wave2OptionalModules one for one, and every local source next to the .iss must exist.
-  2. Checks the payload (a folder, or a zip verified by SHA-256 before it is opened): every folder
-     the .iss installs is present and not empty, the launcher, runtime and MCP entry points exist,
-     nothing lies outside the layout, there are no links or junctions, every name can be stored
-     on Windows, and no file holds a private key. Transient files (__pycache__, *.pyc, editor and
-     OS litter) are left out. Secret-looking files (.env files, SSH and certificate key stores,
-     credential files) are left out and listed in the report.
-  3. Copies the payload to <out>/stage, the folder CI passes to ISCC as /DStageDir.
-  4. Writes <out>/dist/helen-module-<id>-<version>.zip for each Wave 2 module.
-  5. Writes <out>/dist/helen-server-<version>.tar.gz from server/ with the same exclusions, so
-     .env files, keys and transient files never reach the server bundle.
-  6. Writes <out>/dist/manifest.json: manifest.json with each module's archive SHA-256 filled in,
-     checked by tools/validate_manifest.py. --release applies the --strict-release rules (no
-     placeholder may remain) and refuses a smoke payload: one that holds SMOKE-PAYLOAD.txt, or
-     whose required files are empty or smoke-payload stand-ins. CI passes this file to ISCC as
-     /DManifestFile so the installed module manager can verify module archives.
-  7. Writes <out>/dist/SHA256SUMS.txt ("<sha256>  <name>" per artifact, sorted by name). Run
+     --pins-file (JSON, schema helen.installer.release-pins/1) supplies the authoritative embedded
+     Python version and SHA-256 and the 40-character commit of every Wave 1 component; they are
+     checked here and later written into dist/manifest.json.
+  2. Copies the payload (a folder, or a zip verified by SHA-256 before it is opened) into the
+     private stage, reading each source file once. Every later check reads the staged copy, so a
+     source file swapped during the build cannot reach the release. Transient files (__pycache__,
+     *.pyc, editor and OS litter) are left out. Secret-looking files (.env files, SSH and
+     certificate key stores, credential files) are left out and listed in the report.
+  3. Checks the staged payload: every folder the .iss installs is present and not empty, the
+     launcher, runtime and MCP entry points exist, nothing lies outside the layout, there are no
+     links or junctions, every name can be stored on Windows, and no file holds a private key.
+     --release also refuses a smoke payload (SMOKE-PAYLOAD.txt, or required files that are empty or
+     smoke-payload stand-ins) and requires every required .exe to be a real PE executable.
+  4. Stages server/ the same way. docker-compose.yml and install-helen-server.sh are required.
+  5. Runs tools/privacy_leak_scan.py over every staged byte (payload and server bundle, text and
+     binary, UTF-16 strings included) with the denylist from HELEN_LEAKSCAN_DENYLIST and
+     --denylist. Any finding refuses the build; --require-denylist refuses an empty denylist.
+  6. Writes dist/helen-module-<id>-<version>.zip for each Wave 2 module and
+     dist/helen-server-<version>.tar.gz, and checks each archive against the staged file and folder
+     counts and the module manager's own limits (installer/windows/module_manager.py).
+  7. Writes dist/manifest.json: manifest.json with the pins and each module's archive SHA-256
+     filled in, checked by tools/validate_manifest.py (--strict-release rules with --release, so
+     no placeholder may remain). CI passes it to ISCC as /DManifestFile.
+  8. Writes dist/SHA256SUMS.txt ("<sha256>  <name>" per artifact, sorted by name). Run
      "checksums" again after adding Helen-Suite-Setup.exe to the dist folder.
 
 "verify" checks SHA256SUMS.txt against the dist folder (every file listed, nothing missing or
 changed, sorted, LF endings) and, when dist/manifest.json is present, that every module archive and
 the server bundle exist, that each module digest in the manifest matches, and that the archives
-pass the same entry checks as the module manager.
+pass the same entry checks and limits as the module manager (the server bundle: one top folder,
+plain files and folders only, the required server files present).
 
 Determinism: entries are sorted, every timestamp is SOURCE_DATE_EPOCH (default 1980-01-01, the
 earliest time a zip can hold), owners are 0, permission bits are fixed (0644, 0755 for folders and
@@ -45,7 +57,7 @@ byte-identical artifacts.
 
 Exit codes (the same convention as the installer scripts and the tools/ checkers):
   0  success
-  2  refused: layout, safety, checksum or manifest check failed; nothing is left in --out
+  2  refused: layout, safety, privacy, checksum or manifest check failed; nothing is left in --out
   1  usage or I/O error
 """
 from __future__ import annotations
@@ -61,11 +73,14 @@ import os
 import re
 import shutil
 import stat
+import struct
 import sys
 import tarfile
+import tempfile
 import time
 import unicodedata
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
@@ -82,11 +97,22 @@ DEFAULT_ISS = REPO_ROOT / "installer" / "windows" / "helen-suite.iss"
 DEFAULT_MANIFEST = REPO_ROOT / "manifest.json"
 DEFAULT_SERVER_DIR = REPO_ROOT / "server"
 VALIDATOR_PATH = REPO_ROOT / "tools" / "validate_manifest.py"
+SCANNER_PATH = REPO_ROOT / "tools" / "privacy_leak_scan.py"
+MODULE_MANAGER_PATH = Path(__file__).resolve().parent / "module_manager.py"
 
 COMMANDS = ("layout", "smoke-payload", "build", "checksums", "verify")
 STAGE_DIRNAME = "stage"
 DIST_DIRNAME = "dist"
 INPUT_DIRNAME = "input"
+SERVER_STAGE_DIRNAME = "server"
+LOCK_SUFFIX = ".helen-build.lock"
+WORK_INFIX = ".helen-build-"
+PINS_SCHEMA = "helen.installer.release-pins/1"
+PINS_KEYS = ("schema", "version", "embeddedPython", "pinnedCommits")
+PINS_PYTHON_KEYS = ("version", "sha256")
+MAX_PINS_BYTES = 64 * 1024
+# The server bundle is useless without these two; build and verify both require them.
+SERVER_REQUIRED_FILES = ("docker-compose.yml", "install-helen-server.sh")
 REPORT_NAME = "build-report.json"
 SUMS_NAME = "SHA256SUMS.txt"
 MANIFEST_NAME = "manifest.json"
@@ -107,9 +133,32 @@ DIR_MODE = 0o755
 EXECUTABLE_SUFFIXES = (".sh",)
 
 CHUNK_BYTES = 1 << 20
+
+# A virus scanner or the search indexer briefly holds a freshly written archive or folder open, and
+# Windows then refuses a rename with one of these codes. Each rename retries them with a short,
+# growing pause, the same bounded policy as first_run_wizard.py and module_manager.py (the tests
+# check that the values stay equal). Any other error is raised at once, with no pause.
+TRANSIENT_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+RETRY_ATTEMPTS = 8
+RETRY_FIRST_DELAY = 0.01  # seconds; doubles after each refusal
+RETRY_MAX_DELAY = 0.25  # worst case about 0.8 s in total before the error is raised
+_ON_WINDOWS = os.name == "nt"
+_sleep = time.sleep
+
+# Limits for the whole input payload zip (runtime, launcher, UI and every module together). The
+# per-archive limits for module zips and the server bundle are the module manager's own
+# MAX_ARCHIVE_BYTES, MAX_UNPACKED_BYTES and MAX_ENTRIES, read from module_manager.py (module_limits)
+# so a release can never hold an archive the installed module manager would refuse.
 MAX_INPUT_ARCHIVE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_INPUT_UNPACKED_BYTES = 16 * 1024 * 1024 * 1024
 MAX_INPUT_ENTRIES = 200000
+
+# A required .exe in a --release payload must be a real Windows PE executable, not a stand-in.
+MIN_PE_BYTES = 1024
+PE_MACHINES = {0x014C: "x86", 0x8664: "x64", 0xAA64: "arm64"}
+PE_SUBSYSTEMS = {2: "windows-gui", 3: "windows-console"}
+_PE_EXECUTABLE_IMAGE = 0x0002
+_PE_DLL = 0x2000
 
 # Files the installed suite needs inside the payload beyond "the folder is not empty": the embedded
 # runtime (Run-First-Run-Wizard.cmd), the launcher (helen-suite.iss LauncherExe) and the three MCP
@@ -201,6 +250,22 @@ class TargetError(RefusedError):
 
 class SmokePayloadError(RefusedError):
     code = "smoke-payload"
+
+
+class PinsError(RefusedError):
+    code = "pins"
+
+
+class PrivacyLeakError(RefusedError):
+    code = "privacy-leak"
+
+
+class ExecutableError(RefusedError):
+    code = "executable"
+
+
+class LockedError(RefusedError):
+    code = "locked"
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +372,33 @@ def _rmtree(path: Path) -> None:
     shutil.rmtree(path, onexc=retry_writable)
 
 
+def is_transient_error(exc: BaseException) -> bool:
+    """True only for the brief Windows refusals another program's open handle causes."""
+    return (_ON_WINDOWS and isinstance(exc, PermissionError)
+            and getattr(exc, "winerror", None) in TRANSIENT_WINERRORS)
+
+
+def retry_transient(action: Callable[..., Any], *args: Any) -> Any:
+    """Run action(*args); retry with a short, growing pause while Windows reports a transient
+    refusal. Any other error, or the last refusal, is raised at once."""
+    delay = RETRY_FIRST_DELAY
+    attempt = 1
+    while True:
+        try:
+            return action(*args)
+        except PermissionError as exc:
+            if attempt >= RETRY_ATTEMPTS or not is_transient_error(exc):
+                raise
+        _sleep(delay)
+        attempt += 1
+        delay = min(delay * 2, RETRY_MAX_DELAY)
+
+
+def _replace(src: Path, dst: Path) -> None:
+    """os.replace with the transient Windows refusals retried."""
+    retry_transient(os.replace, src, dst)
+
+
 def _write_text(path: Path, text: str) -> None:
     with open(path, "x", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
@@ -316,21 +408,48 @@ def _write_text(path: Path, text: str) -> None:
 # Manifest (through tools/validate_manifest.py, so there is one schema)
 # ---------------------------------------------------------------------------
 
-_VALIDATOR: ModuleType | None = None
+_LOADED: dict[str, ModuleType] = {}
 
 
-def validator() -> ModuleType:
-    global _VALIDATOR
-    if _VALIDATOR is None:
-        name = "helen_build_release_validate_manifest"
-        spec = importlib.util.spec_from_file_location(name, VALIDATOR_PATH)
+def _load_tool(name: str, path: Path, what: str) -> ModuleType:
+    """Import a sibling tool by file path once, so every tool shares one rule set."""
+    if name not in _LOADED:
+        spec = importlib.util.spec_from_file_location(name, path)
         if spec is None or spec.loader is None:
-            raise IOFailure(f"cannot load the manifest validator {VALIDATOR_PATH}")
+            raise IOFailure(f"cannot load the {what} {path}")
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module  # dataclasses look their module up while the file runs
         spec.loader.exec_module(module)
-        _VALIDATOR = module
-    return _VALIDATOR
+        _LOADED[name] = module
+    return _LOADED[name]
+
+
+def validator() -> ModuleType:
+    return _load_tool("helen_build_release_validate_manifest", VALIDATOR_PATH, "manifest validator")
+
+
+def scanner() -> ModuleType:
+    return _load_tool("helen_build_release_privacy_leak_scan", SCANNER_PATH, "privacy leak scanner")
+
+
+def module_manager() -> ModuleType:
+    return _load_tool("helen_build_release_module_manager", MODULE_MANAGER_PATH, "module manager")
+
+
+@dataclass(frozen=True)
+class ArchiveLimits:
+    archive_bytes: int
+    unpacked_bytes: int
+    entries: int
+
+
+INPUT_LIMITS = ArchiveLimits(MAX_INPUT_ARCHIVE_BYTES, MAX_INPUT_UNPACKED_BYTES, MAX_INPUT_ENTRIES)
+
+
+def module_limits() -> ArchiveLimits:
+    """The installed module manager's limits; module zips and the server bundle must fit them."""
+    mm = module_manager()
+    return ArchiveLimits(mm.MAX_ARCHIVE_BYTES, mm.MAX_UNPACKED_BYTES, mm.MAX_ENTRIES)
 
 
 def _issues_text(issues: Sequence[Any], limit: int = 6) -> str:
@@ -372,6 +491,162 @@ def inject_digests(doc: Mapping[str, Any], digests: Mapping[str, str]) -> dict[s
 
 def manifest_bytes(doc: Mapping[str, Any]) -> bytes:
     return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Release pins (--pins-file): the authoritative values a v* tag build writes into dist/manifest.json
+# ---------------------------------------------------------------------------
+
+_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_EXACT_PYTHON_RE = re.compile(r"3\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)")
+
+
+@dataclass(frozen=True)
+class ReleasePins:
+    version: str
+    python_version: str
+    python_sha256: str
+    commits: dict[str, str]
+    sha256: str  # of the pins file itself, for the build report
+
+
+def _pins_keys(obj: Any, where: str, keys: Sequence[str]) -> dict[str, Any]:
+    if not isinstance(obj, dict):
+        raise PinsError(f"pins file: {where} must be a JSON object")
+    missing = [k for k in keys if k not in obj]
+    unknown = sorted(k for k in obj if k not in keys)
+    if missing or unknown:
+        raise PinsError(f"pins file: {where} needs exactly the keys {', '.join(keys)}"
+                        + (f"; missing {', '.join(missing)}" if missing else "")
+                        + (f"; unknown {', '.join(unknown)}" if unknown else ""))
+    return obj
+
+
+def load_pins(path: Path) -> ReleasePins:
+    """Read and check a pins file. Strict JSON (no duplicate keys, no NaN), no unknown keys, full
+    40-character commits, a real SHA-256 and an exact Python version."""
+    try:
+        size = path.stat().st_size
+        if size > MAX_PINS_BYTES:
+            raise PinsError(f"pins file is {size} bytes, above the {MAX_PINS_BYTES}-byte limit")
+        data = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise IOFailure(f"pins file not found: {path}") from exc
+    except OSError as exc:
+        raise IOFailure(f"cannot read pins file {path}: {exc.strerror or exc}") from exc
+    v = validator()
+    try:
+        doc = v.parse_manifest(data)
+    except v.ManifestFormatError as exc:
+        raise PinsError(f"pins file is not strict JSON: {exc}") from exc
+    doc = _pins_keys(doc, "the top level", PINS_KEYS)
+    if doc["schema"] != PINS_SCHEMA:
+        raise PinsError(f"pins file: schema must be {PINS_SCHEMA!r}")
+    if not isinstance(doc["version"], str) or not doc["version"]:
+        raise PinsError("pins file: version must be the release version string")
+    python = _pins_keys(doc["embeddedPython"], "embeddedPython", PINS_PYTHON_KEYS)
+    if not isinstance(python["version"], str) or not _EXACT_PYTHON_RE.fullmatch(python["version"]):
+        raise PinsError("pins file: embeddedPython.version must be an exact Python 3 version such as 3.14.2")
+    try:
+        python_sha = check_digest(python["sha256"], "pins file embeddedPython.sha256")
+    except ChecksumError as exc:
+        raise PinsError(str(exc)) from exc
+    commits = doc["pinnedCommits"]
+    if not isinstance(commits, dict) or not commits:
+        raise PinsError("pins file: pinnedCommits must map each Wave 1 component id to its commit")
+    for component_id, sha in commits.items():
+        if not isinstance(sha, str) or not _COMMIT_SHA_RE.fullmatch(sha) or len(set(sha)) == 1:
+            raise PinsError(f"pins file: pinnedCommits[{component_id!r}] must be a full 40-character lower-case "
+                            "commit SHA")
+    return ReleasePins(doc["version"], python["version"], python_sha, dict(commits),
+                       hashlib.sha256(data).hexdigest())
+
+
+def apply_pins(doc: Mapping[str, Any], pins: ReleasePins) -> dict[str, Any]:
+    """Copy of the manifest with the pins written in. A value the manifest already pins must agree
+    with the pins file; a placeholder is replaced."""
+    v = validator()
+    new = copy.deepcopy(dict(doc))
+    if pins.version != new["version"]:
+        raise PinsError(f"pins file is for release {pins.version!r}, but manifest.json is {new['version']!r}")
+    components = new["wave1Core"]["components"]
+    ids = [item["id"] for item in components]
+    missing = [i for i in ids if i not in pins.commits]
+    extra = sorted(set(pins.commits) - set(ids))
+    if missing or extra:
+        raise PinsError("pins file pinnedCommits must list every Wave 1 component and nothing else"
+                        + (f"; missing {', '.join(missing)}" if missing else "")
+                        + (f"; not in manifest.json {', '.join(extra)}" if extra else ""))
+    for item in components:
+        pinned, current = pins.commits[item["id"]], item["pinnedCommit"]
+        if current != v.COMMIT_PLACEHOLDER and not pinned.startswith(current):
+            raise PinsError(f"manifest.json pins {item['id']!r} to commit {current}, but the pins file says "
+                            f"{pinned}; refused")
+        item["pinnedCommit"] = pinned
+    python = new["runtime"]["embeddedPython"]
+    current_version = python["version"]
+    if current_version.endswith(".x"):
+        if not pins.python_version.startswith(current_version[:-1]):
+            raise PinsError(f"pins file embedded Python {pins.python_version} is outside manifest.json "
+                            f"{current_version}; refused")
+    elif current_version != pins.python_version:
+        raise PinsError(f"manifest.json embeds Python {current_version}, but the pins file says "
+                        f"{pins.python_version}; refused")
+    if python["sha256"] != v.DIGEST_PLACEHOLDER and not hmac.compare_digest(python["sha256"], pins.python_sha256):
+        raise PinsError("manifest.json embeddedPython.sha256 differs from the pins file; refused")
+    python["version"], python["sha256"] = pins.python_version, pins.python_sha256
+    return new
+
+
+# ---------------------------------------------------------------------------
+# Windows PE executables (--release)
+# ---------------------------------------------------------------------------
+
+def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
+    """Refuse anything but a Windows PE executable image with at least one section of real data:
+    DOS 'MZ' header, 'PE\\0\\0' signature, a known machine, the executable-image flag without the
+    DLL flag, a PE32 or PE32+ optional header with the GUI or console subsystem."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as handle:
+            dos = handle.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                raise ExecutableError(f"{label} is not a Windows executable (no MZ header)")
+            pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+            if pe_offset < 64 or pe_offset + 24 > size:
+                raise ExecutableError(f"{label} has no PE header inside the file")
+            handle.seek(pe_offset)
+            header = handle.read(24)
+            if header[:4] != b"PE\0\0":
+                raise ExecutableError(f"{label} has an MZ header but no PE signature (a stub, not a program)")
+            machine, sections, _, _, _, optional_size, flags = struct.unpack_from("<HHIIIHH", header, 4)
+            optional = handle.read(optional_size)
+            section_table = handle.read(40 * sections)
+    except OSError as exc:
+        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+    if machine not in PE_MACHINES:
+        raise ExecutableError(f"{label} targets an unknown machine type 0x{machine:04x}")
+    if not flags & _PE_EXECUTABLE_IMAGE or flags & _PE_DLL:
+        raise ExecutableError(f"{label} is not an executable image (a DLL or an object file)")
+    if len(optional) != optional_size or optional_size < 70:
+        raise ExecutableError(f"{label} has a truncated optional header")
+    magic = struct.unpack_from("<H", optional, 0)[0]
+    if magic not in (0x10B, 0x20B):
+        raise ExecutableError(f"{label} optional header is neither PE32 nor PE32+")
+    subsystem = struct.unpack_from("<H", optional, 68)[0]
+    if subsystem not in PE_SUBSYSTEMS:
+        raise ExecutableError(f"{label} is not a Windows GUI or console program (subsystem {subsystem})")
+    if sections < 1 or len(section_table) != 40 * sections:
+        raise ExecutableError(f"{label} has no complete section table")
+    has_data = False
+    for index in range(sections):
+        raw_size, raw_pointer = struct.unpack_from("<II", section_table, 40 * index + 16)
+        if raw_size and raw_pointer + raw_size > size:
+            raise ExecutableError(f"{label} section {index} runs past the end of the file")
+        has_data = has_data or raw_size > 0
+    if not has_data or size < MIN_PE_BYTES:
+        raise ExecutableError(f"{label} is a stub ({size} bytes, no section data); a release needs the real program")
+    return {"machine": PE_MACHINES[machine], "subsystem": PE_SUBSYSTEMS[subsystem], "bytes": size}
 
 
 # ---------------------------------------------------------------------------
@@ -700,10 +975,23 @@ def write_tarball(dest: Path, prefix: str, files: Sequence[FileEntry], dirs: Seq
                     raise IOFailure(f"{entry.path} changed while the release was being built")
 
 
-def check_zip(path: Path, label: str) -> tuple[int, int]:
-    """Refuse an archive the module manager would refuse. Returns (files, unpacked bytes)."""
+def check_zip(path: Path, label: str, limits: ArchiveLimits | None = None) -> tuple[int, int]:
+    """Refuse an archive the module manager would refuse. Returns (files, unpacked bytes).
+    limits defaults to the module manager's own (module_limits)."""
     try:
-        archive = zipfile.ZipFile(path)
+        with open(path, "rb") as handle:
+            return check_zip_stream(handle, os.fstat(handle.fileno()).st_size, label, limits)
+    except OSError as exc:
+        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+
+
+def check_zip_stream(handle: Any, size: int, label: str, limits: ArchiveLimits | None = None) -> tuple[int, int]:
+    """check_zip on an open binary handle of size bytes."""
+    limits = limits or module_limits()
+    if size > limits.archive_bytes:
+        raise UnsafeInputError(f"{label} is larger than {limits.archive_bytes} bytes; refused")
+    try:
+        archive = zipfile.ZipFile(handle)
     except (zipfile.BadZipFile, ValueError, EOFError) as exc:
         raise UnsafeInputError(f"{label} is not a valid zip file ({exc})") from exc
     except OSError as exc:
@@ -714,8 +1002,8 @@ def check_zip(path: Path, label: str) -> tuple[int, int]:
     total = 0
     with archive:
         infos = archive.infolist()
-        if len(infos) > MAX_INPUT_ENTRIES:
-            raise UnsafeInputError(f"{label} has more than {MAX_INPUT_ENTRIES} entries; refused")
+        if len(infos) > limits.entries:
+            raise UnsafeInputError(f"{label} has more than {limits.entries} entries; refused")
         for info in infos:
             rel = check_relpath(info.filename, label)
             if stat.S_ISLNK(info.external_attr >> 16):
@@ -733,8 +1021,8 @@ def check_zip(path: Path, label: str) -> tuple[int, int]:
             else:
                 files.add(key)
                 total += info.file_size
-                if total > MAX_INPUT_UNPACKED_BYTES:
-                    raise UnsafeInputError(f"{label} unpacks to more than {MAX_INPUT_UNPACKED_BYTES} bytes; refused")
+                if total > limits.unpacked_bytes:
+                    raise UnsafeInputError(f"{label} unpacks to more than {limits.unpacked_bytes} bytes; refused")
     if files & parents:
         raise UnsafeInputError(f"{label} uses one name for both a file and a folder; refused")
     if not files:
@@ -742,25 +1030,69 @@ def check_zip(path: Path, label: str) -> tuple[int, int]:
     return len(files), total
 
 
-def check_tarball(path: Path, prefix: str, label: str) -> int:
-    """Every member is a file or folder under prefix/ with a safe name. Returns the file count."""
-    count = 0
+@dataclass(frozen=True)
+class TarballStats:
+    files: int
+    dirs: int  # folders below the top folder
+    bytes: int
+
+
+def check_tarball(path: Path, prefix: str, label: str, limits: ArchiveLimits | None = None) -> TarballStats:
+    """The first member is the top folder prefix/ (a folder, exactly once); every other member is
+    a plain file or folder under it with a safe, unique name; SERVER_REQUIRED_FILES are plain
+    files; the module manager's entry and size limits hold."""
+    limits = limits or module_limits()
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+    if size > limits.archive_bytes:
+        raise UnsafeInputError(f"{label} is larger than {limits.archive_bytes} bytes; refused")
+    files: set[str] = set()
+    seen: set[str] = set()
+    dirs = total = entries = 0
+    root_seen = False
     try:
         with tarfile.open(path, "r:gz") as tar:
             for member in tar:
+                entries += 1
+                if entries > limits.entries:
+                    raise UnsafeInputError(f"{label} has more than {limits.entries} entries; refused")
                 if member.name.rstrip("/") == prefix:
+                    if root_seen or entries != 1:
+                        raise UnsafeInputError(f"{label}: the top folder {prefix}/ must be the first member, once")
+                    if not member.isdir():
+                        raise UnsafeInputError(f"{label}: the top member {prefix!r} is not a folder")
+                    root_seen = True
                     continue
+                if not root_seen:
+                    raise UnsafeInputError(f"{label}: the first member must be the top folder {prefix}/")
                 if not member.name.startswith(prefix + "/"):
                     raise UnsafeInputError(f"{label}: member {member.name!r} is outside {prefix}/")
-                check_relpath(member.name[len(prefix) + 1:], label)
+                rel = check_relpath(member.name[len(prefix) + 1:], label)
                 if not (member.isreg() or member.isdir()):
                     raise UnsafeInputError(f"{label}: member {member.name!r} is not a plain file or folder")
-                count += int(member.isreg())
-    except (tarfile.TarError, EOFError, gzip.BadGzipFile) as exc:
+                key = unicodedata.normalize("NFC", rel).casefold()
+                if key in seen:
+                    raise UnsafeInputError(f"{label}: duplicate member {member.name!r}")
+                seen.add(key)
+                if member.isdir():
+                    dirs += 1
+                    continue
+                files.add(rel)
+                total += member.size
+                if total > limits.unpacked_bytes:
+                    raise UnsafeInputError(f"{label} unpacks to more than {limits.unpacked_bytes} bytes; refused")
+    except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
         raise UnsafeInputError(f"{label} is not a valid .tar.gz ({exc})") from exc
     except OSError as exc:
         raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
-    return count
+    if not root_seen:
+        raise UnsafeInputError(f"{label} has no top folder {prefix}/")
+    missing = [name for name in SERVER_REQUIRED_FILES if name not in files]
+    if missing:
+        raise UnsafeInputError(f"{label} is missing the required server file(s) {', '.join(missing)}")
+    return TarballStats(len(files), dirs, total)
 
 
 def extract_input_archive(archive: Path, expected: str, dest: Path) -> None:
@@ -774,14 +1106,36 @@ def extract_input_archive(archive: Path, expected: str, dest: Path) -> None:
         raise IOFailure(f"cannot read input archive {archive}: {exc.strerror or exc}") from exc
     if size > MAX_INPUT_ARCHIVE_BYTES:
         raise UnsafeInputError(f"input archive is larger than {MAX_INPUT_ARCHIVE_BYTES} bytes; refused")
-    actual = sha256_file(archive)
-    if not hmac.compare_digest(actual, expected):
-        raise ChecksumError(f"input archive SHA-256 mismatch (expected {expected}, got {actual}); refused before "
-                            "unpacking")
-    check_zip(archive, "input archive")
+    # Single-stage copy: the zip is read once, into a private copy beside dest, and hashed while it
+    # is copied. Only the private copy is checked and unpacked, so the bytes that were verified are
+    # the bytes that are unpacked even if the file at the input path is replaced meanwhile.
+    private = dest.parent / (dest.name + ".zip")
+    digest = hashlib.sha256()
+    copied = 0
+    with open(archive, "rb") as src, open(private, "xb") as dst:
+        while chunk := src.read(CHUNK_BYTES):
+            copied += len(chunk)
+            if copied > MAX_INPUT_ARCHIVE_BYTES:
+                raise UnsafeInputError(f"input archive is larger than {MAX_INPUT_ARCHIVE_BYTES} bytes; refused")
+            digest.update(chunk)
+            dst.write(chunk)
+    actual = digest.hexdigest()
+    try:
+        if not hmac.compare_digest(actual, expected):
+            raise ChecksumError(f"input archive SHA-256 mismatch (expected {expected}, got {actual}); refused before "
+                                "unpacking")
+        with open(private, "rb") as handle:
+            check_zip_stream(handle, copied, "input archive", INPUT_LIMITS)
+            handle.seek(0)
+            _unpack_zip_stream(handle, dest)
+    finally:
+        private.unlink()
+
+
+def _unpack_zip_stream(handle: Any, dest: Path) -> None:
     dest.mkdir()
     root = dest.resolve()
-    with zipfile.ZipFile(archive) as zf:
+    with zipfile.ZipFile(handle) as zf:
         for info in zf.infolist():
             rel = check_relpath(info.filename, "input archive")
             target = dest.joinpath(*rel.split("/"))
@@ -830,7 +1184,7 @@ def write_checksums(dist: Path) -> tuple[Path, int]:
     try:
         with open(tmp, "w", encoding="ascii", newline="\n") as handle:
             handle.writelines(lines)
-        os.replace(tmp, target)
+        _replace(tmp, target)
     finally:
         if os.path.lexists(tmp):
             os.unlink(tmp)
@@ -874,6 +1228,7 @@ def verify_dist(dist: Path) -> dict[str, Any]:
         if not hmac.compare_digest(sha256_file(present[name]), listed[name]):
             problems.append(f"{name} does not match its SHA-256 in {SUMS_NAME}")
     modules: list[dict[str, Any]] = []
+    stats: TarballStats | None = None
     manifest_path = dist / MANIFEST_NAME
     if manifest_path.name in present and not problems:
         doc = read_manifest(manifest_path)
@@ -891,11 +1246,12 @@ def verify_dist(dist: Path) -> dict[str, Any]:
         if server not in present:
             problems.append(f"{server} (the Wave 3 server bundle) is missing")
         else:
-            check_tarball(present[server], SERVER_PREFIX.format(version=release), server)
+            stats = check_tarball(present[server], SERVER_PREFIX.format(version=release), server)
     if problems:
         raise ChecksumError("; ".join(problems))
+    server_report = None if stats is None else {"files": stats.files, "dirs": stats.dirs, "bytes": stats.bytes}
     return {"tool": TOOL, "version": VERSION, "ok": True, "action": "verify", "distDir": str(dist),
-            "entries": len(listed), "modules": modules, "warnings": [], "error": None}
+            "entries": len(listed), "modules": modules, "server": server_report, "warnings": [], "error": None}
 
 
 # ---------------------------------------------------------------------------
@@ -917,6 +1273,10 @@ class Options:
     epoch: int = DEFAULT_SOURCE_DATE_EPOCH
     expect_version: str | None = None
     release: bool = False
+    pins_file: Path | None = None
+    denylist: tuple[str, ...] = ()
+    require_denylist: bool = False
+    environ: Mapping[str, str] = field(default_factory=dict)  # source of HELEN_LEAKSCAN_DENYLIST
 
 
 def _base_report(action: str) -> dict[str, Any]:
@@ -983,20 +1343,78 @@ def run_smoke_payload(opts: Options) -> dict[str, Any]:
     return report
 
 
-def _cleanup_out(out: Path, existed: bool) -> str | None:
-    """Remove what this run put in --out (it was empty or missing when the run started)."""
+def _acquire_lock(out: Path) -> Path:
+    """Exclusive build lock beside --out. Created with O_EXCL, so a second build aimed at the same
+    --out is refused instead of writing into, or rolling back, the first one's output."""
+    lock = out.parent / f".{out.name}{LOCK_SUFFIX}"
     try:
-        if existed:
-            for child in out.iterdir():
-                if child.is_dir() and not _is_link(child):
-                    _rmtree(child)
-                else:
-                    child.unlink()
-        elif os.path.lexists(out):
-            _rmtree(out)
-    except OSError as exc:
-        return f"could not clean {out}: {exc.strerror or exc}"
-    return None
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError as exc:
+        raise LockedError(f"another build holds the lock {lock} for --out {out}; if no build is running, delete "
+                          "that lock file") from exc
+    with os.fdopen(fd, "w", encoding="ascii", newline="\n") as handle:
+        handle.write(f"{os.getpid()}\n")
+    return lock
+
+
+def _publish(work: Path, out: Path, names: Sequence[str]) -> None:
+    """Move the finished stage/, dist/ and report from the private work folder into --out. --out is
+    checked again under the lock; a failure part-way moves everything back. Each move, and each
+    move back, rides out the brief refusals a virus scanner or indexer causes (retry_transient)."""
+    existed = _empty_target(out, "--out")
+    if not existed:
+        out.mkdir()
+    moved: list[str] = []
+    try:
+        for name in names:
+            _replace(work / name, out / name)
+            moved.append(name)
+    except BaseException:
+        for name in reversed(moved):
+            try:
+                _replace(out / name, work / name)
+            except OSError:
+                pass
+        if not existed:
+            try:
+                out.rmdir()
+            except OSError:
+                pass
+        raise
+
+
+def _privacy_config(opts: Options) -> Any:
+    sc = scanner()
+    try:
+        sources = sc.load_denylist_sources(list(opts.denylist), use_env=True, use_default=False,
+                                           environ=opts.environ)
+        if opts.require_denylist:
+            sc.require_active_sources(sources)
+    except sc.ConfigError as exc:
+        raise PrivacyLeakError(f"privacy leak scan cannot start: {exc}") from exc
+    return sc.ScanConfig(tuple(entry for _, parsed in sources for entry in parsed))
+
+
+def privacy_scan(parts: Sequence[tuple[str, Path]], config: Any) -> dict[str, Any]:
+    """Run the public leak scanner over every byte of each staged folder (no skipped folders, text
+    and binary, UTF-16 strings included). Any finding refuses the build; the message shows rule
+    ids and redacted paths only, never the matched text."""
+    sc = scanner()
+    findings: list[tuple[str, Any]] = []
+    files = binary = 0
+    for label, folder in parts:
+        report = sc.scan_tree(folder, config=config, payload=True)
+        files += report.files_scanned
+        binary += report.binary_files
+        findings.extend((label, finding) for finding in report.findings)
+    if findings:
+        shown = sc.path_display_names([f.path for _, f in findings], config)
+        listed = [f"{label}/{f.render(False, shown.get(f.path))}" for label, f in findings[:8]]
+        more = f" (and {len(findings) - 8} more)" if len(findings) > 8 else ""
+        raise PrivacyLeakError(f"privacy leak scan of the staged release found {len(findings)} finding(s); run "
+                               "tools/privacy_leak_scan.py --payload on the payload with --show-matches on a private "
+                               "machine to see them: " + "; ".join(listed) + more)
+    return {"files": files, "binaryFiles": binary, "denylistEntries": len(config.denylist)}
 
 
 def run_build(opts: Options) -> dict[str, Any]:
@@ -1011,93 +1429,154 @@ def run_build(opts: Options) -> dict[str, Any]:
     if opts.expect_version is not None and opts.expect_version != release:
         raise ManifestError(f"manifest.json version {release!r} does not match the expected release "
                             f"{opts.expect_version!r} (from the version tag); refused")
+    pins = load_pins(opts.pins_file) if opts.pins_file is not None else None
+    if pins is not None:
+        doc = apply_pins(doc, pins)
+    privacy = _privacy_config(opts)
     out = opts.out.absolute()
+    if not out.name:
+        raise UsageError(f"--out {out} must name a folder, not a drive or share root")
     server_dir = opts.server_dir.absolute()
     sources = [server_dir] + ([opts.input_dir.absolute()] if opts.input_dir is not None else [])
     for source in sources:
         if _within(out, source) or _within(source, out):
             raise UsageError(f"--out {out} must not be inside, or contain, the source folder {source}")
-    existed = _empty_target(out, "--out")
-    warnings: list[str] = []
+    if _is_link(out.parent):
+        raise TargetError(f"the folder that holds --out ({out.parent}) is a link or junction; refused")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lock = _acquire_lock(out)
+    work: Path | None = None
     try:
-        out.mkdir(parents=True, exist_ok=True)
-        if opts.input_archive is not None:
-            payload_root = out / INPUT_DIRNAME
-            extract_input_archive(opts.input_archive.absolute(), opts.input_sha256 or "", payload_root)
-            payload_kind = "archive"
-        else:
-            payload_root = opts.input_dir.absolute()
-            payload_kind = "folder"
-        tree, smoke = check_payload(payload_root, layout)
-        if opts.release and smoke:
-            raise SmokePayloadError(f"the payload holds {SMOKE_MARKER}: a smoke-test payload is never released")
-        if opts.release:
-            standins = smoke_standins(tree, layout)
-            if standins:
-                raise SmokePayloadError("required payload files are empty or smoke-test stand-ins, so this payload "
-                                        f"is never released: {', '.join(standins)}")
-        if smoke:
-            payload_kind = "smoke"
-            warnings.append("smoke-test payload: the installer and archives are for pipeline tests only")
-        server_tree = collect_tree(server_dir, "server bundle")
-        if not server_tree.files:
-            raise LayoutError(f"server bundle folder {server_dir} holds no files")
-        if not any(e.rel == "docker-compose.yml" for e in server_tree.files):
-            warnings.append("server/docker-compose.yml is not present yet; the server bundle holds documentation only")
-
-        stage = out / STAGE_DIRNAME
-        copy_tree(tree, stage)
-        staged = collect_tree(stage, "stage")
-        dist = out / DIST_DIRNAME
-        dist.mkdir()
-        digests: dict[str, str] = {}
-        modules: list[dict[str, Any]] = []
-        for module_id in layout.module_ids:
-            files, dirs = staged.under(f"modules/{module_id}")
-            name = MODULE_ARCHIVE.format(id=module_id, version=release)
-            path = dist / name
-            write_zip(path, files, dirs, opts.epoch)
-            count, total = check_zip(path, name)
-            digests[module_id] = sha256_file(path)
-            modules.append({"id": module_id, "archive": name, "sha256": digests[module_id], "files": count,
-                            "bytes": total})
-
-        server_name = SERVER_ARCHIVE.format(version=release)
-        server_path = dist / server_name
-        write_tarball(server_path, SERVER_PREFIX.format(version=release), server_tree.files, server_tree.dirs,
-                      opts.epoch)
-        server_count = check_tarball(server_path, SERVER_PREFIX.format(version=release), server_name)
-
-        release_doc = inject_digests(doc, digests)
-        v = validator()
-        result = v.validate(release_doc, strict_release=opts.release)
-        if result.issues:
-            mode = "--strict-release" if opts.release else "default"
-            raise ManifestError(f"release manifest fails {mode} validation: {_issues_text(result.issues)}")
-        manifest_path = dist / MANIFEST_NAME
-        with open(manifest_path, "xb") as handle:
-            handle.write(manifest_bytes(release_doc))
-        sums_path, entries = write_checksums(dist)
-    except BaseException:
-        problem = _cleanup_out(out, existed)
+        _empty_target(out, "--out")
+        work = Path(tempfile.mkdtemp(prefix=f".{out.name}{WORK_INFIX}", dir=out.parent))
+        report = _build_in(work, out, opts, doc, layout, pins, privacy, server_dir)
+        _publish(work, out, (STAGE_DIRNAME, DIST_DIRNAME, REPORT_NAME))
+    finally:
+        problem = None
+        if work is not None and os.path.lexists(work):
+            try:
+                _rmtree(work)
+            except OSError as exc:
+                problem = f"could not remove the work folder {work}: {exc.strerror or exc}"
+        try:
+            lock.unlink()
+        except OSError as exc:
+            problem = f"could not remove the build lock {lock}: {exc.strerror or exc}"
         if problem:
             print(f"{TOOL}: warning: {problem}", file=sys.stderr)
-        raise
+    return report
 
+
+def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout: Layout,
+              pins: ReleasePins | None, privacy: Any, server_dir: Path) -> dict[str, Any]:
+    """Every build step, inside the private work folder. Returns the report (paths name --out)."""
+    release = doc["version"]
+    warnings: list[str] = []
+    if opts.input_archive is not None:
+        payload_root = work / INPUT_DIRNAME
+        extract_input_archive(opts.input_archive.absolute(), opts.input_sha256 or "", payload_root)
+        payload_kind = "archive"
+    else:
+        payload_root = opts.input_dir.absolute()
+        payload_kind = "folder"
+
+    # One read of the payload into the private stage; every check below reads the staged copy.
+    source_tree = collect_tree(payload_root, "payload")
+    smoke = any(e.rel == SMOKE_MARKER for e in source_tree.files)
+    source_tree.files = [e for e in source_tree.files if e.rel != SMOKE_MARKER]
+    stage = work / STAGE_DIRNAME
+    copy_tree(source_tree, stage)
+    if payload_kind == "archive":
+        _rmtree(payload_root)
+    tree, _ = check_payload(stage, layout)
+    executables: dict[str, Any] = {}
+    if opts.release and smoke:
+        raise SmokePayloadError(f"the payload holds {SMOKE_MARKER}: a smoke-test payload is never released")
+    if opts.release:
+        standins = smoke_standins(tree, layout)
+        if standins:
+            raise SmokePayloadError("required payload files are empty or smoke-test stand-ins, so this payload "
+                                    f"is never released: {', '.join(standins)}")
+        for rel in layout.required_files:
+            if rel.lower().endswith(".exe"):
+                executables[rel] = check_pe_executable(stage.joinpath(*rel.split("/")), f"payload file {rel}")
+    if smoke:
+        payload_kind = "smoke"
+        warnings.append("smoke-test payload: the installer and archives are for pipeline tests only")
+
+    server_source = collect_tree(server_dir, "server bundle")
+    server_stage = work / SERVER_STAGE_DIRNAME
+    copy_tree(server_source, server_stage)
+    server_tree = collect_tree(server_stage, "server bundle")
+    present = {e.rel for e in server_tree.files}
+    missing = [name for name in SERVER_REQUIRED_FILES if name not in present]
+    if missing:
+        raise LayoutError(f"server bundle folder {server_dir} is missing {', '.join(missing)}; the Wave 3 bundle "
+                          "needs both")
+
+    scanned = privacy_scan([("payload", stage), ("server", server_stage)], privacy)
+
+    dist = work / DIST_DIRNAME
+    dist.mkdir()
+    limits = module_limits()
+    digests: dict[str, str] = {}
+    modules: list[dict[str, Any]] = []
+    for module_id in layout.module_ids:
+        files, dirs = tree.under(f"modules/{module_id}")
+        name = MODULE_ARCHIVE.format(id=module_id, version=release)
+        path = dist / name
+        write_zip(path, files, dirs, opts.epoch)
+        count, total = check_zip(path, name, limits)
+        if count != len(files) or total != sum(f.size for f in files):
+            raise UnsafeInputError(f"{name} holds {count} file(s) and {total} bytes, but the stage holds "
+                                   f"{len(files)} file(s); refused")
+        digests[module_id] = sha256_file(path)
+        modules.append({"id": module_id, "archive": name, "sha256": digests[module_id], "files": count,
+                        "bytes": total})
+
+    server_name = SERVER_ARCHIVE.format(version=release)
+    server_path = dist / server_name
+    prefix = SERVER_PREFIX.format(version=release)
+    write_tarball(server_path, prefix, server_tree.files, server_tree.dirs, opts.epoch)
+    stats = check_tarball(server_path, prefix, server_name, limits)
+    if (stats.files, stats.dirs, stats.bytes) != (len(server_tree.files), len(server_tree.dirs), server_tree.bytes):
+        raise UnsafeInputError(f"{server_name} holds {stats.files} file(s) and {stats.dirs} folder(s), but the "
+                               f"staged server bundle holds {len(server_tree.files)} and {len(server_tree.dirs)}")
+
+    release_doc = inject_digests(doc, digests)
+    v = validator()
+    result = v.validate(release_doc, strict_release=opts.release)
+    if result.issues:
+        mode = "--strict-release" if opts.release else "default"
+        hint = "; pass --pins-file with the release pins" if opts.release and pins is None else ""
+        raise ManifestError(f"release manifest fails {mode} validation: {_issues_text(result.issues)}{hint}")
+    manifest_data = manifest_bytes(release_doc)
+    manifest_findings, _ = scanner().scan_bytes(f"{DIST_DIRNAME}/{MANIFEST_NAME}", manifest_data, privacy)
+    if manifest_findings:
+        raise PrivacyLeakError(f"privacy leak scan of dist/{MANIFEST_NAME} found {len(manifest_findings)} "
+                               "finding(s); refused")
+    with open(dist / MANIFEST_NAME, "xb") as handle:
+        handle.write(manifest_data)
+    _, entries = write_checksums(dist)
+
+    final_dist = out / DIST_DIRNAME
     report = _base_report("build")
     report.update(
         releaseVersion=release, release=opts.release, payload=payload_kind, sourceDateEpoch=opts.epoch,
-        stageDir=str(stage), distDir=str(dist),
-        stage={"files": len(tree.files), "bytes": tree.bytes, "excluded": tree.excluded},
+        stageDir=str(out / STAGE_DIRNAME), distDir=str(final_dist),
+        stage={"files": len(tree.files), "bytes": tree.bytes, "excluded": source_tree.excluded},
+        executables=executables,
         modules=modules,
-        server={"archive": server_name, "sha256": sha256_file(server_path), "files": server_count,
-                "bytes": server_tree.bytes, "excluded": server_tree.excluded},
-        manifest={"path": str(manifest_path), "sha256": sha256_file(manifest_path),
-                  "placeholders": list(result.placeholders)},
-        checksums={"path": str(sums_path), "entries": entries},
+        server={"archive": server_name, "sha256": sha256_file(server_path), "files": stats.files,
+                "bytes": server_tree.bytes, "excluded": server_source.excluded},
+        privacyScan=scanned,
+        manifest={"path": str(final_dist / MANIFEST_NAME), "sha256": hashlib.sha256(manifest_data).hexdigest(),
+                  "placeholders": list(result.placeholders),
+                  "pins": None if pins is None else {"sha256": pins.sha256}},
+        checksums={"path": str(final_dist / SUMS_NAME), "entries": entries},
         warnings=warnings,
     )
-    with open(out / REPORT_NAME, "x", encoding="utf-8", newline="\n") as handle:
+    with open(work / REPORT_NAME, "x", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     return report
 
@@ -1155,7 +1634,15 @@ def render_text(report: dict[str, Any]) -> str:
         for module in report["modules"]:
             lines.append(f"  module   {module['archive']}  {module['sha256']}")
         lines.append(f"  server   {report['server']['archive']}  {report['server']['sha256']}")
+        for rel, info in report.get("executables", {}).items():
+            lines.append(f"  program  {rel} (PE {info['machine']}, {info['subsystem']})")
+        scan = report.get("privacyScan") or {}
+        if scan:
+            lines.append(f"  privacy  {scan['files']} staged file(s) scanned, no findings "
+                         f"({scan['denylistEntries']} denylist rule(s))")
         lines.append(f"  manifest {report['manifest']['path']}")
+        if report["manifest"].get("pins"):
+            lines.append(f"  pins     sha256 {report['manifest']['pins']['sha256']}")
         lines.append(f"  sums     {report['checksums']['path']} ({report['checksums']['entries']} entries)")
         excluded = report["stage"]["excluded"] + report["server"]["excluded"]
         for item in excluded:
@@ -1203,7 +1690,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Timestamp for every archive entry (default: SOURCE_DATE_EPOCH or 1980-01-01).")
     parser.add_argument("--expect-version", metavar="X.Y.Z", help="build: refuse unless manifest.json has this version.")
     parser.add_argument("--release", action="store_true",
-                        help="build: release gate (strict manifest rules, smoke payload refused).")
+                        help="build: release gate (strict manifest rules, smoke payload refused, PE check).")
+    parser.add_argument("--pins-file", type=Path, metavar="JSON",
+                        help=f"build: release pins ({PINS_SCHEMA}) with the embedded Python SHA-256 and the "
+                             "pinned commits, written into dist/manifest.json.")
+    parser.add_argument("--denylist", action="append", metavar="FILE",
+                        help="build: extra privacy denylist file for the staged-payload scan (repeatable). "
+                             "HELEN_LEAKSCAN_DENYLIST and HELEN_LEAKSCAN_DENYLIST_FILE are read too.")
+    parser.add_argument("--require-denylist", action="store_true",
+                        help="build: refuse unless every denylist source supplies at least one rule.")
     parser.add_argument("--json", action="store_true", help="Print a JSON report on stdout.")
     parser.add_argument("--version", action="version", version=f"{TOOL} {VERSION}")
     return parser
@@ -1227,12 +1722,12 @@ def _check_command_options(args: argparse.Namespace) -> None:
         "layout": set(),
         "smoke-payload": {"dest"},
         "build": {"input_dir", "input_archive", "input_sha256", "out", "source_date_epoch", "expect_version",
-                  "release"},
+                  "release", "pins_file", "denylist", "require_denylist"},
         "checksums": {"dist"},
         "verify": {"dist"},
     }[args.command]
     for name in ("input_dir", "input_archive", "input_sha256", "out", "dest", "dist", "source_date_epoch",
-                 "expect_version", "release"):
+                 "expect_version", "release", "pins_file", "denylist", "require_denylist"):
         if getattr(args, name) not in (None, False) and name not in allowed:
             raise UsageError(f"{args.command} does not take --{name.replace('_', '-').replace('input-dir', 'input')}")
     if args.command == "smoke-payload" and args.dest is None:
@@ -1253,7 +1748,9 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
                        input_sha256=args.input_sha256, dest=args.dest, dist=args.dist,
                        epoch=(_epoch(args.source_date_epoch, environ) if args.command == "build"
                               else DEFAULT_SOURCE_DATE_EPOCH),
-                       expect_version=args.expect_version, release=args.release)
+                       expect_version=args.expect_version, release=args.release, pins_file=args.pins_file,
+                       denylist=tuple(args.denylist or ()), require_denylist=args.require_denylist,
+                       environ=dict(environ))
         report = run(opts)
     except BuildError as exc:
         report = failure_report(args.command, exc)

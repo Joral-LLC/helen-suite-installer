@@ -5,10 +5,19 @@ Standard library only. Run it in isolated mode from anywhere:
 
     python -I -B tools/privacy_leak_scan.py                 # scan this repository
     python -I -B tools/privacy_leak_scan.py --root DIR      # scan another tree
+    python -I -B tools/privacy_leak_scan.py --staged        # scan the git index (what the next commit holds)
+    python -I -B tools/privacy_leak_scan.py --payload DIR   # scan every file under DIR (release payloads)
     python -I -B tools/privacy_leak_scan.py --self-test     # adversarial self-test
 
 Every tracked file and every untracked file that git does not ignore is scanned, and so is each
-file path. Outside a git work tree the scanner walks the directory instead.
+file path. Outside a git work tree the scanner walks the directory instead. ``--staged`` (alias
+``--git-index``) reads every blob recorded in the git index instead of the work-tree bytes.
+``--payload`` walks a folder with no git and no skipped folder names, for build outputs and
+extracted release payloads.
+
+The scan fails closed: a folder or file that cannot be read, a non-regular file, a file above the
+size limit and a scan that finds no files at all are errors, never a silent skip. Strings are also
+pulled out of UTF-16LE and UTF-16BE segments embedded anywhere in a file, including text files.
 
 Rules (``--list-rules`` prints them):
   denylist           private organisation terms supplied from OUTSIDE the repository
@@ -36,8 +45,16 @@ the ``HELEN_LEAKSCAN_DENYLIST`` variable (one entry per line, for CI secrets), t
 ``HELEN_LEAKSCAN_DENYLIST_FILE`` variable (path list), or the per-user default file. Entry forms:
 ``term`` (case-insensitive, separator-insensitive), ``word:term`` (whole words only),
 ``re:pattern`` and ``sha256:<hex>`` (hash of the term lower-cased with non-alphanumerics removed;
-``--hash-term`` prints one). Matches are redacted in the output by default so public CI logs never
-repeat a leak; pass ``--show-matches`` on a private machine to see them.
+``--hash-term`` prints one). ``--require-denylist`` fails unless every supplied source (the
+variables above, each file, the default file) yields at least one rule, so an empty CI secret is
+an error. Matches are redacted in the output by default so public CI logs never repeat a leak, and
+so are the parts of a reported file path that leak; pass ``--show-matches`` on a private machine
+to see them.
+
+Credential placeholders are recognised only in documented forms: an environment or template
+reference (``$NAME``, ``%NAME%``), a run of one repeated character, or a value made only of
+placeholder words such as ``REPLACE_IN_CI`` or ``<your-api-key>``. A real value that merely
+contains such a word is still reported.
 
 Exit codes: 0 clean, 2 findings, 1 usage, configuration or runtime error.
 """
@@ -51,22 +68,26 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Iterator, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 
 TOOL = "privacy-leak-scan"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 EXIT_CLEAN = 0
 EXIT_ERROR = 1
 EXIT_FINDINGS = 2
 
 MAX_SCAN_BYTES = 16 * 1024 * 1024
 BINARY_SNIFF_BYTES = 8192
+MIN_STRING_RUN = 6
 DECODE_ROUNDS = 4
+# Folders a repository walk leaves out. A --payload walk leaves out nothing.
+WALK_SKIP_DIRS = frozenset({".git", "__pycache__"})
 DENYLIST_ENV = "HELEN_LEAKSCAN_DENYLIST"
 DENYLIST_FILE_ENV = "HELEN_LEAKSCAN_DENYLIST_FILE"
 DEFAULT_DENYLIST_NAME = "leakscan-denylist.txt"
@@ -126,20 +147,25 @@ class Finding:
         digest.update(self.match.encode("utf-8", "surrogatepass"))
         return digest.hexdigest()[:12]
 
-    def location(self) -> str:
+    def location(self, path: str | None = None) -> str:
+        shown = self.path if path is None else path
         if self.offset is not None:
-            return f"{self.path}:@{self.offset}"
-        return f"{self.path}:{self.line}:{self.column}"
+            return f"{shown}:@{self.offset}"
+        return f"{shown}:{self.line}:{self.column}"
 
-    def render(self, show_match: bool) -> str:
-        text = f"{self.location()}: [{self.rule}] {self.detail} (match {self.fingerprint}, {len(self.match)} chars)"
+    def render(self, show_match: bool, path: str | None = None) -> str:
+        """One report line. ``path`` replaces the file path (a redacted form) when given."""
+        text = (f"{self.location(path)}: [{self.rule}] {self.detail} "
+                f"(match {self.fingerprint}, {len(self.match)} chars)")
         if show_match:
             text += f" -> {self.match!r}"
         return text
 
-    def as_dict(self, show_match: bool) -> dict:
-        data = {"path": self.path, "line": self.line, "column": self.column, "rule": self.rule,
-                "detail": self.detail, "fingerprint": self.fingerprint, "length": len(self.match)}
+    def as_dict(self, show_match: bool, path: str | None = None) -> dict:
+        data = {"path": self.path if path is None else path, "line": self.line, "column": self.column,
+                "rule": self.rule, "detail": self.detail, "fingerprint": self.fingerprint, "length": len(self.match)}
+        if path is not None and path != self.path:
+            data["path_redacted"] = True
         if self.offset is not None:
             data["offset"] = self.offset
         if show_match:
@@ -169,6 +195,7 @@ class ScanReport:
     files_scanned: int = 0
     binary_files: int = 0
     findings: list[Finding] = field(default_factory=list)
+    source: str = "worktree"  # worktree | walk | index | payload
 
 
 # ---------------------------------------------------------------------------
@@ -406,9 +433,24 @@ _CRED_ASSIGN_RE = re.compile(
     r"\s*(?::=|=>|:|=)\s*(?P<q>[\"']?)(?P<value>[^\s\"'`,;#(){}\[\]]{8,})(?P=q)"
 )
 _PASSWORD_KEY_RE = re.compile(_PASSWORD_KEYS + r"$", re.IGNORECASE)
-_PLACEHOLDER_WORDS = ("example", "changeme", "change_me", "change-me", "replace", "placeholder", "dummy", "sample",
-                      "fake", "test", "redacted", "xxxx", "****", "your", "none", "null", "secret_here",
-                      "password", "passwd", "token")
+# A credential value counts as a placeholder only when it is a reference to something else
+# ($NAME, ${NAME}, %NAME%), one repeated character (********, xxxxxxxx), or made only of the
+# words below with at least one signal word (REPLACE_IN_CI, <your-api-key>, changeme). A value
+# with any other word or any digit, such as test_a8F3k2L9 or Password2024, is not a placeholder.
+_PLACEHOLDER_REFERENCE_RE = re.compile(
+    r"\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^{}]*\}|\$\{\{[^{}]*\}\}|%[A-Za-z_][A-Za-z0-9_]*%"
+)
+_PLACEHOLDER_SIGNAL_WORDS = frozenset({
+    "example", "changeme", "change", "replace", "replaceme", "placeholder", "dummy", "sample", "fake", "redacted",
+    "your", "here", "todo", "tbd", "none", "null", "nil", "secret", "password", "passwd", "passphrase", "pwd",
+    "token", "key", "apikey", "set", "insert", "enter", "fill",
+})
+_PLACEHOLDER_FILLER_WORDS = frozenset({
+    "in", "ci", "with", "me", "the", "a", "an", "my", "this", "to", "be", "by", "at", "of", "for", "goes", "put",
+    "value", "api", "access", "auth", "client", "private", "bearer", "commit", "sha", "digest", "user", "username",
+    "name", "id", "test", "it", "env", "var", "variable", "from", "later",
+})
+_PLACEHOLDER_TOKEN_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
 
 _PS_TOKEN_RE = re.compile(
     r"p[o]wer[s]hell|\bp[w]sh\b|\.p[s](?:1xml|1|m1|d1|c1|sc|rc)\b|\bInvoke-Expressio[n]\b"
@@ -453,10 +495,21 @@ def _shannon_entropy(value: str) -> float:
 
 
 def _is_placeholder_secret(value: str) -> bool:
-    low = value.lower()
-    if low[:1] in ("$", "%", "{", "<", "@", "*"):
+    """True only for the documented placeholder forms; see _PLACEHOLDER_REFERENCE_RE."""
+    if not value:
         return True
-    return any(word in low for word in _PLACEHOLDER_WORDS)
+    if _PLACEHOLDER_REFERENCE_RE.fullmatch(value) or len(set(value)) == 1:
+        return True
+    tokens = [t.lower() for t in _PLACEHOLDER_TOKEN_RE.findall(value)]
+    if not tokens or any(t.isdigit() for t in tokens):
+        return False
+    words = [t for t in tokens if not set(t) <= {"x"}]  # XXXX-XXXX masks count as filler
+    if any(w not in _PLACEHOLDER_SIGNAL_WORDS and w not in _PLACEHOLDER_FILLER_WORDS for w in words):
+        return False
+    letters = sum(len(t) for t in tokens)
+    if letters < sum(ch.isalnum() for ch in value):
+        return False  # some letter or digit fell outside the word tokens
+    return any(w in _PLACEHOLDER_SIGNAL_WORDS for w in words) or len(words) < len(tokens)
 
 
 # ---------------------------------------------------------------------------
@@ -761,39 +814,56 @@ def _workflow_findings(rel: str, text: str) -> list[Finding]:
 # File handling
 # ---------------------------------------------------------------------------
 
-_ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{6,}")
-_UTF16_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){6,}")
+_ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{%d,}" % MIN_STRING_RUN)
+_UTF16LE_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00){%d,}" % MIN_STRING_RUN)
+_UTF16BE_RUN_RE = re.compile(rb"(?:\x00[\x20-\x7e]){%d,}" % MIN_STRING_RUN)
 
 
-def _decode_text(data: bytes) -> str | None:
-    """Return text, or None when the bytes look binary."""
+def _decode_text(data: bytes) -> tuple[str | None, bool]:
+    """Return (text, wide). text is None when the bytes look binary; wide is True when the whole
+    file was decoded as UTF-16 or UTF-32, so its wide strings are already in the text."""
     if data.startswith(codecs.BOM_UTF8):
-        return data[len(codecs.BOM_UTF8):].decode("utf-8", errors="replace")
+        return data[len(codecs.BOM_UTF8):].decode("utf-8", errors="replace"), False
     if data.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
-        return data.decode("utf-32", errors="replace")
+        return data.decode("utf-32", errors="replace"), True
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return data.decode("utf-16", errors="replace")
+        return data.decode("utf-16", errors="replace"), True
     sample = data[:BINARY_SNIFF_BYTES]
     if b"\x00" in sample:
         odd = sample[1::2]
         even = sample[0::2]
         if len(sample) >= 8 and odd.count(0) >= 0.95 * len(odd) and even.count(0) == 0:
-            return data.decode("utf-16-le", errors="replace")
-        return None
-    return data.decode("utf-8", errors="replace")
+            return data.decode("utf-16-le", errors="replace"), True
+        return None, False
+    return data.decode("utf-8", errors="replace"), False
+
+
+def _wide_strings(data: bytes) -> Iterator[tuple[int, str]]:
+    """UTF-16LE and UTF-16BE runs anywhere in the bytes. ASCII text read as 16-bit units matches
+    both byte orders one byte apart, so of two overlapping runs only the longer one is kept."""
+    if b"\x00" not in data:
+        return
+    runs = [(m.start(), m.end(), "utf-16-le") for m in _UTF16LE_RUN_RE.finditer(data)]
+    runs += [(m.start(), m.end(), "utf-16-be") for m in _UTF16BE_RUN_RE.finditer(data)]
+    runs.sort(key=lambda r: (-(r[1] - r[0]), r[0], r[2]))
+    kept: list[tuple[int, int, str]] = []
+    for start, end, codec in runs:
+        if all(end <= k_start or start >= k_end for k_start, k_end, _ in kept):
+            kept.append((start, end, codec))
+    for start, end, codec in sorted(kept):
+        yield start, data[start:end].decode(codec)
 
 
 def _binary_strings(data: bytes) -> Iterator[tuple[int, str]]:
     for m in _ASCII_RUN_RE.finditer(data):
         yield m.start(), m.group(0).decode("ascii")
-    for m in _UTF16_RUN_RE.finditer(data):
-        yield m.start(), m.group(0).decode("utf-16-le")
+    yield from _wide_strings(data)
 
 
 def scan_bytes(rel: str, data: bytes, config: ScanConfig) -> tuple[list[Finding], bool]:
     """Scan one file's bytes. Returns (findings, is_binary)."""
     findings = scan_path_name(rel, config)
-    text = _decode_text(data)
+    text, wide = _decode_text(data)
     if text is None:
         if not config.text_only:
             for offset, chunk in _binary_strings(data):
@@ -802,6 +872,12 @@ def scan_bytes(rel: str, data: bytes, config: ScanConfig) -> tuple[list[Finding]
     for lineno, line in enumerate(re.split(r"\r\n|\r|\n", text), 1):
         findings.extend(_scan_line(rel, lineno, line, config))
     findings.extend(_workflow_findings(rel, text))
+    if not wide:
+        # A text file can still carry UTF-16 segments (a text header in front of a wide-string
+        # blob, or NUL bytes after the sniffed prefix). Their characters are NUL-separated in the
+        # decoded lines, so they are scanned again as wide strings.
+        for offset, chunk in _wide_strings(data):
+            findings.extend(_scan_line(rel, 0, chunk, config, offset=offset))
     return findings, False
 
 
@@ -825,66 +901,231 @@ def _git_listing(root: Path) -> list[str] | None:
     return sorted({n for n in names if n})
 
 
-def _walk_listing(base: Path, root: Path) -> list[str]:
+def _is_link(path: Path | str) -> bool:
+    """Symbolic link or Windows junction: scanned as its target text, never followed."""
+    isjunction = getattr(os.path, "isjunction", None)
+    return os.path.islink(path) or bool(isjunction and isjunction(path))
+
+
+def _os_reason(exc: OSError) -> str:
+    """The reason only (never the path, which the report already shows in redacted form)."""
+    return exc.strerror or type(exc).__name__
+
+
+def _rel_to(full: Path, root: Path) -> str:
+    try:
+        return full.relative_to(root).as_posix()
+    except ValueError:
+        return full.as_posix()
+
+
+def _walk_listing(base: Path, root: Path, problems: list[tuple[str, str]],
+                  skip_dirs: frozenset[str] = WALK_SKIP_DIRS) -> list[str]:
+    """Files under base, relative to root. Links and junctions to folders are listed as entries
+    (their target text is scanned) and never followed. A folder that cannot be listed is recorded
+    in problems so the scan fails closed instead of skipping it."""
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__"))
-        for name in sorted(filenames):
+
+    def on_error(exc: OSError) -> None:
+        where = Path(exc.filename) if exc.filename else base
+        problems.append((_rel_to(where, root), f"cannot list folder: {_os_reason(exc)}"))
+
+    for dirpath, dirnames, filenames in os.walk(base, onerror=on_error, followlinks=False):
+        keep: list[str] = []
+        for name in sorted(dirnames):
             full = Path(dirpath) / name
-            try:
-                found.append(full.relative_to(root).as_posix())
-            except ValueError:
-                found.append(full.as_posix())
+            if _is_link(full):
+                found.append(_rel_to(full, root))
+            elif name not in skip_dirs:
+                keep.append(name)
+        dirnames[:] = keep
+        for name in sorted(filenames):
+            found.append(_rel_to(Path(dirpath) / name, root))
     return found
 
 
-def _resolve_targets(root: Path, paths: Sequence[str], use_git: bool) -> list[str]:
+def _resolve_targets(root: Path, paths: Sequence[str], use_git: bool, problems: list[tuple[str, str]],
+                     skip_dirs: frozenset[str] = WALK_SKIP_DIRS) -> tuple[list[str], bool]:
+    """Returns (relative paths, from_git). Paths git lists may be missing from the work tree
+    (deleted but still in the index); every other listed path must exist when it is read."""
     if not paths:
         listing = _git_listing(root) if use_git else None
-        return listing if listing is not None else _walk_listing(root, root)
+        if listing is not None:
+            return listing, True
+        return _walk_listing(root, root, problems, skip_dirs), False
     targets: list[str] = []
     for raw in paths:
         p = Path(raw)
         full = p if p.is_absolute() else root / p
-        if full.is_dir():
-            targets.extend(_walk_listing(full, root))
+        if full.is_dir() and not _is_link(full):
+            targets.extend(_walk_listing(full, root, problems, skip_dirs))
         elif os.path.lexists(full):
-            try:
-                targets.append(full.relative_to(root).as_posix())
-            except ValueError:
-                targets.append(full.as_posix())
+            targets.append(_rel_to(full, root))
         else:
             raise ConfigError(f"path does not exist: {raw}")
-    return sorted(set(targets))
+    return sorted(set(targets)), False
+
+
+def _unscannable(rel: str, detail: str, config: ScanConfig) -> list[Finding]:
+    return scan_path_name(rel, config) + [Finding(rel, 0, 0, "unscannable", detail, rel)]
+
+
+def _finish(report: ScanReport) -> ScanReport:
+    report.findings.sort(key=lambda f: (f.path.lower(), f.line, f.column, f.rule))
+    return report
 
 
 def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
-              config: ScanConfig | None = None) -> ScanReport:
+              config: ScanConfig | None = None, payload: bool = False) -> ScanReport:
+    """Scan work-tree bytes. payload=True walks every file under root (no git, no skipped folders)."""
     config = config or ScanConfig()
-    report = ScanReport(root=str(root))
-    for rel in _resolve_targets(root, paths, use_git):
+    report = ScanReport(root=str(root), source="payload" if payload else "worktree")
+    problems: list[tuple[str, str]] = []
+    targets, from_git = _resolve_targets(root, paths, use_git and not payload, problems,
+                                         frozenset() if payload else WALK_SKIP_DIRS)
+    if not from_git and report.source == "worktree":
+        report.source = "walk"
+    for rel, detail in problems:
+        report.findings.extend(_unscannable(rel, detail, config))
+    for rel in targets:
         full = Path(rel) if Path(rel).is_absolute() else root / rel
         if not os.path.lexists(full):
-            continue  # deleted in the work tree but still in the index
+            if from_git:
+                continue  # deleted in the work tree but still in the index
+            report.findings.extend(_unscannable(rel, "file disappeared while the scan ran", config))
+            continue
         report.files_scanned += 1
         try:
-            if os.path.islink(full):
+            if _is_link(full):
                 findings, is_binary = scan_bytes(rel, os.readlink(full).encode("utf-8", "surrogateescape"), config)
             else:
-                size = full.stat().st_size
-                if size > MAX_SCAN_BYTES:
-                    report.findings.extend(scan_path_name(rel, config))
-                    report.findings.append(Finding(rel, 0, 0, "unscannable",
-                                                   f"file is {size} bytes, above the {MAX_SCAN_BYTES}-byte limit", rel))
+                info = os.stat(full)
+                if not stat.S_ISREG(info.st_mode):
+                    report.findings.extend(_unscannable(rel, "not a regular file", config))
+                    continue
+                if info.st_size > MAX_SCAN_BYTES:
+                    report.findings.extend(_unscannable(
+                        rel, f"file is {info.st_size} bytes, above the {MAX_SCAN_BYTES}-byte limit", config))
                     continue
                 findings, is_binary = scan_bytes(rel, full.read_bytes(), config)
         except OSError as exc:
-            report.findings.append(Finding(rel, 0, 0, "unscannable", f"cannot read file: {exc.strerror or exc}", rel))
+            report.findings.extend(_unscannable(rel, f"cannot read file: {_os_reason(exc)}", config))
             continue
         report.binary_files += int(is_binary)
         report.findings.extend(findings)
-    report.findings.sort(key=lambda f: (f.path.lower(), f.line, f.column, f.rule))
-    return report
+    return _finish(report)
+
+
+# ---------------------------------------------------------------------------
+# Git index (--staged): the exact blobs the next commit will hold
+# ---------------------------------------------------------------------------
+
+_GITLINK_MODE = "160000"
+
+
+def _git_bytes(root: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    try:
+        proc = subprocess.run(["git", "-C", str(root), *args], input=stdin, capture_output=True, check=False)
+    except OSError as exc:
+        raise ConfigError(f"cannot run git: {_os_reason(exc)}") from exc
+    if proc.returncode != 0:
+        raise ConfigError(f"git {args[0]} failed with exit code {proc.returncode}; --staged needs a git work tree")
+    return proc.stdout
+
+
+def _index_entries(root: Path, pathspecs: Sequence[str]) -> list[tuple[str, str, str]]:
+    """(mode, object id, path) for every index entry, every merge stage included."""
+    out = _git_bytes(root, "ls-files", "--stage", "-z", "--", *pathspecs)
+    entries: list[tuple[str, str, str]] = []
+    for record in out.split(b"\0"):
+        if not record:
+            continue
+        meta, sep, raw_path = record.partition(b"\t")
+        fields = meta.decode("ascii", "replace").split(" ")
+        if not sep or len(fields) != 3:
+            raise ConfigError("git ls-files --stage printed a record this scanner cannot read")
+        entries.append((fields[0], fields[1], raw_path.decode("utf-8", "surrogateescape")))
+    return sorted(set(entries), key=lambda e: (e[2], e[1]))
+
+
+def _index_blobs(root: Path, oids: Iterable[str]) -> tuple[dict[str, tuple[str, int]], dict[str, bytes]]:
+    """Object types and sizes for every id, and the bytes of each blob within MAX_SCAN_BYTES."""
+    unique = sorted(set(oids))
+    if not unique:
+        return {}, {}
+    listing = _git_bytes(root, "cat-file", "--batch-check", stdin=("\n".join(unique) + "\n").encode("ascii"))
+    kinds: dict[str, tuple[str, int]] = {}
+    for line in listing.decode("ascii", "replace").splitlines():
+        fields = line.split()
+        if len(fields) == 3 and fields[2].isdigit():
+            kinds[fields[0]] = (fields[1], int(fields[2]))
+    wanted = [oid for oid in unique if kinds.get(oid, ("", 0))[0] == "blob" and kinds[oid][1] <= MAX_SCAN_BYTES]
+    blobs: dict[str, bytes] = {}
+    if wanted:
+        raw = _git_bytes(root, "cat-file", "--batch", stdin=("\n".join(wanted) + "\n").encode("ascii"))
+        pos = 0
+        for oid in wanted:
+            eol = raw.find(b"\n", pos)
+            header = raw[pos:eol].decode("ascii", "replace").split() if eol != -1 else []
+            if len(header) != 3 or header[0] != oid or not header[2].isdigit():
+                raise ConfigError("git cat-file --batch printed a record this scanner cannot read")
+            size = int(header[2])
+            start = eol + 1
+            blobs[oid] = raw[start:start + size]
+            if len(blobs[oid]) != size or raw[start + size:start + size + 1] != b"\n":
+                raise ConfigError("git cat-file --batch returned a truncated blob")
+            pos = start + size + 1
+    return kinds, blobs
+
+
+def scan_index(root: Path, pathspecs: Sequence[str] = (), *, config: ScanConfig | None = None) -> ScanReport:
+    """Scan every blob in the git index (what the next commit will hold), not the work tree."""
+    config = config or ScanConfig()
+    report = ScanReport(root=str(root), source="index")
+    entries = _index_entries(root, pathspecs)
+    if not entries:
+        raise ConfigError("the git index holds no entries to scan" + (" under the given paths" if pathspecs else ""))
+    kinds, blobs = _index_blobs(root, [oid for mode, oid, _ in entries if mode != _GITLINK_MODE])
+    for mode, oid, rel in entries:
+        report.files_scanned += 1
+        if mode == _GITLINK_MODE:
+            report.findings.extend(scan_path_name(rel, config))  # a submodule commit holds no bytes here
+            continue
+        kind, size = kinds.get(oid, ("missing", 0))
+        if kind != "blob":
+            report.findings.extend(_unscannable(rel, f"index object is {kind}, not a readable blob", config))
+            continue
+        if size > MAX_SCAN_BYTES:
+            report.findings.extend(_unscannable(
+                rel, f"index blob is {size} bytes, above the {MAX_SCAN_BYTES}-byte limit", config))
+            continue
+        findings, is_binary = scan_bytes(rel, blobs[oid], config)
+        report.binary_files += int(is_binary)
+        report.findings.extend(findings)
+    return _finish(report)
+
+
+# ---------------------------------------------------------------------------
+# Redacting file paths in the report
+# ---------------------------------------------------------------------------
+
+def path_display_names(paths: Iterable[str], config: ScanConfig) -> dict[str, str]:
+    """Map each path whose own name leaks to a redacted form. A leaking path segment becomes
+    [redacted-N]; when the leak spans segments (a home folder, a drive path) or survives the
+    segment pass, the whole path becomes [redacted-N]. Clean paths are not in the result."""
+    shown: dict[str, str] = {}
+    number = 0
+    for rel in sorted(set(paths)):
+        if not scan_path_name(rel, config):
+            continue
+        number += 1
+        segments = [f"[redacted-{number}.{i}]" if seg and scan_path_name(seg, config) else seg
+                    for i, seg in enumerate(rel.split("/"), 1)]
+        candidate = "/".join(segments)
+        if candidate == rel or scan_path_name(candidate, config):
+            candidate = f"[redacted-{number}]"
+        shown[rel] = candidate
+    return shown
 
 
 # ---------------------------------------------------------------------------
@@ -951,33 +1192,59 @@ def default_denylist_path() -> Path | None:
     return Path(base) / "helen" / DEFAULT_DENYLIST_NAME
 
 
-def load_denylist(files: Sequence[str] = (), *, use_env: bool = True,
-                  use_default: bool = True) -> tuple[list[DenyEntry], int]:
-    """Collect entries from every configured source. Returns (entries, number_of_sources)."""
+def load_denylist_sources(files: Sequence[str] = (), *, use_env: bool = True, use_default: bool = True,
+                          environ: Mapping[str, str] | None = None) -> list[tuple[str, list[DenyEntry]]]:
+    """Entries per supplied source, in order: the inline variable (when it is set at all, even
+    to an empty value), the file-list variable (when set), each --denylist file, the default
+    file. Labels never contain a path or an entry, so they are safe in public logs."""
     sources: list[tuple[str, str]] = []
+    file_list: list[tuple[str, str]] = []
+    env = os.environ if environ is None else environ
     if use_env:
-        inline = os.environ.get(DENYLIST_ENV, "")
-        if inline.strip():
-            sources.append(("environment", inline))
-        env_files = [p for p in os.environ.get(DENYLIST_FILE_ENV, "").split(os.pathsep) if p.strip()]
-    else:
-        env_files = []
-    file_list = [*env_files, *files]
+        if DENYLIST_ENV in env:
+            sources.append(("environment", env[DENYLIST_ENV]))
+        if DENYLIST_FILE_ENV in env:
+            env_files = [p for p in env[DENYLIST_FILE_ENV].split(os.pathsep) if p.strip()]
+            if not env_files:
+                sources.append((f"{DENYLIST_FILE_ENV} (names no file)", ""))
+            file_list.extend(("file", p) for p in env_files)
+    file_list.extend(("file", p) for p in files)
     if use_default:
         default = default_denylist_path()
         if default is not None and default.is_file():
-            file_list.append(str(default))
-    for number, name in enumerate(file_list, 1):
+            file_list.append(("default file", str(default)))
+    for number, (kind, name) in enumerate(file_list, 1):
+        label = f"{kind} {number}" if kind == "file" else kind
         try:
-            sources.append((f"file {number}", Path(name).read_text(encoding="utf-8-sig")))
+            sources.append((label, Path(name).read_text(encoding="utf-8-sig")))
         except OSError as exc:
-            raise ConfigError(f"cannot read denylist file {number}: {exc.strerror or exc}") from exc
+            raise ConfigError(f"cannot read denylist {label}: {_os_reason(exc)}") from exc
         except UnicodeDecodeError as exc:
-            raise ConfigError(f"denylist file {number} is not UTF-8") from exc
-    entries: list[DenyEntry] = []
+            raise ConfigError(f"denylist {label} is not UTF-8") from exc
+    result: list[tuple[str, list[DenyEntry]]] = []
+    count = 0
     for label, text in sources:
-        entries.extend(parse_denylist(text, label, start_index=len(entries) + 1))
-    return entries, len(sources)
+        parsed = parse_denylist(text, label, start_index=count + 1)
+        count += len(parsed)
+        result.append((label, parsed))
+    return result
+
+
+def load_denylist(files: Sequence[str] = (), *, use_env: bool = True,
+                  use_default: bool = True) -> tuple[list[DenyEntry], int]:
+    """Collect entries from every configured source. Returns (entries, number_of_sources)."""
+    sources = load_denylist_sources(files, use_env=use_env, use_default=use_default)
+    return [entry for _, parsed in sources for entry in parsed], len(sources)
+
+
+def require_active_sources(sources: Sequence[tuple[str, Sequence[DenyEntry]]]) -> None:
+    """--require-denylist: at least one source, and every supplied source yields a rule. An empty
+    CI secret or a file holding only comments is an error, never a quiet structural-only scan."""
+    if not sources:
+        raise ConfigError("--require-denylist was given but no denylist source was supplied")
+    empty = [label for label, parsed in sources if not parsed]
+    if empty:
+        raise ConfigError("--require-denylist: these denylist sources yielded no active rules: " + ", ".join(empty))
 
 
 # ---------------------------------------------------------------------------
@@ -991,8 +1258,9 @@ def self_test_cases() -> list[tuple[str, str, str, frozenset[str]]]:
     host_word = "p" + "o" + "wer" + "s" + "hell"
     ext = "." + "p" + "s1"
     corp_host = ".".join(["build01", "corp"])
-    uuid_value = "-".join(["1b4e28ba", "2fa1", "11d2", "883f", "0016d3cca427"])
-    hex32 = "".join(["3ec35c13", "f4f38157", "96d9e1f7", "7a90c2ba"])
+    # Clearly synthetic identifiers (1111..., 2222, 4333, 8444, 5555...); never a real record id.
+    uuid_value = "-".join(["11111111", "2222", "4333", "8444", "555555555555"])
+    hex32 = uuid_value.replace("-", "")
     email = "@".join(["jane.doe", ".".join(["widgets-inc", "com"])])
     rules = frozenset
     return [
@@ -1025,6 +1293,17 @@ def self_test_cases() -> list[tuple[str, str, str, frozenset[str]]]:
         ("AWS key id", "a.ini", "id = " + "AKI" + "A" + "Q3EGRIBH7SNX2KWD", rules({"secret"})),
         ("URL credentials", "a.txt", "https://bot:" + "Q7f2" * 4 + "@git.example.org/x", rules({"secret"})),
         ("credential assignment", "a.env", "API_TOKEN=" + "a8F3k2L9q0Z7x6C5v4B1", rules({"secret"})),
+        ("secret beside a placeholder word", "a.env", "API_TOKEN=" + "test_" + "a8F3k2L9q0Z7x6C5v4B1",
+         rules({"secret"})),
+        ("password containing a placeholder word", "a.py", 'password = "' + "Password" + "2024!" + '"',
+         rules({"secret"})),
+        ("URL password beside a placeholder word", "a.txt", "https://bot:" + "example" + "Q7f2" * 4
+         + "@git.example.org/x", rules({"secret"})),
+        ("clean: documented placeholders", "a.env", "\n".join(["API_TOKEN=" + "REPLACE" + "_IN_CI",
+                                                               "PASSWORD=" + "change" + "me",
+                                                               "CLIENT_SECRET=<your-client-secret>",
+                                                               "AUTH_TOKEN=" + "x" * 16,
+                                                               "SECRET_KEY=$HELEN_SECRET_KEY"]), rules()),
         ("script file", "tools/setup" + ext, "echo hi", rules({"banned-shell-file"})),
         ("scripting host in cmd", "a.cmd", host_word + " -NoProfile -Command x", rules({"banned-shell"})),
         ("caret obfuscation", "a.cmd", "^".join(host_word) + " -c x", rules({"banned-shell"})),
@@ -1085,7 +1364,18 @@ def run_self_test(stream=None) -> int:
     fixed = workflow.replace("jobs:", "defaults:\n  run:\n    shell: bash\njobs:")
     if scan_text(".github/workflows/ci.yml", fixed):
         failures.append("workflow with bash default: expected clean")
-    total = len(cases) + len(deny_cases) + 3
+    leak = "C" + ":" + "\\" + "dev" + "\\" + "proj"
+    wide_cases = [
+        ("UTF-16LE inside a text file", b"header: plain text\n" + leak.encode("utf-16-le") + b"\n"),
+        ("UTF-16BE inside a text file", b"header: plain text\n" + leak.encode("utf-16-be") + b"\n"),
+        ("UTF-16BE inside a binary file", b"\x00\x01\x02" + leak.encode("utf-16-be") + b"\xff\x00"),
+        ("UTF-16LE after the sniffed prefix", b"a" * (BINARY_SNIFF_BYTES + 5) + leak.encode("utf-16-le")),
+    ]
+    for label, data in wide_cases:
+        found, _ = scan_bytes("blob.dat", data, ScanConfig())
+        if "dev-drive-path" not in {f.rule for f in found}:
+            failures.append(f"{label}: expected dev-drive-path")
+    total = len(cases) + len(deny_cases) + 3 + len(wide_cases)
     for line in failures:
         print(f"FAIL {line}", file=stream)
     print(f"self-test: {total - len(failures)}/{total} checks passed", file=stream)
@@ -1113,15 +1403,21 @@ def _utf8_stdio() -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(prog="privacy_leak_scan", description="Public privacy leak scanner (exit 0 clean, 2 findings).")
-    parser.add_argument("paths", nargs="*", help="Files or folders to scan (default: the whole tree).")
-    parser.add_argument("--root", default=str(REPO_ROOT), help="Tree to scan (default: this repository).")
+    parser.add_argument("paths", nargs="*",
+                        help="Files or folders to scan (default: the whole tree). With --staged: git pathspecs.")
+    parser.add_argument("--root", default=None, help="Tree to scan (default: this repository).")
     parser.add_argument("--no-git", action="store_true", help="Walk the folder instead of asking git for files.")
+    parser.add_argument("--staged", "--git-index", dest="staged", action="store_true",
+                        help="Scan the blobs in the git index (what the next commit holds), not the work tree.")
+    parser.add_argument("--payload", metavar="DIR",
+                        help="Scan every file under DIR: no git, no skipped folders (build outputs, release "
+                             "payloads). Cannot be combined with --root, --staged or --no-git.")
     parser.add_argument("--denylist", action="append", default=[], metavar="FILE",
                         help="Private denylist file kept outside the repository (repeatable).")
     parser.add_argument("--no-default-denylist", action="store_true",
                         help="Ignore the per-user default denylist file.")
     parser.add_argument("--require-denylist", action="store_true",
-                        help="Fail (exit 1) when no denylist entries were loaded.")
+                        help="Fail (exit 1) unless every supplied denylist source yields at least one rule.")
     parser.add_argument("--text-only", action="store_true", help="Skip strings inside binary files.")
     parser.add_argument("--show-matches", action="store_true",
                         help="Print matched text. Never use this in public CI logs.")
@@ -1150,34 +1446,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.self_test:
         return run_self_test()
     try:
-        entries, sources = load_denylist(args.denylist, use_default=not args.no_default_denylist)
-        if args.require_denylist and not entries:
-            raise ConfigError("--require-denylist was given but no denylist entries were loaded")
-        root = Path(args.root).resolve()
+        if args.payload is not None and (args.root is not None or args.staged or args.no_git):
+            raise ConfigError("--payload cannot be combined with --root, --staged or --no-git")
+        if args.staged and args.no_git:
+            raise ConfigError("--staged reads the git index; it cannot be combined with --no-git")
+        sources = load_denylist_sources(args.denylist, use_default=not args.no_default_denylist)
+        if args.require_denylist:
+            require_active_sources(sources)
+        entries = [entry for _, parsed in sources for entry in parsed]
+        raw_root = args.payload if args.payload is not None else (args.root or str(REPO_ROOT))
+        root = Path(raw_root).resolve()
         if not root.is_dir():
-            raise ConfigError(f"root is not a folder: {args.root}")
+            raise ConfigError("payload is not a folder" if args.payload is not None else "root is not a folder")
         config = ScanConfig(tuple(entries), text_only=args.text_only)
-        report = scan_tree(root, args.paths, use_git=not args.no_git, config=config)
+        if args.staged:
+            report = scan_index(root, args.paths, config=config)
+        else:
+            report = scan_tree(root, args.paths, use_git=not args.no_git, config=config,
+                               payload=args.payload is not None)
+        if report.files_scanned == 0 and not report.findings:
+            raise ConfigError("no files were scanned; refusing to report a clean result for an empty listing "
+                              "(for an ignored build folder use --payload DIR)")
     except ConfigError as exc:
         print(f"{TOOL}: error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     code = EXIT_FINDINGS if report.findings else EXIT_CLEAN
+    shown = {} if args.show_matches else path_display_names((f.path for f in report.findings), config)
     if args.json:
         print(json.dumps({
-            "tool": TOOL, "version": VERSION, "files_scanned": report.files_scanned,
-            "binary_files": report.binary_files, "denylist_entries": len(entries), "denylist_sources": sources,
-            "findings": [f.as_dict(args.show_matches) for f in report.findings], "exit_code": code,
+            "tool": TOOL, "version": VERSION, "source": report.source, "files_scanned": report.files_scanned,
+            "binary_files": report.binary_files, "denylist_entries": len(entries), "denylist_sources": len(sources),
+            "findings": [f.as_dict(args.show_matches, shown.get(f.path)) for f in report.findings],
+            "exit_code": code,
         }, indent=2, ensure_ascii=False))
         return code
     for finding in report.findings:
-        print(finding.render(args.show_matches))
+        print(finding.render(args.show_matches, shown.get(finding.path)))
     deny = f"denylist entries: {len(entries)}" if entries else "denylist entries: 0 (structural rules only)"
     files = {f.path for f in report.findings}
+    what = f"scanned {report.files_scanned} {'index blob' if report.source == 'index' else 'file'}(s)"
     if report.findings:
-        print(f"{TOOL}: {len(report.findings)} finding(s) in {len(files)} file(s); scanned {report.files_scanned} "
-              f"file(s) ({report.binary_files} binary); {deny}")
+        print(f"{TOOL}: {len(report.findings)} finding(s) in {len(files)} file(s); {what} "
+              f"({report.binary_files} binary); {deny}")
     else:
-        print(f"{TOOL}: clean; scanned {report.files_scanned} file(s) ({report.binary_files} binary); {deny}")
+        print(f"{TOOL}: clean; {what} ({report.binary_files} binary); {deny}")
     return code
 
 

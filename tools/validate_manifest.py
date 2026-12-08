@@ -24,14 +24,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import posixpath
 import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Sequence
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 TOOL = "validate-manifest"
 SCHEMA_ID = "helen.installer.manifest/1"
@@ -84,7 +83,6 @@ _ANY_HEX_RE = re.compile(r"[0-9A-Fa-f]+")
 _DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]:[\\/]")
 _UNC_PATH_RE = re.compile(r"(?:^|[\s\"'=(,;])(?:\\\\|//)[^\\/\s]+[\\/]")
 _HOME_PATH_RE = re.compile(r"(?:^|[\s\"'=(,;])(?:[\\/](?:home|Users)[\\/][^\\/\s]+|~[A-Za-z0-9_.-]*[\\/])")
-_PROFILE_DIR_RE = re.compile(r"/*(?:[A-Za-z]:/+)?(?:users|home|documents and settings)/+[^/]+", re.IGNORECASE)
 _INSTALL_ROOT_RE = re.compile(r"%(?P<var>[A-Za-z_][A-Za-z0-9_]*)%(?P<rest>(?:[\\/][^\\/%]+)*)[\\/]?")
 _BAD_SEGMENT_CHARS = frozenset('<>:"|?*')
 
@@ -542,6 +540,9 @@ class _Checker:
                 self.error(path + ".sha256", "a required Org Pack needs a 64-character SHA-256 digest to verify it")
 
     def source_url(self, url: str, path: str) -> None:
+        """The same contract the First-Run Wizard enforces for --org-pack URLs: https only, a host
+        name, no user name or password, a valid port. A local Org Pack is never named in the public
+        manifest; it is passed to the wizard as a file path (--org-pack FILE --org-pack-sha256 HEX)."""
         if not url or any(ch.isspace() for ch in url) or _has_hidden_characters(url):
             self.error(path, "must be a non-empty URL without spaces or control characters")
             return
@@ -552,27 +553,15 @@ class _Checker:
             self.error(path, "is not a valid URL")
             return
         scheme = parts.scheme.lower()
-        if scheme == "https":
-            if not url.lower().startswith("https://") or not parts.hostname:
-                self.error(path, "https URL needs a host name (https://host/path)")
-            elif parts.username is not None or parts.password is not None:
-                self.error(path, "must not embed credentials in the URL (CONSTRAINTS.md section 3)")
+        if scheme != "https":
+            shown = parts.scheme or "(none)"
+            self.error(path, f"scheme {shown!r} is not allowed; use an https:// URL (a local Org Pack is passed to "
+                             f"the First-Run Wizard with --org-pack FILE instead)")
             return
-        if scheme == "file":
-            if not url.lower().startswith("file://"):
-                self.error(path, "local file URL must start with file://")
-                return
-            if parts.netloc.lower() not in ("", "localhost"):
-                self.error(path, "file URL must be local (file:///path); network shares are not allowed")
-                return
-            local = posixpath.normpath(unquote(parts.path).replace("\\", "/"))
-            if not local.strip("/."):
-                self.error(path, "file URL needs the path of the Org Pack archive")
-            elif _PROFILE_DIR_RE.match(local):
-                self.error(path, "file URL points into a personal profile folder; keep Org Packs in a shared location")
-            return
-        shown = parts.scheme or "(none)"
-        self.error(path, f"scheme {shown!r} is not allowed; use an https:// URL or a local file:// URL")
+        if not url.lower().startswith("https://") or not parts.hostname:
+            self.error(path, "https URL needs a host name (https://host/path)")
+        elif "@" in parts.netloc:
+            self.error(path, "must not embed credentials in the URL (CONSTRAINTS.md section 3)")
 
 
 def validate(data: Any, *, strict_release: bool = False) -> Result:

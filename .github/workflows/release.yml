@@ -5,20 +5,38 @@
 # smoke artifacts are for pipeline tests only; build_release.py --release refuses that payload.
 #
 # Version tags (v*): the same checks, then a release build from the real payload archive
-# (repository variables HELEN_PAYLOAD_URL and HELEN_PAYLOAD_SHA256), strict manifest validation,
-# the installer compile, optional Authenticode signing, checksums and verify, and a DRAFT GitHub
-# release. A person publishes the draft only after the CONSTRAINTS.md section 5 review gate.
+# (repository variables HELEN_PAYLOAD_URL and HELEN_PAYLOAD_SHA256) and the release pins
+# (repository variable HELEN_RELEASE_PINS), a leak scan of the staged payload, strict manifest
+# validation, the installer compile, optional Authenticode signing, checksums and verify, and a
+# DRAFT GitHub release. A person publishes the draft only after the CONSTRAINTS.md section 5
+# review gate.
 #
 # Every run step names its shell (bash or cmd). Windows runners would otherwise use their
 # default shell, which CONSTRAINTS.md section 1 bans; tools/privacy_leak_scan.py checks this file.
+# No run script holds a ${{ }} expression: secrets and variables reach a script only through the
+# step's env block, so their values are never pasted into the script text.
 #
-# Optional repository settings:
+# Repository settings. Required for v* tags:
+#   vars.HELEN_PAYLOAD_URL, vars.HELEN_PAYLOAD_SHA256  release payload zip (https) and its SHA-256
+#   vars.HELEN_RELEASE_PINS                     release pins JSON (schema helen.installer.release-pins/1):
+#                                               the exact embedded Python version and SHA-256 and the
+#                                               40-character commit of every Wave 1 component
+#   secrets.HELEN_LEAKSCAN_DENYLIST             private denylist for the leak scanner; tag builds run
+#                                               every scan with --require-denylist, so a missing or
+#                                               empty secret fails the release
+# Optional:
 #   vars.INNO_SETUP_URL, vars.INNO_SETUP_SHA256  pinned Inno Setup installer (https) and its SHA-256;
 #                                               without them the runner's own Inno Setup is used
 #   vars.HELEN_TIMESTAMP_URL                    RFC 3161 timestamp server for signing
 #   secrets.HELEN_SIGNING_PFX_BASE64            code-signing certificate (.pfx, base64)
-#   secrets.HELEN_SIGNING_PFX_PASSWORD          its password (no double quotes or percent signs)
-#   secrets.HELEN_LEAKSCAN_DENYLIST             private denylist for the leak scanner
+#   secrets.HELEN_SIGNING_PFX_PASSWORD          its password (no double quote or line break, and it
+#                                               must not end in a backslash)
+#
+# Signing policy: without both signing secrets a tag build still produces a draft, marked UNSIGNED
+# in the job log and in the release notes. CONSTRAINTS.md section 4 forbids publishing it.
+# signtool.exe takes a .pfx password only as an argument, so the password does reach the signtool
+# command line; cmd reads it with delayed expansion (never parsed as script text), ISCC runs with
+# /Q (the sign command is not echoed), and GitHub masks the secret in the log.
 
 name: release
 
@@ -39,6 +57,7 @@ concurrency:
 env:
   PYTHONUTF8: "1"
   SOURCE_DATE_EPOCH: "315532800"
+  RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
   checks:
@@ -64,7 +83,12 @@ jobs:
         shell: bash
         env:
           HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}
-        run: python -I -B tools/privacy_leak_scan.py
+        run: |
+          if [ "$RELEASE_BUILD" = "true" ]; then
+            python -I -B tools/privacy_leak_scan.py --require-denylist
+          else
+            python -I -B tools/privacy_leak_scan.py
+          fi
 
       - name: Manifest schema
         shell: bash
@@ -83,7 +107,6 @@ jobs:
       version: ${{ steps.build.outputs.version }}
       signed: ${{ steps.signed.outputs.signed }}
     env:
-      RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') }}
       SIGNING_CONFIGURED: ${{ secrets.HELEN_SIGNING_PFX_BASE64 != '' && secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}
       INNO_PINNED: ${{ vars.INNO_SETUP_URL != '' && vars.INNO_SETUP_SHA256 != '' }}
       HELEN_STAGE: ${{ github.workspace }}\build\ci\out\stage
@@ -121,6 +144,20 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
             --output "$payload_dir/payload.zip" "$PAYLOAD_URL"
 
+      - name: Write release pins
+        if: env.RELEASE_BUILD == 'true'
+        shell: bash
+        env:
+          RELEASE_PINS: ${{ vars.HELEN_RELEASE_PINS }}
+        run: |
+          if [ -z "$RELEASE_PINS" ]; then
+            echo "::error::Set the repository variable HELEN_RELEASE_PINS (schema helen.installer.release-pins/1) before tagging a release."
+            exit 1
+          fi
+          pins="$(cygpath -u "$RUNNER_TEMP")/helen-release-pins.json"
+          printf '%s\n' "$RELEASE_PINS" > "$pins"
+          sha256sum "$pins"
+
       - name: Write smoke-test payload
         if: env.RELEASE_BUILD != 'true'
         shell: bash
@@ -131,17 +168,33 @@ jobs:
         shell: bash
         env:
           PAYLOAD_SHA256: ${{ vars.HELEN_PAYLOAD_SHA256 }}
+          HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}
         run: |
           if [ "$RELEASE_BUILD" = "true" ]; then
-            payload="$(cygpath -w "$(cygpath -u "$RUNNER_TEMP")/helen-payload/payload.zip")"
+            temp="$(cygpath -u "$RUNNER_TEMP")"
+            payload="$(cygpath -w "$temp/helen-payload/payload.zip")"
+            pins="$(cygpath -w "$temp/helen-release-pins.json")"
             python -I -B installer/windows/build_release.py build \
               --input-archive "$payload" --input-sha256 "$PAYLOAD_SHA256" \
-              --out build/ci/out --release --expect-version "${GITHUB_REF_NAME#v}"
+              --out build/ci/out --release --expect-version "${GITHUB_REF_NAME#v}" \
+              --pins-file "$pins" --require-denylist
           else
             python -I -B installer/windows/build_release.py build --input build/ci/input --out build/ci/out
           fi
           version="$(python -I -B -c "import json, sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['releaseVersion'])" build/ci/out/build-report.json)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Privacy leak scan of the staged payload
+        shell: bash
+        env:
+          HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}
+        run: |
+          require=""
+          if [ "$RELEASE_BUILD" = "true" ]; then
+            require="--require-denylist"
+          fi
+          python -I -B tools/privacy_leak_scan.py --payload build/ci/out/stage $require
+          python -I -B tools/privacy_leak_scan.py --payload build/ci/out/dist manifest.json $require
 
       - name: Validate release manifest
         shell: bash
@@ -217,7 +270,13 @@ jobs:
         shell: bash
         env:
           PFX_BASE64: ${{ secrets.HELEN_SIGNING_PFX_BASE64 }}
+          SIGN_PASSWORD: ${{ secrets.HELEN_SIGNING_PFX_PASSWORD }}
         run: |
+          case "$SIGN_PASSWORD" in
+            *'"'* | *$'\r'* | *$'\n'* | *\\)
+              echo "::error::HELEN_SIGNING_PFX_PASSWORD holds a double quote or a line break, or ends in a backslash; signtool.exe cannot take it as an argument."
+              exit 1 ;;
+          esac
           umask 077
           cert_dir="$(cygpath -u "$RUNNER_TEMP")/helen-signing"
           rm -rf "$cert_dir"
@@ -236,13 +295,16 @@ jobs:
           TIMESTAMP_URL: ${{ vars.HELEN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
         run: |
           @echo off
+          setlocal EnableExtensions EnableDelayedExpansion
           set "SIGNTOOL="
           for /f "delims=" %%F in ('dir /b /s /o:n "%ProgramFiles(x86)%\Windows Kits\10\bin\signtool.exe" 2^>nul ^| findstr /i /r /c:"x64.signtool\.exe"') do set "SIGNTOOL=%%F"
           if not defined SIGNTOOL goto :no_signtool
-          "%ISCC%" /Q "/Shelensign=$q%SIGNTOOL%$q sign /fd sha256 /td sha256 /tr $q%TIMESTAMP_URL%$q /f $q%SIGN_PFX%$q /p $q%SIGN_PASSWORD%$q $f" "/DSignToolName=helensign" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+          rem Delayed expansion inserts the password after cmd has parsed the line, so no character in it
+          rem is read as cmd syntax. ISCC reads $ as an escape inside /S, so each $ is doubled on the way in.
+          "%ISCC%" /Q "/Shelensign=$q!SIGNTOOL!$q sign /fd sha256 /td sha256 /tr $q!TIMESTAMP_URL!$q /f $q!SIGN_PFX!$q /p $q!SIGN_PASSWORD:$=$$!$q $f" "/DSignToolName=helensign" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
           if errorlevel 1 exit /b 1
-          "%SIGNTOOL%" verify /pa /all "%HELEN_DIST%\Helen-Suite-Setup.exe"
-          exit /b %ERRORLEVEL%
+          "!SIGNTOOL!" verify /pa /all "%HELEN_DIST%\Helen-Suite-Setup.exe"
+          exit /b !ERRORLEVEL!
           :no_signtool
           echo ::error::signtool.exe from the Windows SDK was not found on this runner.
           exit /b 1
@@ -262,7 +324,11 @@ jobs:
             echo "signed=true" >> "$GITHUB_OUTPUT"
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::The installer is not Authenticode-signed (signing secrets are not set)."
+            if [ "$RELEASE_BUILD" = "true" ]; then
+              echo "::warning::UNSIGNED release draft: HELEN_SIGNING_PFX_BASE64 or HELEN_SIGNING_PFX_PASSWORD is not set. CONSTRAINTS.md section 4 forbids publishing it."
+            else
+              echo "::notice::The installer is not Authenticode-signed (signing secrets are not set)."
+            fi
           fi
 
       - name: Re-run checksums and verify

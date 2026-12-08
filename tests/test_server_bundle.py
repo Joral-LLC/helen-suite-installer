@@ -15,6 +15,7 @@ bash (on Windows, the one that ships with Git); without it they fail rather than
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import os
@@ -527,7 +528,7 @@ class ComposeFileTests(unittest.TestCase):
 
     def test_matches_pyyaml_when_it_is_installed(self):
         try:
-            import yaml  # type: ignore[import-untyped]
+            yaml = importlib.import_module("yaml")  # optional; untyped third-party module
         except ImportError:
             yaml = None
         if yaml is not None:  # an extra cross-check only; the subset parser is the gate

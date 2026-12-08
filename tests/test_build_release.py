@@ -7,6 +7,7 @@ fragments, so the repository-wide leak scan also covers this file.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -34,7 +35,9 @@ VALIDATOR_SCRIPT = support.TOOLS_DIR / "validate_manifest.py"
 ISS = support.WINDOWS_DIR / "helen-suite.iss"
 WIZARD_CMD = support.WINDOWS_DIR / "Run-First-Run-Wizard.cmd"
 MANIFEST = support.REPO_ROOT / "manifest.json"
+EXAMPLE = support.REPO_ROOT / "manifest.example.json"
 WORKFLOW_REL = ".github/workflows/release.yml"
+TERM = "".join(["zebra", "finch"])  # synthetic private term; never a real one
 
 DASHES = "-" * 5
 KEY_WORDS = "PRIV" + "ATE KEY"
@@ -65,6 +68,44 @@ def pinned_manifest() -> dict:
     return doc
 
 
+def release_pins(**overrides: object) -> dict:
+    """A pins file for every Wave 1 component of manifest.example.json."""
+    components = json.loads(EXAMPLE.read_text(encoding="utf-8"))["wave1Core"]["components"]
+    doc = {
+        "schema": BR.PINS_SCHEMA,
+        "version": RELEASE,
+        "embeddedPython": {"version": "3.14.6", "sha256": hashlib.sha256(b"embedded runtime").hexdigest()},
+        "pinnedCommits": {c["id"]: hashlib.sha1(c["id"].encode("utf-8")).hexdigest() for c in components},
+    }
+    doc.update(overrides)
+    return doc
+
+
+def pe_image(*, machine: int = 0x8664, characteristics: int = 0x0022, magic: int = 0x20B, subsystem: int = 3,
+             sections: int = 1, raw_size: int = 0x200, raw_pointer: int = 0x400, total: int = 2048,
+             signature: bytes = b"PE\0\0", e_lfanew: int = 0x80) -> bytes:
+    """A minimal Windows PE image (DOS header, PE signature, COFF and optional headers, sections).
+
+    The image is always exactly total bytes. When e_lfanew leaves no room for the headers and the
+    section table, only the DOS pointer is written, the way a damaged or truncated file looks."""
+    data = bytearray(total)
+    data[0:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, e_lfanew)
+    optional_size = 240 if magic == 0x20B else 224
+    optional = e_lfanew + 24
+    if optional + optional_size + 40 * sections > total:
+        return bytes(data)
+    data[e_lfanew:e_lfanew + 4] = signature
+    struct.pack_into("<HHIIIHH", data, e_lfanew + 4, machine, sections, 0, 0, 0, optional_size, characteristics)
+    struct.pack_into("<H", data, optional, magic)
+    struct.pack_into("<H", data, optional + 68, subsystem)
+    for index in range(sections):
+        base = optional + optional_size + 40 * index
+        data[base:base + 8] = b".text\0\0\0"
+        struct.pack_into("<II", data, base + 16, raw_size, raw_pointer)
+    return bytes(data)
+
+
 def write_json(path: Path, doc: dict) -> Path:
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     return path
@@ -80,9 +121,9 @@ def put(root: Path, rel: str, data: bytes | str) -> Path:
 
 
 def write_payload(root: Path) -> Path:
-    """A non-smoke payload in the stage layout helen-suite.iss installs."""
+    """A non-smoke payload in the stage layout helen-suite.iss installs; programs are real PE images."""
     for rel in LAYOUT.required_files:
-        put(root, rel, f"payload file {rel}\n")
+        put(root, rel, pe_image() if rel.endswith(".exe") else f"payload file {rel}\n")
     put(root, "ui/index.html", "<!doctype html>\n")
     put(root, "ui/assets/app.js", "console.log(1);\n")
     put(root, "operating-layer/skills/README.txt", "skills shelf\n")
@@ -801,9 +842,10 @@ class ManifestAndReleaseTests(TempCase):
 
     def test_release_refuses_a_manifest_with_placeholders(self):
         out = self.tmp / "out"
-        code, report = self.build(self.payload(), out, "--release")
+        code, report = self.build(self.payload(), out, "--release", manifest=EXAMPLE)
         self.assert_refused(code, report, "manifest")
         self.assertIn("--strict-release", report["error"]["message"])
+        self.assertIn("--pins-file", report["error"]["message"])
         self.assertFalse(out.exists())
 
     def test_release_build_passes_strict_validation(self):
@@ -883,6 +925,582 @@ class ManifestAndReleaseTests(TempCase):
         doc["wave2OptionalModules"][0]["id"] = "Bad Id"
         code, report = self.build(self.payload(), self.tmp / "out", manifest=write_json(self.tmp / "m.json", doc))
         self.assert_refused(code, report, "manifest")
+
+
+# ---------------------------------------------------------------------------
+# --pins-file: the authoritative values a v* tag build writes into dist/manifest.json
+# ---------------------------------------------------------------------------
+
+class ReleasePinsTests(TempCase):
+    def pins(self, doc: dict | None = None, name: str = "pins.json") -> Path:
+        return write_json(self.tmp / name, doc if doc is not None else release_pins())
+
+    def test_tag_build_injects_pins_and_module_digests_then_passes_strict(self):
+        pins_path = self.pins()
+        code, report = self.build(self.payload(), self.tmp / "out", "--release", "--expect-version", RELEASE,
+                                  "--pins-file", pins_path, manifest=EXAMPLE)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["manifest"]["placeholders"], [])
+        self.assertEqual(report["manifest"]["pins"], {"sha256": sha256(pins_path)})
+        built = json.loads(Path(report["manifest"]["path"]).read_text(encoding="utf-8"))
+        pins = release_pins()
+        self.assertEqual({c["id"]: c["pinnedCommit"] for c in built["wave1Core"]["components"]},
+                         pins["pinnedCommits"])
+        self.assertEqual(built["runtime"]["embeddedPython"], pins["embeddedPython"])
+        for item, module in zip(built["wave2OptionalModules"], report["modules"]):
+            self.assertEqual(item["sha256"], module["sha256"])
+        proc = support.run_python(VALIDATOR_SCRIPT, "--strict-release", report["manifest"]["path"],
+                                  env=support.clean_env())
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(EXAMPLE.read_text(encoding="utf-8")), json.loads(EXAMPLE.read_text("utf-8")))
+
+    def test_default_build_with_pins_leaves_no_placeholder(self):
+        code, report = self.build(self.payload(), self.tmp / "out", "--pins-file", self.pins(), manifest=EXAMPLE)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["manifest"]["placeholders"], [])
+
+    def test_malformed_pins_files_are_refused(self):
+        good = release_pins()
+        commits = dict(good["pinnedCommits"])
+        first = next(iter(commits))
+        cases = {
+            "wrong schema": release_pins(schema="helen.installer.release-pins/0"),
+            "unknown key": dict(good, extra=True),
+            "missing key": {k: v for k, v in good.items() if k != "embeddedPython"},
+            "short commit": release_pins(pinnedCommits=dict(commits, **{first: commits[first][:7]})),
+            "filler commit": release_pins(pinnedCommits=dict(commits, **{first: "0" * 40})),
+            "upper-case commit": release_pins(pinnedCommits=dict(commits, **{first: commits[first].upper()})),
+            "python range": release_pins(embeddedPython={"version": "3.14.x", "sha256": "ab" * 32}),
+            "python placeholder digest": release_pins(embeddedPython={"version": "3.14.6", "sha256": "REPLACE_IN_CI"}),
+            "python filler digest": release_pins(embeddedPython={"version": "3.14.6", "sha256": "0" * 64}),
+            "python extra key": release_pins(embeddedPython={"version": "3.14.6", "sha256": "ab" * 32, "x": 1}),
+            "no commits": release_pins(pinnedCommits={}),
+            "empty version": release_pins(version=""),
+        }
+        for label, doc in cases.items():
+            with self.subTest(label):
+                out = self.tmp / ("out-" + label.replace(" ", "-"))
+                code, report = self.build(self.payload("p-" + label.replace(" ", "-")), out, "--pins-file",
+                                          self.pins(doc, label.replace(" ", "-") + ".json"), manifest=EXAMPLE)
+                self.assert_refused(code, report, "pins")
+                self.assertFalse(out.exists())
+
+    def test_non_strict_json_and_oversize_pins_are_refused(self):
+        dupes = self.tmp / "dupes.json"
+        dupes.write_text('{"schema": "a", "schema": "b"}', encoding="utf-8")
+        with self.assertRaises(BR.PinsError):
+            BR.load_pins(dupes)
+        big = self.tmp / "big.json"
+        big.write_text(" " * (BR.MAX_PINS_BYTES + 1), encoding="utf-8")
+        with self.assertRaises(BR.PinsError):
+            BR.load_pins(big)
+        code, report = self.build(self.payload(), self.tmp / "out", "--pins-file", self.tmp / "missing.json",
+                                  manifest=EXAMPLE)
+        self.assertEqual(code, BR.EXIT_ERROR, report)
+        self.assertEqual(report["error"]["code"], "io")
+
+    def test_pins_must_agree_with_the_manifest(self):
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        pins = BR.load_pins(self.pins())
+        commits = release_pins()["pinnedCommits"]
+        first = next(iter(commits))
+        wrong_version = BR.load_pins(self.pins(release_pins(version="9.9.9"), "v.json"))
+        missing = BR.load_pins(self.pins(release_pins(pinnedCommits={k: v for k, v in commits.items() if k != first}),
+                                         "m.json"))
+        extra = BR.load_pins(self.pins(release_pins(pinnedCommits=dict(commits, **{"extra-part": "ab" * 20})), "e.json"))
+        other_python = BR.load_pins(self.pins(release_pins(embeddedPython={"version": "3.13.1", "sha256": "cd" * 32}),
+                                              "py.json"))
+        pinned_other = copy.deepcopy(example)
+        pinned_other["wave1Core"]["components"][0]["pinnedCommit"] = "ef" * 20
+        exact_python = copy.deepcopy(example)
+        exact_python["runtime"]["embeddedPython"]["version"] = "3.14.5"
+        other_digest = copy.deepcopy(example)
+        other_digest["runtime"]["embeddedPython"]["sha256"] = "cd" * 32
+        cases = {
+            "release version": (example, wrong_version, "release"),
+            "missing component": (example, missing, "missing"),
+            "unknown component": (example, extra, "extra-part"),
+            "python outside the 3.14.x range": (example, other_python, "3.14.x"),
+            "manifest pins another commit": (pinned_other, pins, "refused"),
+            "manifest pins another exact python": (exact_python, pins, "3.14.5"),
+            "manifest pins another python digest": (other_digest, pins, "sha256"),
+        }
+        for label, (doc, pin, fragment) in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(BR.PinsError) as caught:
+                    BR.apply_pins(doc, pin)
+                self.assertIn(fragment, str(caught.exception))
+
+    def test_short_manifest_commit_is_completed_by_a_matching_pin(self):
+        example = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+        pins = BR.load_pins(self.pins())
+        first = example["wave1Core"]["components"][0]
+        first["pinnedCommit"] = pins.commits[first["id"]][:7]
+        applied = BR.apply_pins(example, pins)
+        self.assertEqual(applied["wave1Core"]["components"][0]["pinnedCommit"], pins.commits[first["id"]])
+        self.assertEqual(first["pinnedCommit"], pins.commits[first["id"]][:7])  # the input is not changed
+
+    def test_pins_options_belong_to_build_only(self):
+        for flag, value in (("--pins-file", self.pins()), ("--denylist", self.tmp / "x.txt")):
+            with self.subTest(flag):
+                code, _, stderr = run_main("verify", "--dist", self.tmp, flag, value)
+                self.assertEqual(code, BR.EXIT_ERROR)
+                self.assertIn(flag, stderr)
+        code, _, stderr = run_main("layout", "--require-denylist")
+        self.assertEqual(code, BR.EXIT_ERROR)
+        self.assertIn("--require-denylist", stderr)
+
+
+# ---------------------------------------------------------------------------
+# --release: required programs are real Windows PE executables
+# ---------------------------------------------------------------------------
+
+class ExecutableCheckTests(TempCase):
+    def check(self, data: bytes) -> dict:
+        # A new file per call: rewriting one .exe path at once can collide with a real-time scanner
+        # that still holds the previous image open (seen on Windows as EINVAL or access denied).
+        self.programs = getattr(self, "programs", 0) + 1
+        path = self.tmp / f"program-{self.programs}.exe"
+        path.write_bytes(data)
+        return BR.check_pe_executable(path, "program.exe")
+
+    def test_valid_images_pass(self):
+        self.assertEqual(self.check(pe_image()), {"machine": "x64", "subsystem": "windows-console", "bytes": 2048})
+        self.assertEqual(self.check(pe_image(machine=0x014C, magic=0x10B, subsystem=2))["subsystem"], "windows-gui")
+        self.assertEqual(self.check(pe_image(machine=0xAA64))["machine"], "arm64")
+
+    def test_stubs_and_non_programs_are_refused(self):
+        image = pe_image()
+        cases = {
+            "text stand-in": (b"rem a launcher\r\n" * 100, "no MZ"),
+            "MZ only": (b"MZ" + b"\0" * 62, "no PE header"),
+            "PE offset past the end": (pe_image(e_lfanew=4000), "no PE header"),
+            "PE header cut off by the end": (pe_image(e_lfanew=2040), "no PE header"),
+            "MZ without PE signature": (pe_image(signature=b"XX\0\0"), "no PE signature"),
+            "DLL": (pe_image(characteristics=0x2022), "DLL"),
+            "object file": (pe_image(characteristics=0x0020), "not an executable image"),
+            "unknown machine": (pe_image(machine=0x1234), "machine"),
+            "ROM optional header": (pe_image(magic=0x107), "neither PE32"),
+            "native subsystem": (pe_image(subsystem=1), "subsystem"),
+            "no sections": (pe_image(sections=0), "section table"),
+            "no section data": (pe_image(raw_size=0), "stub"),
+            "section past the end": (pe_image(raw_pointer=0x700), "past the end"),
+            "too small": (pe_image(total=600, raw_pointer=0x200, raw_size=0x40), "stub"),
+            "cut short": (image[:600], "past the end"),
+            "truncated optional header": (image[:0x80 + 24 + 100], "truncated"),
+        }
+        for label, (data, fragment) in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(BR.ExecutableError) as caught:
+                    self.check(data)
+                self.assertIn(fragment, str(caught.exception))
+
+    def test_release_refuses_a_stub_launcher(self):
+        manifest = write_json(self.tmp / "manifest.json", pinned_manifest())
+        payload = self.payload()
+        launcher = next(rel for rel in LAYOUT.required_files if rel.endswith(LAYOUT.launcher_exe))
+        put(payload, launcher, b"MZ" + b"\0" * 2000)
+        out = self.tmp / "out"
+        code, report = self.build(payload, out, "--release", manifest=manifest)
+        self.assert_refused(code, report, "executable")
+        self.assertIn(launcher, report["error"]["message"])
+        self.assertFalse(out.exists())
+
+    def test_release_reports_each_checked_program(self):
+        manifest = write_json(self.tmp / "manifest.json", pinned_manifest())
+        code, report = self.build(self.payload(), self.tmp / "out", "--release", manifest=manifest)
+        self.assertEqual(code, 0, report)
+        programs = [rel for rel in LAYOUT.required_files if rel.endswith(".exe")]
+        self.assertIn(f"launcher/{LAYOUT.launcher_exe}", programs)
+        self.assertEqual(sorted(report["executables"]), sorted(programs))
+
+    def test_default_build_does_not_require_programs(self):
+        payload = self.payload()
+        for rel in LAYOUT.required_files:
+            if rel.endswith(".exe"):
+                put(payload, rel, "not a program yet\n")
+        code, report = self.build(payload, self.tmp / "out")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["executables"], {})
+
+
+# ---------------------------------------------------------------------------
+# Privacy scan of the staged payload and server bundle
+# ---------------------------------------------------------------------------
+
+class PrivacyScanTests(TempCase):
+    LEAK_IP = ".".join(["10", "20", "30", "40"])
+
+    def assert_privacy_refused(self, code: int, report: dict, out: Path, *hidden: str) -> str:
+        self.assert_refused(code, report, "privacy-leak")
+        self.assertFalse(out.exists())
+        message = report["error"]["message"]
+        for text in hidden:
+            self.assertNotIn(text.lower(), message.lower())
+        self.assertEqual([p.name for p in out.parent.iterdir() if BR.WORK_INFIX in p.name or
+                          p.name.endswith(BR.LOCK_SUFFIX)], [])
+        return message
+
+    def test_clean_build_reports_the_scan(self):
+        code, report = self.build(self.payload(), self.tmp / "out")
+        self.assertEqual(code, 0, report)
+        scan = report["privacyScan"]
+        stage_files = sum(1 for p in Path(report["stageDir"]).rglob("*") if p.is_file())
+        self.assertGreaterEqual(scan["files"], stage_files + 4)  # the payload plus the server bundle
+        self.assertEqual(scan["denylistEntries"], 0)
+
+    def test_leak_in_a_payload_config_is_refused(self):
+        payload = self.payload()
+        put(payload, "ui/config.json", json.dumps({"api": "http://" + self.LEAK_IP + ":8080/"}) + "\n")
+        out = self.tmp / "out"
+        code, report = self.build(payload, out)
+        message = self.assert_privacy_refused(code, report, out, self.LEAK_IP)
+        self.assertIn("payload/ui/config.json", message)
+        self.assertIn("[private-ip]", message)
+
+    def test_leak_in_the_server_env_template_is_refused(self):
+        server = write_server(self.tmp / "server")
+        secret = "a8F3k2L9" + "q0Z7x6C5v4B1"
+        (server / ".env.example").write_text("HELEN_API_TOKEN=" + secret + "\n", encoding="utf-8")
+        out = self.tmp / "out"
+        code, report = self.build(self.payload(), out, server=server)
+        message = self.assert_privacy_refused(code, report, out, secret)
+        self.assertIn("server/.env.example", message)
+        self.assertIn("[secret]", message)
+
+    def test_utf16_leak_inside_a_binary_is_refused(self):
+        payload = self.payload()
+        wide = (DRIVE + "\\" + "dev" + "\\" + "helen").encode("utf-16-le")
+        put(payload, f"modules/{MODULE_IDS[0]}/lib/native.dll", pe_image()[:1024] + wide + b"\0" * 64)
+        out = self.tmp / "out"
+        code, report = self.build(payload, out)
+        message = self.assert_privacy_refused(code, report, out, "dev\\helen")
+        self.assertIn("[dev-drive-path]", message)
+
+    def test_folders_a_repository_scan_skips_are_scanned_in_the_payload(self):
+        payload = self.payload()
+        put(payload, "ui/vendor/__pycache__/notes.txt", "ip " + self.LEAK_IP + "\n")
+        out = self.tmp / "out"
+        code, report = self.build(payload, out)
+        if code == 0:  # the transient-folder filter dropped it before staging, which is also safe
+            self.assertFalse(any("__pycache__" in p.as_posix() for p in Path(report["stageDir"]).rglob("*")))
+        else:
+            self.assert_privacy_refused(code, report, out, self.LEAK_IP)
+
+    def test_denylist_terms_from_the_environment_and_files(self):
+        payload = self.payload()
+        put(payload, "ui/about.txt", "Built for " + TERM.title() + " Labs\n")
+        out = self.tmp / "out"
+        code, report = self.build(payload, out, env={BR.scanner().DENYLIST_ENV: TERM})
+        self.assert_privacy_refused(code, report, out, TERM)
+        listed = write_json(self.tmp / "list.json", {})  # placeholder path, replaced below
+        listed.write_text(TERM + "\n", encoding="utf-8")
+        code, report = self.build(payload, out, "--denylist", listed)
+        self.assert_privacy_refused(code, report, out, TERM)
+        code, report = self.build(payload, out)
+        self.assertEqual(code, 0, report)
+
+    def test_leaking_file_names_are_redacted_in_the_refusal(self):
+        payload = self.payload()
+        put(payload, f"ui/{TERM}-notes.txt", "fine\n")
+        out = self.tmp / "out"
+        code, report = self.build(payload, out, env={BR.scanner().DENYLIST_ENV: TERM})
+        message = self.assert_privacy_refused(code, report, out, TERM)
+        self.assertIn("[redacted-", message)
+
+    def test_require_denylist_fails_closed(self):
+        out = self.tmp / "out"
+        payload = self.payload()
+        for label, env in (("no source", {}), ("empty secret", {BR.scanner().DENYLIST_ENV: ""}),
+                           ("comment-only secret", {BR.scanner().DENYLIST_ENV: "# none\n"})):
+            with self.subTest(label):
+                code, report = self.build(payload, out, "--require-denylist", env=env)
+                self.assert_privacy_refused(code, report, out)
+                self.assertIn("denylist", report["error"]["message"])
+        code, report = self.build(payload, out, "--require-denylist", env={BR.scanner().DENYLIST_ENV: TERM})
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["privacyScan"]["denylistEntries"], 1)
+
+    def test_manifest_with_a_leak_is_refused_before_it_is_written(self):
+        doc = manifest_doc()
+        doc["wave1Core"]["components"][0]["name"] = "Launcher by " + TERM
+        out = self.tmp / "out"
+        code, report = self.build(self.payload(), out, manifest=write_json(self.tmp / "m.json", doc),
+                                  env={BR.scanner().DENYLIST_ENV: TERM})
+        message = self.assert_privacy_refused(code, report, out, TERM)
+        self.assertIn(BR.MANIFEST_NAME, message)
+
+
+# ---------------------------------------------------------------------------
+# Module manager limits, the build lock and private staging
+# ---------------------------------------------------------------------------
+
+class LimitsLockAndStagingTests(TempCase):
+    def test_archive_limits_match_the_module_manager(self):
+        limits = BR.module_limits()
+        self.assertEqual((limits.archive_bytes, limits.unpacked_bytes, limits.entries),
+                         (MM.MAX_ARCHIVE_BYTES, MM.MAX_UNPACKED_BYTES, MM.MAX_ENTRIES))
+        self.assertEqual((limits.archive_bytes, limits.unpacked_bytes, limits.entries),
+                         (1024 ** 3, 4 * 1024 ** 3, 20000))
+        self.assertEqual(Path(BR.module_manager().__file__).resolve(), (support.WINDOWS_DIR / "module_manager.py").resolve())
+
+    def test_module_archive_over_the_entry_limit_is_refused(self):
+        out = self.tmp / "out"
+        with mock.patch.object(BR.module_manager(), "MAX_ENTRIES", 2):
+            code, report = self.build(self.payload(), out)
+        self.assert_refused(code, report, "unsafe-input")
+        self.assertIn("entries", report["error"]["message"])
+        self.assertFalse(out.exists())
+
+    def test_module_archive_over_the_unpacked_limit_is_refused(self):
+        out = self.tmp / "out"
+        with mock.patch.object(BR.module_manager(), "MAX_UNPACKED_BYTES", 8):
+            code, report = self.build(self.payload(), out)
+        self.assert_refused(code, report, "unsafe-input")
+        self.assertIn("unpacks to more than 8 bytes", report["error"]["message"])
+
+    def test_held_lock_refuses_a_second_build_and_is_left_alone(self):
+        out = self.tmp / "out"
+        lock = self.tmp / f".out{BR.LOCK_SUFFIX}"
+        lock.write_text("12345\n", encoding="ascii")
+        code, report = self.build(self.payload(), out)
+        self.assert_refused(code, report, "locked")
+        self.assertEqual(lock.read_text(encoding="ascii"), "12345\n")
+        self.assertFalse(out.exists())
+
+    def test_no_lock_or_work_folder_is_left_after_success_or_failure(self):
+        def leftovers() -> list[str]:
+            return sorted(p.name for p in self.tmp.iterdir() if p.name.startswith(".out"))
+
+        code, report = self.build(self.payload(), self.tmp / "out")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(leftovers(), [])
+        self.assertEqual(sorted(p.name for p in (self.tmp / "out").iterdir()),
+                         sorted([BR.STAGE_DIRNAME, BR.DIST_DIRNAME, BR.REPORT_NAME]))
+        self.assertEqual(Path(report["distDir"]), self.tmp / "out" / BR.DIST_DIRNAME)
+        shutil.rmtree(self.tmp / "out")
+        code, report = self.build(self.payload("p2"), self.tmp / "out", "--expect-version", "9.9.9")
+        self.assertNotEqual(code, 0)
+        payload = self.payload("p3")
+        put(payload, "ui/leak.txt", "ip " + ".".join(["10", "9", "8", "7"]) + "\n")
+        code, report = self.build(payload, self.tmp / "out")
+        self.assert_refused(code, report, "privacy-leak")
+        self.assertEqual(leftovers(), [])
+        self.assertFalse((self.tmp / "out").exists())
+
+    def test_out_that_appears_during_the_build_is_not_overwritten(self):
+        out = self.tmp / "out"
+        real = BR._build_in
+
+        def build_then_race(*args, **kwargs):
+            result = real(*args, **kwargs)
+            out.mkdir()
+            (out / "other.txt").write_text("someone else\n", encoding="utf-8")
+            return result
+
+        with mock.patch.object(BR, "_build_in", build_then_race):
+            code, report = self.build(self.payload(), out)
+        self.assert_refused(code, report, "unsafe-target")
+        self.assertEqual(sorted(p.name for p in out.iterdir()), ["other.txt"])
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith(".out")), [])
+
+    def test_payload_changed_after_the_private_copy_does_not_reach_the_release(self):
+        payload = self.payload()
+        original = (payload / "ui" / "index.html").read_bytes()
+        real = BR.check_payload
+
+        def swap_then_check(root, layout):
+            (payload / "ui" / "index.html").write_text("<!-- swapped after copy -->\n", encoding="utf-8")
+            put(payload, "ui/late.js", "late\n")
+            return real(root, layout)
+
+        with mock.patch.object(BR, "check_payload", swap_then_check):
+            code, report = self.build(payload, self.tmp / "out")
+        self.assertEqual(code, 0, report)
+        stage = Path(report["stageDir"])
+        self.assertEqual((stage / "ui" / "index.html").read_bytes(), original)
+        self.assertFalse((stage / "ui" / "late.js").exists())
+
+    def test_input_archive_swapped_after_hashing_is_not_unpacked(self):
+        source = self.payload()
+        archive = self.tmp / "payload.zip"
+        digest = zip_folder(source, archive)
+        evil = self.tmp / "evil"
+        write_payload(evil)
+        put(evil, "ui/index.html", "<!-- swapped archive -->\n")
+        real = BR.check_zip_stream
+
+        def swap_then_check(handle, size, label, limits=None):
+            zip_folder(evil, self.tmp / "evil.zip")
+            os.replace(self.tmp / "evil.zip", archive)
+            return real(handle, size, label, limits)
+
+        with mock.patch.object(BR, "check_zip_stream", swap_then_check):
+            code, report = run_json("build", "--input-archive", archive, "--input-sha256", digest,
+                                    "--out", self.tmp / "out")
+        self.assertEqual(code, 0, report)
+        stage = Path(report["stageDir"])
+        self.assertEqual((stage / "ui" / "index.html").read_bytes(), (source / "ui" / "index.html").read_bytes())
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith(".out")), [])
+
+
+# ---------------------------------------------------------------------------
+# Transient Windows refusals while publishing (virus scanner or indexer holding a fresh file)
+# ---------------------------------------------------------------------------
+
+def win_error(winerror: int) -> PermissionError:
+    """A PermissionError shaped like the one Windows raises; works on every platform."""
+    exc = PermissionError(13, "Access is denied" if winerror == 5 else "The file is in use by another process")
+    exc.winerror = winerror
+    return exc
+
+
+class PublishRetryTests(TempCase):
+    NAMES = (BR.STAGE_DIRNAME, BR.DIST_DIRNAME, BR.REPORT_NAME)
+
+    def setUp(self) -> None:
+        super().setUp()
+        windows = mock.patch.object(BR, "_ON_WINDOWS", True)
+        windows.start()
+        self.addCleanup(windows.stop)
+        # Record every pause but still wait, so a real refusal from this PC's virus scanner is
+        # retried exactly as it would be outside the tests.
+        sleeper = mock.patch.object(BR, "_sleep", side_effect=time.sleep)
+        self.pause = sleeper.start()
+        self.addCleanup(sleeper.stop)
+        self.work = self.tmp / "work"
+        put(self.work, f"{BR.STAGE_DIRNAME}/runtime/python/python.exe", "stage file\n")
+        put(self.work, f"{BR.DIST_DIRNAME}/{BR.SUMS_NAME}", "sums file\n")
+        put(self.work, BR.REPORT_NAME, "{}\n")
+        self.out = self.tmp / "out"
+        self.before = self.files(self.work)
+
+    @staticmethod
+    def files(root: Path) -> dict[str, bytes]:
+        return {p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+    @staticmethod
+    def flaky_replace(refusals: dict[str, list[BaseException]]) -> tuple[object, list[tuple[str, str]]]:
+        """Patch os.replace so each move whose destination is "<folder name>/<name>" in refusals first
+        raises the queued errors. The log records every try: "injected", "refused" (a real error,
+        such as this PC's virus scanner holding the file) or "moved"."""
+        real = os.replace
+        log: list[tuple[str, str]] = []
+
+        def replace(src, dst):
+            key = f"{Path(dst).parent.name}/{Path(dst).name}"
+            queue = refusals.get(key)
+            if queue:
+                log.append((key, "injected"))
+                raise queue.pop(0)
+            try:
+                result = real(src, dst)
+            except OSError:
+                log.append((key, "refused"))
+                raise
+            log.append((key, "moved"))
+            return result
+
+        return mock.patch.object(BR.os, "replace", side_effect=replace), log
+
+    @staticmethod
+    def expected_pauses(log: list[tuple[str, str]]) -> list[float]:
+        """The pauses retry_transient takes for log: a failed try that is followed by another try of the
+        same move pauses first, and the pause doubles (up to RETRY_MAX_DELAY) within one move."""
+        pauses, delay = [], BR.RETRY_FIRST_DELAY
+        for (key, outcome), (next_key, _) in zip(log, log[1:] + [("", "")]):
+            if outcome != "moved" and next_key == key:
+                pauses.append(delay)
+                delay = min(delay * 2, BR.RETRY_MAX_DELAY)
+            else:
+                delay = BR.RETRY_FIRST_DELAY
+        return pauses
+
+    def assert_rolled_back(self) -> None:
+        self.assertEqual(self.files(self.work), self.before)
+        self.assertEqual(sorted(p.name for p in self.work.iterdir()), sorted(self.NAMES))
+        self.assertFalse(self.out.exists())
+
+    def test_retry_policy_matches_the_installer_scripts(self):
+        def policy(module):
+            return (module.TRANSIENT_WINERRORS, module.RETRY_ATTEMPTS, module.RETRY_FIRST_DELAY, module.RETRY_MAX_DELAY)
+
+        self.assertEqual(policy(BR), ((5, 32), 8, 0.01, 0.25))
+        self.assertEqual(policy(BR), policy(MM))
+        self.assertEqual(policy(BR), policy(WIZ))
+
+    def test_winerror_5_and_32_on_every_move_are_retried_until_publish_succeeds(self):
+        patch, log = self.flaky_replace({
+            f"out/{BR.STAGE_DIRNAME}": [win_error(32), win_error(5)],
+            f"out/{BR.DIST_DIRNAME}": [win_error(5)],
+            f"out/{BR.REPORT_NAME}": [win_error(32)],
+        })
+        with patch:
+            BR._publish(self.work, self.out, self.NAMES)
+        self.assertEqual(self.files(self.out), self.before)
+        self.assertEqual(list(self.work.iterdir()), [])
+        injected = [key for key, outcome in log if outcome == "injected"]
+        self.assertEqual(injected, [f"out/{BR.STAGE_DIRNAME}"] * 2 + [f"out/{BR.DIST_DIRNAME}", f"out/{BR.REPORT_NAME}"])
+        self.assertEqual([key for key, outcome in log if outcome == "moved"], [f"out/{name}" for name in self.NAMES])
+        pauses = [c.args[0] for c in self.pause.call_args_list]
+        self.assertEqual(pauses, self.expected_pauses(log))
+        self.assertEqual(pauses[:2], [BR.RETRY_FIRST_DELAY, BR.RETRY_FIRST_DELAY * 2])
+
+    def test_other_errors_fail_at_once_without_a_pause_and_roll_back(self):
+        for error in (OSError(28, "No space left on device"), PermissionError(13, "Permission denied"),
+                      win_error(1224), FileExistsError(17, "File exists"), FileNotFoundError(2, "No such file")):
+            with self.subTest(error=repr(error)):
+                self.pause.reset_mock()
+                patch, log = self.flaky_replace({f"out/{BR.DIST_DIRNAME}": [error]})
+                with patch, self.assertRaises(type(error)) as caught:
+                    BR._publish(self.work, self.out, self.NAMES)
+                self.assertIs(caught.exception, error)
+                self.assertEqual([outcome for key, outcome in log if key == f"out/{BR.DIST_DIRNAME}"], ["injected"])
+                # Only a real refusal from this PC's virus scanner (logged "refused") may cause a pause.
+                self.assertEqual([c.args[0] for c in self.pause.call_args_list], self.expected_pauses(log))
+                self.assert_rolled_back()
+
+    def test_retries_are_bounded_and_the_move_back_is_retried_too(self):
+        patch, log = self.flaky_replace({
+            f"out/{BR.DIST_DIRNAME}": [win_error(32) for _ in range(BR.RETRY_ATTEMPTS)],
+            f"work/{BR.STAGE_DIRNAME}": [win_error(5)],
+        })
+        with patch, self.assertRaises(PermissionError) as caught:
+            BR._publish(self.work, self.out, self.NAMES)
+        self.assertEqual(caught.exception.winerror, 32)
+        injected = [key for key, outcome in log if outcome == "injected"]
+        self.assertEqual(injected, [f"out/{BR.DIST_DIRNAME}"] * BR.RETRY_ATTEMPTS + [f"work/{BR.STAGE_DIRNAME}"])
+        pauses = [c.args[0] for c in self.pause.call_args_list]
+        self.assertEqual(pauses, self.expected_pauses(log))
+        self.assertLess(sum(pauses), 1.0)
+        self.assert_rolled_back()
+
+    def test_off_windows_nothing_is_retried(self):
+        tries = []
+
+        def always_busy():
+            tries.append(1)
+            raise win_error(32)
+
+        with mock.patch.object(BR, "_ON_WINDOWS", False), self.assertRaises(PermissionError):
+            BR.retry_transient(always_busy)
+        self.assertEqual((len(tries), self.pause.call_count), (1, 0))
+
+    def test_build_publishes_through_brief_refusals_of_the_moves_and_the_checksum_file(self):
+        patch, log = self.flaky_replace({
+            f"{BR.DIST_DIRNAME}/{BR.SUMS_NAME}": [win_error(5)],
+            f"out/{BR.DIST_DIRNAME}": [win_error(32), win_error(5)],
+        })
+        with patch:
+            code, report = self.build(self.payload(), self.out)
+        self.assertEqual(code, 0, report)
+        injected = [key for key, outcome in log if outcome == "injected"]
+        self.assertEqual(injected, [f"{BR.DIST_DIRNAME}/{BR.SUMS_NAME}"] + [f"out/{BR.DIST_DIRNAME}"] * 2)
+        self.assertEqual([c.args[0] for c in self.pause.call_args_list], self.expected_pauses(log))
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()), sorted(self.NAMES))
+        code, verified = run_json("verify", "--dist", self.out / BR.DIST_DIRNAME)
+        self.assertEqual(code, 0, verified)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name.startswith(".out")), [])
 
 
 # ---------------------------------------------------------------------------
@@ -1173,12 +1791,118 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertRegex(self.text, r"(?m)^    branches: \[main\]")
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
 
+    def step_named(self, job: str, name: str) -> dict:
+        for step in self.jobs[job]["steps"]:
+            if step.get("name") == name:
+                return step
+        self.fail(f"no {job} step is named {name!r}")
+
+    def workflow_env(self) -> dict[str, str]:
+        block = re.search(r"(?m)^env:\n((?:  \S.*\n)+)", self.text)
+        self.assertIsNotNone(block, "the workflow has no top-level env block")
+        return dict(line.strip().split(": ", 1) for line in block.group(1).splitlines())
+
+    @staticmethod
+    def branches(run: str) -> tuple[str, str]:
+        """(tag branch, other branch) of a run script built as: if RELEASE_BUILD; then ...; else ...; fi."""
+        head, _, tail = run.partition('if [ "$RELEASE_BUILD" = "true" ]; then\n')
+        tag, _, other = tail.partition("\nelse\n")
+        return tag, other.partition("\nfi")[0]
+
     def test_checks_job_runs_the_three_gates(self):
-        runs = [step.get("run", "") for step in self.jobs["checks"]["steps"]]
+        runs = "\n".join(step.get("run", "") for step in self.jobs["checks"]["steps"])
         for command in ("python -I -B -m unittest discover -s tests -v", "python -I -B tools/privacy_leak_scan.py",
                         "python -I -B tools/validate_manifest.py manifest.json"):
             self.assertIn(command, runs)
         self.assertIn("windows-latest", self.jobs["checks"]["keys"]["runs-on"])
+
+    def test_release_flag_is_defined_once_for_every_job(self):
+        self.assertEqual(self.workflow_env()["RELEASE_BUILD"], "${{ startsWith(github.ref, 'refs/tags/v') }}")
+        for name, job in self.jobs.items():
+            self.assertNotIn("RELEASE_BUILD:", job["text"], name)
+
+    def test_no_run_script_holds_an_expression(self):
+        for job, step in self.run_steps():
+            with self.subTest(job=job, step=step.get("name")):
+                self.assertNotIn("${{", step["run"])
+        for line in self.text.splitlines():
+            if "secrets." in line and not line.lstrip().startswith("#"):
+                self.assertRegex(line, r"^ +[A-Z0-9_]+: \$\{\{ secrets\.[A-Z0-9_]+( != '' && secrets\.[A-Z0-9_]+ != '')? \}\}$")
+
+    def test_repository_leak_scan_requires_the_denylist_on_tags(self):
+        step = self.step_named("checks", "Privacy leak scan")
+        self.assertEqual(step["shell"], "bash")
+        self.assertIn("HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}", step["env"])
+        tag, other = self.branches(step["run"])
+        self.assertEqual(tag.strip(), "python -I -B tools/privacy_leak_scan.py --require-denylist")
+        self.assertEqual(other.strip(), "python -I -B tools/privacy_leak_scan.py")
+
+    def test_staged_payload_is_leak_scanned_before_packing_signing_and_upload(self):
+        build = self.step_index("build_release.py build")
+        scan = self.step_index("tools/privacy_leak_scan.py --payload build/ci/out/stage")
+        compiles = [i for i, s in enumerate(self.build_steps) if '"%ISCC%"' in s.get("run", "")]
+        certificate = next(i for i, s in enumerate(self.build_steps) if s.get("name") == "Prepare signing certificate")
+        upload = next(i for i, s in enumerate(self.build_steps) if s.get("uses", "").startswith("actions/upload-artifact"))
+        self.assertLess(build, scan)
+        self.assertLess(scan, min(compiles + [certificate, upload]))
+        step = self.build_steps[scan]
+        self.assertEqual(step["shell"], "bash")
+        self.assertIn("HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}", step["env"])
+        run = step["run"]
+        self.assertIn('if [ "$RELEASE_BUILD" = "true" ]; then\nrequire="--require-denylist"\nfi', run)
+        self.assertIn("python -I -B tools/privacy_leak_scan.py --payload build/ci/out/stage $require", run)
+        self.assertIn("python -I -B tools/privacy_leak_scan.py --payload build/ci/out/dist manifest.json $require", run)
+        self.assertEqual(SCAN.DENYLIST_ENV, "HELEN_LEAKSCAN_DENYLIST")
+
+    def test_tag_build_uses_the_pins_and_requires_the_denylist(self):
+        step = self.build_steps[self.step_index("build_release.py build")]
+        self.assertIn("HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}", step["env"])
+        tag, other = self.branches(step["run"])
+        for flag in ("--release", "--expect-version", "--pins-file \"$pins\"", "--require-denylist",
+                     '--input-sha256 "$PAYLOAD_SHA256"'):
+            self.assertIn(flag, tag)
+        self.assertIn('pins="$(cygpath -w "$temp/helen-release-pins.json")"', tag)
+        for flag in ("--release", "--pins-file", "--require-denylist"):
+            self.assertNotIn(flag, other)
+
+    def test_release_pins_come_from_a_repository_variable(self):
+        step = self.step_named("build", "Write release pins")
+        self.assertEqual(step["if"], "env.RELEASE_BUILD == 'true'")
+        self.assertEqual(step["shell"], "bash")
+        self.assertEqual(step["env"], "RELEASE_PINS: ${{ vars.HELEN_RELEASE_PINS }}")
+        run = step["run"].removeprefix("|").lstrip("\n")
+        self.assertTrue(run.startswith('if [ -z "$RELEASE_PINS" ]; then\necho "::error::'), run)
+        self.assertIn(BR.PINS_SCHEMA, run)
+        self.assertIn('pins="$(cygpath -u "$RUNNER_TEMP")/helen-release-pins.json"', run)
+        self.assertIn("printf '%s\\n' \"$RELEASE_PINS\" > \"$pins\"", run)
+        order = [self.build_steps.index(step), self.step_index("build_release.py build"),
+                 self.step_index("--strict-release")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("vars.HELEN_RELEASE_PINS", self.text.split("\nname: release")[0])
+
+    def test_signing_password_reaches_signtool_only_through_env(self):
+        holders = [s.get("name") for s in self.build_steps if "HELEN_SIGNING_PFX_PASSWORD }}" in s.get("env", "")]
+        self.assertEqual(holders, ["Prepare signing certificate", "Compile and sign installer"])
+        self.assertNotIn("%SIGN_PASSWORD%", self.text)
+        prepare = self.step_named("build", "Prepare signing certificate")["run"]
+        guard = prepare.index('case "$SIGN_PASSWORD" in')
+        for pattern in ("*'\"'*", "*$'\\r'*", "*$'\\n'*", "*\\\\)"):
+            self.assertIn(pattern, prepare[guard:prepare.index("esac")])
+        self.assertLess(guard, prepare.index("base64 --decode"))
+        sign = self.step_named("build", "Compile and sign installer")["run"]
+        self.assertLess(sign.index("setlocal EnableExtensions EnableDelayedExpansion"), sign.index('"%ISCC%"'))
+        self.assertIn("/p $q!SIGN_PASSWORD:$=$$!$q $f", sign)
+        self.assertIn('"%ISCC%" /Q ', sign)
+        self.assertEqual(sign.count("SIGN_PASSWORD"), 1)
+
+    def test_unsigned_tag_build_is_flagged_in_the_log_and_the_notes(self):
+        tag, other = self.branches(self.step_named("build", "Record signing state")["run"])
+        self.assertTrue(tag.strip().startswith("echo \"::warning::UNSIGNED release draft"), tag)
+        self.assertIn("CONSTRAINTS.md section 4", tag)
+        self.assertIn("::notice::", other)
+        notes = self.step_named("release", "Create draft release")["run"]
+        self.assertIn("UNSIGNED BUILD. Do not publish", notes)
+        self.assertIn('if [ "$SIGNED" = "true" ]', notes)
 
     def test_every_python_call_is_isolated(self):
         for job, step in self.run_steps():
@@ -1216,7 +1940,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
     def test_release_tags_get_strict_validation(self):
         step = self.build_steps[self.step_index("--strict-release")]
         self.assertIn('if [ "$RELEASE_BUILD" = "true" ]', step["run"])
-        self.assertIn("RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') }}", self.jobs["build"]["text"])
         release_runs = "\n".join(s.get("run", "") for s in self.jobs["release"]["steps"])
         self.assertIn("validate_manifest.py --strict-release release/dist/manifest.json", release_runs)
         self.assertIn("build_release.py verify --dist release/dist", release_runs)
