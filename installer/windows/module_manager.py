@@ -31,8 +31,14 @@ Safety rules:
     and then replaced atomically. A failure part-way through restores the previous module folder,
     the state file and its backup.
   * A malformed installed-modules.json stops every command before anything is written.
+  * A virus scanner or the search indexer can hold a freshly written file for a moment. Windows
+    then refuses the rename or delete with "access denied" or "sharing violation"; only those
+    two errors are retried briefly. Every other error stops the command at once.
 
-Exit codes: 0 success, 2 refused (validation, checksum or safety), 1 usage or I/O error.
+Exit codes (the same convention as first_run_wizard.py and the tools/ checkers):
+  0  success
+  2  refused (validation, checksum or safety); nothing was changed
+  1  usage or I/O error (every change was rolled back)
 """
 from __future__ import annotations
 
@@ -79,6 +85,15 @@ MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_UNPACKED_BYTES = 4 * 1024 * 1024 * 1024
 MAX_ENTRIES = 20000
 CHUNK_BYTES = 1 << 20
+
+# Windows refuses a rename or delete for a moment while another program (virus scanner, search
+# indexer, backup agent) has the file open. Only these two codes are retried, only on Windows.
+TRANSIENT_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+RETRY_ATTEMPTS = 8
+RETRY_FIRST_DELAY = 0.01  # seconds; doubles after each refusal
+RETRY_MAX_DELAY = 0.25  # worst case about 0.8 s in total before the error is raised
+_ON_WINDOWS = os.name == "nt"
+_sleep = time.sleep
 
 # Wave 1 Core ids that are protected even if a manifest forgets to list them.
 REQUIRED_CORE_IDS = ("desktop-launcher", "operating-layer", "mnemonic-vault", "gut-layer")
@@ -474,6 +489,33 @@ def read_bytes_or_none(path: Path) -> bytes | None:
         return None
 
 
+def is_transient_error(exc: BaseException) -> bool:
+    """True only for the brief Windows refusals another program's open handle causes."""
+    return (_ON_WINDOWS and isinstance(exc, PermissionError)
+            and getattr(exc, "winerror", None) in TRANSIENT_WINERRORS)
+
+
+def retry_transient(action: Callable[..., Any], *args: Any) -> Any:
+    """Run action(*args); retry with a short, growing pause while Windows reports a transient
+    refusal. Any other error, or the last refusal, is raised at once."""
+    delay = RETRY_FIRST_DELAY
+    attempt = 1
+    while True:
+        try:
+            return action(*args)
+        except PermissionError as exc:
+            if attempt >= RETRY_ATTEMPTS or not is_transient_error(exc):
+                raise
+        _sleep(delay)
+        attempt += 1
+        delay = min(delay * 2, RETRY_MAX_DELAY)
+
+
+def _replace(src: Path | str, dst: Path | str) -> None:
+    """Rename in one step on the same volume, retrying only the transient Windows refusals."""
+    retry_transient(os.replace, src, dst)
+
+
 def atomic_write(path: Path, data: bytes) -> None:
     """Write next to the target, flush to disk, then replace in one step."""
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".helen-tmp", dir=str(path.parent))
@@ -482,10 +524,10 @@ def atomic_write(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        _replace(tmp, path)
     except BaseException:
         try:
-            os.unlink(tmp)
+            retry_transient(os.unlink, tmp)
         except OSError:
             pass
         raise
@@ -494,24 +536,11 @@ def atomic_write(path: Path, data: bytes) -> None:
 def _restore(path: Path, data: bytes | None) -> None:
     if data is None:
         try:
-            path.unlink()
+            retry_transient(os.unlink, path)
         except FileNotFoundError:
             pass
     else:
         atomic_write(path, data)
-
-
-def _replace(src: Path, dst: Path) -> None:
-    """Rename in one step on the same volume. A virus scanner can hold a fresh file for a moment on
-    Windows, so a refused rename is retried briefly before it counts as a failure."""
-    for attempt in range(6):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if os.name != "nt" or attempt == 5:
-                raise
-            time.sleep(0.05 * (attempt + 1))
 
 
 def _rmtree(path: Path) -> None:
@@ -520,7 +549,7 @@ def _rmtree(path: Path) -> None:
             return
         try:
             os.chmod(target, stat.S_IWRITE)
-            func(target)
+            retry_transient(func, target)
         except OSError:
             raise exc from None
 
@@ -540,7 +569,7 @@ def _rmtree_quiet(path: Path) -> str | None:
 
 def _rmdir_if_empty(path: Path) -> None:
     try:
-        path.rmdir()
+        retry_transient(os.rmdir, path)
     except OSError:
         pass
 

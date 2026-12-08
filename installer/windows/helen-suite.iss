@@ -2,6 +2,9 @@
 ;
 ; Build (CI release job, windows-latest):
 ;   ISCC.exe /DAppVersion=<x.y.z> /DStageDir=<staged payload folder> installer\windows\helen-suite.iss
+; installer\windows\build_release.py stages that payload, checks it against the [Files] layout
+; below and writes the release manifest (module digests filled in) that CI passes as
+; /DManifestFile=<release manifest>. Without /DManifestFile the repository manifest.json is used.
 ;
 ; Per-user install into {localappdata}\Helen with no administrator rights. The only programs
 ; it runs are the bundled python.exe (isolated mode, through Run-First-Run-Wizard.cmd) and
@@ -32,7 +35,9 @@
 #ifndef LauncherExe
   #define LauncherExe "HelenLauncher.exe"
 #endif
-#define ManifestFile "..\..\manifest.json"
+#ifndef ManifestFile
+  #define ManifestFile "..\..\manifest.json"
+#endif
 
 [Setup]
 AppId=HelenSuiteDesktop
@@ -80,6 +85,7 @@ Name: "core\operating_layer"; Description: "Shared skills and rules shelf"; Type
 Name: "core\mnemonic_vault"; Description: "MnemonicVault memory, hooks and MCP server"; Types: core custom; Flags: fixed
 Name: "core\gut_layer"; Description: "GutLayer MCP sidecar"; Types: core custom; Flags: fixed
 Name: "core\first_run_wizard"; Description: "First-Run Setup Wizard"; Types: core custom; Flags: fixed
+Name: "core\module_manager"; Description: "Optional module manager (add, upgrade or remove Wave 2 modules later)"; Types: core custom; Flags: fixed
 Name: "core\python_runtime"; Description: "Embedded Python runtime (private to Helen)"; Types: core custom; Flags: fixed
 ; Wave 2 optional modules (manifest.json wave2OptionalModules): unticked by default, each one
 ; selectable on its own. Inno component names cannot start with a digit or contain "-", so the
@@ -109,6 +115,9 @@ Source: "{#StageDir}\mnemonic-vault\*"; DestDir: "{app}\mnemonic-vault"; Compone
 Source: "{#StageDir}\gut-layer\*"; DestDir: "{app}\gut-layer"; Components: core\gut_layer; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "first_run_wizard.py"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
 Source: "Run-First-Run-Wizard.cmd"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
+; Wave 2 module manager, run later as: runtime\python\python.exe -I -B wizard\module_manager.py list
+; It reads {app}\manifest.json and writes only {app}\modules and {app}\State\installed-modules.json.
+Source: "module_manager.py"; DestDir: "{app}\wizard"; Components: core\module_manager; Flags: ignoreversion
 Source: "{#ManifestFile}"; DestDir: "{app}"; DestName: "manifest.json"; Components: core; Flags: ignoreversion
 ; Wave 2 optional modules
 Source: "{#StageDir}\modules\3d-engine\*"; DestDir: "{app}\modules\3d-engine"; Components: modules\engine_3d; Flags: ignoreversion recursesubdirs createallsubdirs

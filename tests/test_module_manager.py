@@ -13,6 +13,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 import warnings
 import zipfile
@@ -641,6 +642,130 @@ class RollbackTests(unittest.TestCase):
         with mock.patch.object(MM, "atomic_write", side_effect=flaky):
             code, report = self.box.run("remove", "--module", "3d-engine")
         self.assert_restored(code, report)
+
+
+# ---------------------------------------------------------------------------
+# Transient Windows refusals (virus scanner or indexer holding a fresh file)
+# ---------------------------------------------------------------------------
+
+def win_error(winerror: int) -> PermissionError:
+    """A PermissionError shaped like the one Windows raises; works on every platform."""
+    exc = PermissionError(13, "Access is denied" if winerror == 5 else "The file is in use by another process")
+    exc.winerror = winerror
+    return exc
+
+
+class TransientRetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        windows = mock.patch.object(MM, "_ON_WINDOWS", True)
+        windows.start()
+        self.addCleanup(windows.stop)
+        # Record every pause but still wait, so a real refusal from this PC's virus scanner is
+        # retried exactly as it would be outside the tests.
+        sleeper = mock.patch.object(MM, "_sleep", side_effect=time.sleep)
+        self.pause = sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    def test_only_winerror_5_and_32_are_retried(self):
+        failures = [win_error(32), win_error(5)]
+        calls = []
+
+        def action(value):
+            calls.append(value)
+            if failures:
+                raise failures.pop(0)
+            return value * 2
+
+        self.assertEqual(MM.retry_transient(action, 21), 42)
+        self.assertEqual(calls, [21, 21, 21])
+        self.assertEqual([c.args[0] for c in self.pause.call_args_list],
+                         [MM.RETRY_FIRST_DELAY, MM.RETRY_FIRST_DELAY * 2])
+        for error in (OSError(28, "No space left on device"), PermissionError(13, "Permission denied"),
+                      win_error(1224), FileExistsError(17, "File exists")):
+            with self.subTest(error=repr(error)):
+                self.pause.reset_mock()
+                tries = []
+
+                def refuse(error=error):
+                    tries.append(1)
+                    raise error
+
+                with self.assertRaises(type(error)):
+                    MM.retry_transient(refuse)
+                self.assertEqual((len(tries), self.pause.call_count), (1, 0))
+
+    def test_retries_are_bounded_and_skipped_off_windows(self):
+        tries = []
+
+        def always_busy():
+            tries.append(1)
+            raise win_error(32)
+
+        with self.assertRaises(PermissionError):
+            MM.retry_transient(always_busy)
+        self.assertEqual(len(tries), MM.RETRY_ATTEMPTS)
+        self.assertLess(sum(c.args[0] for c in self.pause.call_args_list), 1.0)
+        tries.clear()
+        with mock.patch.object(MM, "_ON_WINDOWS", False), self.assertRaises(PermissionError):
+            MM.retry_transient(always_busy)
+        self.assertEqual(len(tries), 1)
+
+    def test_upgrade_survives_brief_refusals_of_the_swap_and_the_state_file(self):
+        box = Box(self)
+        self.assertEqual(box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        protected = box.protected()
+        real = os.replace
+        refused: list[str] = []
+
+        def replace(src, dst):
+            if Path(src).name == "payload" and "payload" not in refused:
+                refused.append("payload")
+                raise win_error(32)
+            if Path(dst).name == "installed-modules.json" and refused.count("state") < 2:
+                refused.append("state")
+                raise win_error(5)
+            return real(src, dst)
+
+        with mock.patch("os.replace", side_effect=replace):
+            code, report = box.install("3d-engine", V2, "engine-v2.zip", command="upgrade")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["module"]["result"], "upgraded")
+        self.assertEqual(refused, ["payload", "state", "state"])
+        self.assertEqual(box.module_files("3d-engine"), expected_files(V2))
+        state = json.loads(box.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["modules"]["3d-engine"]["sha256"], sha256((box.downloads / "engine-v2.zip").read_bytes()))
+        self.assertEqual(box.protected(), protected)
+        self.assertEqual(box.work_folders(), [])
+
+    def test_rollback_completes_when_the_restore_is_briefly_refused(self):
+        box = Box(self)
+        self.assertEqual(box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        v2_path, v2_digest = box.archive("engine-v2.zip", V2)
+        before, before_tree = box.files(), box.tree()
+        real_write, real_replace = MM.atomic_write, os.replace
+        refused: list[str] = []
+
+        def flaky_write(path, data):
+            if Path(path).name == "installed-modules.json":
+                raise OSError(28, "No space left on device")
+            return real_write(path, data)
+
+        def replace(src, dst):  # putting the previous module folder back is refused once
+            if Path(src).name.startswith(".old-3d-engine-") and not refused:
+                refused.append(str(dst))
+                raise win_error(32)
+            return real_replace(src, dst)
+
+        with mock.patch.object(MM, "atomic_write", side_effect=flaky_write), \
+                mock.patch("os.replace", side_effect=replace):
+            code, report = box.run("upgrade", "--module", "3d-engine", "--archive", v2_path, "--sha256", v2_digest)
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        self.assertIn("every change was rolled back", report["error"]["message"])
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(box.files(), before)
+        self.assertEqual(box.tree(), before_tree)
+        self.assertEqual(box.module_files("3d-engine"), expected_files(V1))
+        self.assertEqual(box.work_folders(), [])
 
 
 # ---------------------------------------------------------------------------

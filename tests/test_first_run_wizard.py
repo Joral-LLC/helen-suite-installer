@@ -14,6 +14,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import tomllib
 import unittest
 import urllib.request
@@ -24,6 +25,7 @@ from unittest import mock
 import support
 
 WIZ = support.wizard()
+MM = support.module_manager()
 SCAN = support.scanner()
 WIZARD_PY = support.WINDOWS_DIR / "first_run_wizard.py"
 CMD_FILE = support.WINDOWS_DIR / "Run-First-Run-Wizard.cmd"
@@ -272,7 +274,7 @@ class LocalOnlyModeTests(unittest.TestCase):
             with self.subTest(bad):
                 before = self.box.tree()
                 code, report = self.box.setup("--install-root", bad, "--providers", "none")
-                self.assertEqual(code, 1, report)
+                self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
                 self.assertFalse(report["ok"])
                 self.assertEqual(self.box.tree(), before)
 
@@ -300,7 +302,7 @@ class LocalOnlyModeTests(unittest.TestCase):
 
     def test_server_url_needs_server_mode(self):
         code, report = self.box.setup("--server-url", "https://helen.example.com", "--providers", "none")
-        self.assertEqual(code, 1)
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
         self.assertIn("--mode server", report["error"]["message"])
 
 
@@ -329,7 +331,7 @@ class ServerModeTests(unittest.TestCase):
                 before = self.box.tree()
                 code, report = self.box.setup("--mode", "server", "--server-url", "http://helen.example.com",
                                               "--providers", "none", *extra)
-                self.assertEqual(code, 1, report)
+                self.assertEqual(code, 2, report)
                 self.assertEqual(report["error"]["code"], "insecure-url")
                 self.assertEqual(self.box.tree(), before)
 
@@ -338,7 +340,7 @@ class ServerModeTests(unittest.TestCase):
             with self.subTest(url):
                 code, report = self.box.setup("--mode", "server", "--server-url", url, "--providers", "none",
                                               "--dry-run")
-                self.assertEqual((code, report["error"]["code"]), (1, "insecure-url"))
+                self.assertEqual((code, report["error"]["code"]), (2, "insecure-url"))
                 code, report = self.box.setup("--mode", "server", "--server-url", url, "--providers", "none",
                                               "--dry-run", "--allow-insecure-local")
                 self.assertEqual(code, 0, report)
@@ -362,7 +364,7 @@ class ServerModeTests(unittest.TestCase):
                 if url is not None:
                     args += ["--server-url", url]
                 code, report = self.box.setup(*args)
-                self.assertEqual(code, 1, report)
+                self.assertEqual(code, 2, report)
                 self.assertEqual(report["error"]["code"], "insecure-url")
 
     def test_server_url_can_come_from_a_verified_org_pack(self):
@@ -378,7 +380,7 @@ class ServerModeTests(unittest.TestCase):
         self.box.write(path, insecure)
         code, report = self.box.setup("--mode", "server", "--org-pack", path, "--org-pack-sha256",
                                       sha256(insecure), "--providers", "none", "--dry-run")
-        self.assertEqual((code, report["error"]["code"]), (1, "insecure-url"))
+        self.assertEqual((code, report["error"]["code"]), (2, "insecure-url"))
 
     def test_url_validation_unit(self):
         self.assertEqual(WIZ.validate_server_url("https://[::1]:9000/x/", False), "https://[::1]:9000/x")
@@ -435,7 +437,7 @@ class OrgPackTests(unittest.TestCase):
                 before = self.box.tree()
                 code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(b"other bytes"),
                                               "--providers", "none")
-                self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
                 self.assertIn("SHA-256 mismatch", report["error"]["message"])
                 self.assertEqual(self.box.tree(), before)
 
@@ -447,11 +449,12 @@ class OrgPackTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", bad, "--providers", "none",
                                               "--dry-run")
-                self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
         code, report = self.box.setup("--org-pack", path, "--providers", "none", "--dry-run")
-        self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
         code, report = self.box.setup("--org-pack-sha256", good, "--providers", "none", "--dry-run")
-        self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"))
+        self.assertIn("without --org-pack", report["error"]["message"])
         self.assertEqual(self.box.setup("--org-pack", path, "--org-pack-sha256", good, "--providers", "none",
                                         "--dry-run")[0], 0)
 
@@ -472,7 +475,7 @@ class OrgPackTests(unittest.TestCase):
                 before = self.box.tree()
                 code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(data),
                                               "--providers", "none")
-                self.assertEqual((code, report["error"]["code"]), (1, "org-pack"), report)
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"), report)
                 self.assertIn("Org Pack zip entry", report["error"]["message"])
                 self.assertEqual(self.box.tree(), before)
                 self.assertFalse((self.box.base.parent / "evil.txt").exists())
@@ -485,16 +488,21 @@ class OrgPackTests(unittest.TestCase):
                 path = self.pack_file("org.zip", data)
                 code, report = self.box.setup("--org-pack", path, "--org-pack-sha256", sha256(data),
                                               "--providers", "none", "--dry-run")
-                self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
 
     def test_pack_location_must_be_https_or_a_zip_or_json_file(self):
         tar = self.pack_file("org.tar", b"data")
-        for source in ("http://packs.example.com/org.zip", "ftp://packs.example.com/org.zip", str(tar),
-                       str(self.packs / "missing.zip")):
+        for source in ("http://packs.example.com/org.zip", "ftp://packs.example.com/org.zip", str(tar)):
             with self.subTest(source):
                 code, report = self.box.setup("--org-pack", source, "--org-pack-sha256", sha256(b"data"),
                                               "--providers", "none", "--dry-run")
-                self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+                self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
+        before = self.box.tree()
+        code, report = self.box.setup("--org-pack", self.packs / "missing.zip", "--org-pack-sha256",
+                                      sha256(b"data"), "--providers", "none", "--dry-run")
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        self.assertIn("not found", report["error"]["message"])
+        self.assertEqual(self.box.tree(), before)
 
     def test_https_download_is_verified(self):
         data = make_zip({"org-pack.json": b'{"serverUrl": "https://helen.example.com"}'})
@@ -509,7 +517,7 @@ class OrgPackTests(unittest.TestCase):
         tampered = FakeOpener(data + b"!")
         code, report = self.box.setup("--org-pack", url, "--org-pack-sha256", sha256(data), "--providers", "none",
                                       "--dry-run", opener=tampered)
-        self.assertEqual((code, report["error"]["code"]), (1, "org-pack"))
+        self.assertEqual((code, report["error"]["code"]), (2, "org-pack"))
         self.assertIn("SHA-256 mismatch", report["error"]["message"])
 
     def test_redirect_away_from_https_is_refused(self):
@@ -658,7 +666,7 @@ class FailClosedTests(unittest.TestCase):
         box.write(box.config("gemini"), '{"mcpServers": {"other": ')
         before, before_tree = box.snapshot(), box.tree()
         code, report = box.setup("--providers", "claude,gemini")
-        self.assertEqual((code, report["error"]["code"]), (1, "seat-config"))
+        self.assertEqual((code, report["error"]["code"]), (2, "seat-config"))
         self.assertIn("not valid JSON", report["error"]["message"])
         self.assertEqual(box.snapshot(), before)
         self.assertEqual(box.tree(), before_tree)
@@ -680,7 +688,7 @@ class FailClosedTests(unittest.TestCase):
                 box.write(box.config(provider), text)
                 before = box.tree()
                 code, report = box.setup("--providers", provider)
-                self.assertEqual((code, report["error"]["code"]), (1, "seat-config"), report)
+                self.assertEqual((code, report["error"]["code"]), (2, "seat-config"), report)
                 self.assertEqual(box.tree(), before)
                 self.assertEqual(box.config(provider).read_text(encoding="utf-8"), text)
 
@@ -690,7 +698,7 @@ class FailClosedTests(unittest.TestCase):
         box.write(box.config("codex"), text)
         before = box.tree()
         code, report = box.setup("--providers", "codex", "--replace-existing")
-        self.assertEqual((code, report["error"]["code"]), (1, "seat-config"), report)
+        self.assertEqual((code, report["error"]["code"]), (2, "seat-config"), report)
         self.assertIn("cannot be updated safely", report["error"]["message"])
         self.assertEqual(box.config("codex").read_text(encoding="utf-8"), text)
         self.assertEqual(box.tree(), before)
@@ -710,8 +718,8 @@ class FailClosedTests(unittest.TestCase):
 
         with mock.patch.object(WIZ, "atomic_write", side_effect=flaky):
             code, report = box.setup("--providers", "claude,gemini")
-        self.assertEqual((code, report["error"]["code"]), (1, "seat-config"))
-        self.assertIn("rolled back", report["error"]["message"])
+        self.assertEqual((code, report["error"]["code"]), (1, "io"))
+        self.assertIn("every change from this run was rolled back", report["error"]["message"])
         self.assertEqual(box.config("claude").read_bytes(), claude_raw)
         self.assertEqual(box.config("gemini").read_bytes(), gemini_raw)
         self.assertFalse(box.state_dir.exists())
@@ -721,6 +729,179 @@ class FailClosedTests(unittest.TestCase):
             backup = box.base / rel
             self.assertIn(".bak-", backup.name)
             self.assertEqual(backup.read_bytes(), claude_raw if backup.name.startswith(".claude") else gemini_raw)
+
+
+# ---------------------------------------------------------------------------
+# Transient Windows refusals (virus scanner or indexer holding a fresh file)
+# ---------------------------------------------------------------------------
+
+def win_error(winerror: int) -> PermissionError:
+    """A PermissionError shaped like the one Windows raises; works on every platform."""
+    exc = PermissionError(13, "Access is denied" if winerror == 5 else "The file is in use by another process")
+    exc.winerror = winerror
+    return exc
+
+
+class TransientRetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        windows = mock.patch.object(WIZ, "_ON_WINDOWS", True)
+        windows.start()
+        self.addCleanup(windows.stop)
+        # Record every pause but still wait, so a real refusal from this PC's virus scanner during
+        # the integration tests is retried exactly as it would be outside the tests.
+        sleeper = mock.patch.object(WIZ, "_sleep", side_effect=time.sleep)
+        self.pause = sleeper.start()
+        self.addCleanup(sleeper.stop)
+
+    def failing_then(self, failures: list[BaseException], result: object = "done"):
+        calls: list[int] = []
+
+        def action() -> object:
+            calls.append(1)
+            if failures:
+                raise failures.pop(0)
+            return result
+
+        action.calls = calls
+        return action
+
+    def test_winerror_5_and_32_are_retried_until_the_action_succeeds(self):
+        action = self.failing_then([win_error(5), win_error(32), win_error(5)])
+        self.assertEqual(WIZ.retry_transient(action), "done")
+        self.assertEqual(len(action.calls), 4)
+        delays = [c.args[0] for c in self.pause.call_args_list]
+        self.assertEqual(delays, [WIZ.RETRY_FIRST_DELAY, WIZ.RETRY_FIRST_DELAY * 2, WIZ.RETRY_FIRST_DELAY * 4])
+
+    def test_non_transient_errors_are_raised_at_once_without_a_pause(self):
+        other_winerror = win_error(1224)  # ERROR_USER_MAPPED_FILE: not a passing condition
+        no_winerror = PermissionError(13, "Permission denied")
+        cases = {
+            "disk full": OSError(28, "No space left on device"),
+            "missing": FileNotFoundError(2, "No such file or directory"),
+            "other winerror": other_winerror,
+            "no winerror": no_winerror,
+            "not an OS error": ValueError("bad"),
+        }
+        for label, error in cases.items():
+            with self.subTest(label):
+                self.pause.reset_mock()
+                action = self.failing_then([error])
+                with self.assertRaises(type(error)) as caught:
+                    WIZ.retry_transient(action)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(len(action.calls), 1)
+                self.assertEqual(self.pause.call_count, 0)
+
+    def test_transient_codes_are_not_retried_off_windows(self):
+        with mock.patch.object(WIZ, "_ON_WINDOWS", False):
+            action = self.failing_then([win_error(32)])
+            with self.assertRaises(PermissionError):
+                WIZ.retry_transient(action)
+        self.assertEqual((len(action.calls), self.pause.call_count), (1, 0))
+
+    def test_retries_are_bounded(self):
+        action = self.failing_then([win_error(32) for _ in range(50)])
+        with self.assertRaises(PermissionError) as caught:
+            WIZ.retry_transient(action)
+        self.assertEqual(caught.exception.winerror, 32)
+        self.assertEqual(len(action.calls), WIZ.RETRY_ATTEMPTS)
+        delays = [c.args[0] for c in self.pause.call_args_list]
+        self.assertEqual(len(delays), WIZ.RETRY_ATTEMPTS - 1)
+        self.assertTrue(all(d <= WIZ.RETRY_MAX_DELAY for d in delays), delays)
+        self.assertLess(sum(delays), 1.0)
+
+    def flaky_replace(self, target: Path, errors: list[int]):
+        real = os.replace
+        hits: list[str] = []
+
+        def replace(src, dst):
+            if Path(dst) == target and errors:
+                hits.append(str(dst))
+                raise win_error(errors.pop(0))
+            return real(src, dst)
+
+        replace.hits = hits
+        return replace
+
+    def test_setup_recovers_when_a_seat_config_is_briefly_held(self):
+        box = Sandbox(self)
+        original = json.dumps({"theme": "dark", "mcpServers": {"other": {"command": "node"}}})
+        raw = box.write(box.config("gemini"), original)
+        replace = self.flaky_replace(box.config("gemini"), [5, 32])
+        with mock.patch("os.replace", side_effect=replace):
+            code, report = box.setup("--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(len(replace.hits), 2)
+        self.assertGreaterEqual(self.pause.call_count, 2)
+        merged = box.load("gemini")
+        self.assertEqual(merged["theme"], "dark")
+        self.assertEqual(set(merged["mcpServers"]), {"other", *HELEN_NAMES})
+        self.assertEqual(Path(report["seats"][0]["backup"]).read_bytes(), raw)
+        self.assertFalse([p for p in box.tree() if p.endswith(".helen-tmp")])
+
+    def test_rollback_completes_when_restores_are_briefly_refused(self):
+        box = Sandbox(self)
+        claude_raw = box.write(box.config("claude"), json.dumps({"mcpServers": {"other": {"command": "node"}}}))
+        gemini_raw = box.write(box.config("gemini"), json.dumps({"theme": "dark"}))
+        before = box.tree()
+        real_write = WIZ.atomic_write
+        written: list[Path] = []
+
+        def flaky_write(path, data):
+            if Path(path) == box.config("gemini"):
+                raise OSError(28, "No space left on device")
+            written.append(Path(path))
+            return real_write(path, data)
+
+        real_replace, real_unlink = os.replace, os.unlink
+        refused: list[str] = []
+
+        def replace(src, dst):  # the restore (second write) of the claude config is refused twice
+            if (Path(dst) == box.config("claude") and written.count(box.config("claude")) == 2
+                    and refused.count("replace") < 2):
+                refused.append("replace")
+                raise win_error(32)
+            return real_replace(src, dst)
+
+        def unlink(path, *args, **kwargs):  # removing the new state file is refused once
+            if Path(path).name == "helen-config.json" and "unlink" not in refused:
+                refused.append("unlink")
+                raise win_error(5)
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(WIZ, "atomic_write", side_effect=flaky_write), \
+                mock.patch("os.replace", side_effect=replace), mock.patch("os.unlink", side_effect=unlink):
+            code, report = box.setup("--providers", "claude,gemini")
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+        self.assertIn("every change from this run was rolled back", report["error"]["message"])
+        self.assertNotIn("incomplete", report["error"]["message"])
+        self.assertEqual(sorted(refused), ["replace", "replace", "unlink"])
+        self.assertEqual(box.config("claude").read_bytes(), claude_raw)
+        self.assertEqual(box.config("gemini").read_bytes(), gemini_raw)
+        self.assertFalse(box.state_dir.exists())
+        self.assertTrue(all(".bak-" in p for p in box.tree() - before), box.tree() - before)
+
+    def test_org_pack_folder_swap_survives_a_brief_refusal(self):
+        box = Sandbox(self)
+        data = make_zip({"org-pack.json": b"{}", "skills/readme.md": b"# Skills\n"})
+        path = box.base / "packs" / "org.zip"
+        box.write(path, data)
+        real = os.replace
+        refused: list[str] = []
+
+        def replace(src, dst):
+            if Path(src).name.startswith(".staging-") and not refused:
+                refused.append(str(dst))
+                raise win_error(5)
+            return real(src, dst)
+
+        with mock.patch("os.replace", side_effect=replace):
+            code, report = box.setup("--org-pack", path, "--org-pack-sha256", sha256(data), "--providers", "none")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(len(refused), 1)
+        folder = Path(report["orgPack"]["path"])
+        self.assertEqual((folder / "skills" / "readme.md").read_bytes(), b"# Skills\n")
+        self.assertFalse([p for p in folder.parent.iterdir() if p.name.startswith(".")])
 
 
 # ---------------------------------------------------------------------------
@@ -785,17 +966,17 @@ class InteractiveTests(unittest.TestCase):
     def test_guided_setup_can_be_cancelled(self):
         before = self.box.tree()
         code, report = self.box.run(ask=scripted("", "1", "", "none", "n"))
-        self.assertEqual((code, report["error"]["code"]), (1, "cancelled"))
+        self.assertEqual((code, report["error"]["code"]), (2, "cancelled"))
         self.assertEqual(self.box.tree(), before)
 
     def test_invalid_answers_are_retried_then_refused(self):
         code, report = self.box.run(ask=scripted("", "2", "http://helen.example.com", "ftp://x", "http://y"))
-        self.assertEqual(code, 1)
+        self.assertEqual((code, report["error"]["code"]), (2, "refused"))
         self.assertIn("too many invalid answers", report["error"]["message"])
 
-    def test_closed_input_is_refused(self):
+    def test_closed_input_is_a_usage_error(self):
         code, report = self.box.run(ask=scripted())
-        self.assertEqual(code, 1)
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"))
         self.assertIn("--non-interactive", report["error"]["message"])
 
 
@@ -813,14 +994,31 @@ class CommandLineTests(unittest.TestCase):
         self.assertTrue(json.loads(proc.stdout)["ok"])
         self.assertTrue((self.box.state_dir / "helen-config.json").is_file())
 
-    def test_usage_errors_exit_two(self):
-        proc = support.run_python(WIZARD_PY, "--providers", "claude,bogus", env=self.env)
+    def test_exit_codes_match_the_module_manager_convention(self):
+        # 1: usage error (argparse and the wizard's own usage checks)
+        for args in (("--providers", "claude,bogus"), ("--mode", "cloud"), ("--no-such-flag",)):
+            with self.subTest(args=args):
+                proc = support.run_python(WIZARD_PY, *args, env=self.env)
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        proc = support.run_python(WIZARD_PY, "--non-interactive", "--json", "--install-root", "relative-folder",
+                                  env=self.env)
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["error"]["code"], "usage")
+        # 2: refused before anything was written
+        proc = support.run_python(WIZARD_PY, "--non-interactive", "--json", "--providers", "none", "--mode", "server",
+                                  "--server-url", "http://helen.example.com", env=self.env)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["error"]["code"], "insecure-url")
+        self.assertFalse(self.box.install_root.exists())
+        self.assertEqual((WIZ.EXIT_OK, WIZ.EXIT_ERROR, WIZ.EXIT_REFUSED),
+                         (MM.EXIT_OK, MM.EXIT_ERROR, MM.EXIT_REFUSED))
 
     def test_prompts_need_a_terminal(self):
         proc = support.run_python(WIZARD_PY, "--json", env=self.env, input_text="")
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-        self.assertIn("--non-interactive", json.loads(proc.stdout)["error"]["message"])
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["error"]["code"], "usage")
+        self.assertIn("--non-interactive", report["error"]["message"])
         self.assertFalse(self.box.install_root.exists())
 
 
@@ -890,7 +1088,7 @@ class StaticInstallerTests(unittest.TestCase):
         core = self.components["core"]
         self.assertIn("fixed", core["Flags"].split())
         for name in ("desktop_launcher", "operating_layer", "mnemonic_vault", "gut_layer", "first_run_wizard",
-                     "python_runtime"):
+                     "module_manager", "python_runtime"):
             with self.subTest(name):
                 component = self.components[win("core", name)]
                 self.assertIn("fixed", component["Flags"].split())
@@ -902,8 +1100,10 @@ class StaticInstallerTests(unittest.TestCase):
         for folder, component in (("launcher", "desktop_launcher"), ("operating-layer", "operating_layer"),
                                   ("mnemonic-vault", "mnemonic_vault"), ("gut-layer", "gut_layer")):
             self.assertEqual(self.file_for(win("{app}", folder))["Components"], win("core", component))
-        wizard_files = {f["Source"] for f in self.files if f["DestDir"] == win("{app}", "wizard")}
-        self.assertEqual(wizard_files, {"first_run_wizard.py", "Run-First-Run-Wizard.cmd"})
+        wizard_files = {f["Source"]: f["Components"] for f in self.files if f["DestDir"] == win("{app}", "wizard")}
+        self.assertEqual(wizard_files, {"first_run_wizard.py": win("core", "first_run_wizard"),
+                                        "Run-First-Run-Wizard.cmd": win("core", "first_run_wizard"),
+                                        "module_manager.py": win("core", "module_manager")})
         self.assertIn(win("%~dp0..", "runtime", "python", "python.exe"), self.cmd)
         for folder, script in WIZ.MCP_ENTRYPOINTS.values():
             self.file_for(win("{app}", folder))
@@ -928,6 +1128,22 @@ class StaticInstallerTests(unittest.TestCase):
                 self.assertNotIn("fixed", flags)
                 self.assertNotIn("Types", component)
                 self.assertIn(f"({module['id']})", component["Description"])
+
+    def test_module_manager_is_packaged_with_the_manifest_it_reads(self):
+        entry = [f for f in self.files if f["Source"] == "module_manager.py"]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual(entry[0]["DestDir"], win("{app}", "wizard"))
+        self.assertIn("ignoreversion", entry[0]["Flags"].split())
+        # module_manager.py defaults to <install root>\manifest.json, so the installer must place it there.
+        manifest = [f for f in self.files if f["Source"] == "{#ManifestFile}"]
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual((manifest[0]["DestDir"], manifest[0]["DestName"]), ("{app}", MM.MANIFEST_FILENAME))
+        self.assertIn("wizard", MM.CORE_FOLDERS)
+        # The {app}\wizard folder is removed on uninstall, which covers module_manager.py too.
+        names = {iss_params(line)["Name"] for line in self.sections["uninstalldelete"]}
+        self.assertIn(win("{app}", "wizard"), names)
+        # CI may point ManifestFile at the release manifest; the repository manifest stays the default.
+        self.assertRegex(self.iss, r'#ifndef ManifestFile\r?\n\s*#define ManifestFile "[^"]+"\r?\n#endif')
 
     def test_post_install_checkbox_runs_the_wizard(self):
         runs = [iss_params(line) for line in self.sections["run"]]

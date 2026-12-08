@@ -21,9 +21,16 @@ Steps:
 The wizard never bundles, downloads or runs vendor CLIs and never reads or stores API keys,
 OAuth tokens or passwords; users sign in to their own vendor accounts. Every write is planned
 and validated first. Existing files are copied to <file>.bak-<UTC stamp> before an atomic
-replace, and a failure part-way through rolls back every change made in the same run.
+replace, and a failure part-way through rolls back every change made in the same run. A virus
+scanner or the search indexer can hold a file that was just written for a moment; Windows then
+refuses the rename or delete with "access denied" or "sharing violation", so those two errors
+are retried briefly. Every other error stops the run at once.
 
-Exit codes: 0 success, 1 refused or failed (nothing left half-written), 2 usage error.
+Exit codes (the same convention as module_manager.py and the tools/ checkers):
+  0  success
+  2  refused: an input, digest, safety check or the user said no; nothing was changed
+  1  usage or I/O error: bad command line or install folder, or a file could not be read or
+     written (every change from the run was rolled back)
 """
 from __future__ import annotations
 
@@ -44,6 +51,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -56,8 +64,17 @@ from urllib.parse import urlsplit
 TOOL = "helen-first-run-wizard"
 VERSION = "0.1.0"
 EXIT_OK = 0
-EXIT_FAILED = 1
-EXIT_USAGE = 2
+EXIT_ERROR = 1  # usage or I/O error
+EXIT_REFUSED = 2  # input, digest or safety refusal, or the user cancelled
+
+# Windows refuses a rename or delete for a moment while another program (virus scanner, search
+# indexer, backup agent) has the file open. Only these two codes are retried, only on Windows.
+TRANSIENT_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+RETRY_ATTEMPTS = 8
+RETRY_FIRST_DELAY = 0.01  # seconds; doubles after each refusal
+RETRY_MAX_DELAY = 0.25  # worst case about 0.8 s in total before the error is raised
+_ON_WINDOWS = os.name == "nt"
+_sleep = time.sleep
 
 MODES = ("local-only", "server")
 STATE_DIRNAME = "State"
@@ -89,24 +106,44 @@ _BAD_NAME_CHARS = frozenset('<>:"|?*')
 # ---------------------------------------------------------------------------
 
 class WizardError(Exception):
-    """Refused or failed. Nothing was left half-written."""
+    """Base error. Nothing was left half-written."""
 
     code = "failed"
+    exit_code = EXIT_ERROR
 
 
-class InsecureUrlError(WizardError):
+class UsageError(WizardError):
+    """Bad command line, install folder or environment."""
+
+    code = "usage"
+
+
+class IOFailure(WizardError):
+    """A file could not be read or written, or a download failed."""
+
+    code = "io"
+
+
+class RefusedError(WizardError):
+    """An input, digest or safety check refused the run before anything was changed."""
+
+    code = "refused"
+    exit_code = EXIT_REFUSED
+
+
+class InsecureUrlError(RefusedError):
     code = "insecure-url"
 
 
-class OrgPackError(WizardError):
+class OrgPackError(RefusedError):
     code = "org-pack"
 
 
-class SeatConfigError(WizardError):
+class SeatConfigError(RefusedError):
     code = "seat-config"
 
 
-class CancelledError(WizardError):
+class CancelledError(RefusedError):
     code = "cancelled"
 
 
@@ -179,7 +216,7 @@ def default_install_root(env: Mapping[str, str]) -> Path:
     if os.name == "nt":
         base = _getenv(env, "LOCALAPPDATA")
         if not base:
-            raise WizardError("LOCALAPPDATA is not set; pass --install-root with an absolute local folder")
+            raise UsageError("LOCALAPPDATA is not set; pass --install-root with an absolute local folder")
         return Path(base) / "Helen"
     base = _getenv(env, "XDG_STATE_HOME") or str(user_home(env) / ".local" / "state")
     return Path(base) / "helen"
@@ -188,14 +225,14 @@ def default_install_root(env: Mapping[str, str]) -> Path:
 def validate_install_root(raw: str | os.PathLike[str]) -> Path:
     text = os.fspath(raw).strip()
     if not text or "\x00" in text:
-        raise WizardError("install root is empty or invalid")
+        raise UsageError("install root is empty or invalid")
     if text.startswith(("\\\\", "//")):
-        raise WizardError("install root must be on a local disk, not a network share")
+        raise UsageError("install root must be on a local disk, not a network share")
     path = Path(text)
     if not path.is_absolute():
-        raise WizardError(f"install root must be an absolute path: {text}")
+        raise UsageError(f"install root must be an absolute path: {text}")
     if any(part == ".." for part in path.parts):
-        raise WizardError("install root must not contain '..'")
+        raise UsageError("install root must not contain '..'")
     return Path(os.path.normpath(str(path)))
 
 
@@ -215,7 +252,7 @@ def seat_config_path(provider_id: str, env: Mapping[str, str]) -> Path:
         return Path(base) / "config.toml" if base else home / ".codex" / "config.toml"
     if provider_id == "gemini":
         return home / ".gemini" / "settings.json"
-    raise WizardError(f"unknown provider: {provider_id}")
+    raise UsageError(f"unknown provider: {provider_id}")
 
 
 def _within(child: str, root: str) -> bool:
@@ -431,7 +468,7 @@ def _download(url: str, opener: Any = None) -> bytes:
     except OrgPackError:
         raise
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise OrgPackError(f"Org Pack download failed: {exc}") from exc
+        raise IOFailure(f"Org Pack download failed: {exc}") from exc
     if len(data) > MAX_ORG_PACK_BYTES:
         raise OrgPackError(f"Org Pack is larger than {MAX_ORG_PACK_BYTES} bytes; refused")
     return data
@@ -459,12 +496,12 @@ def read_org_pack_source(source: str, opener: Any = None) -> tuple[bytes, str, s
         raise OrgPackError("Org Pack file must be a .zip or .json file")
     try:
         if not path.is_file():
-            raise OrgPackError(f"Org Pack file not found: {path}")
+            raise IOFailure(f"Org Pack file not found: {path}")
         if path.stat().st_size > MAX_ORG_PACK_BYTES:
             raise OrgPackError(f"Org Pack is larger than {MAX_ORG_PACK_BYTES} bytes; refused")
         return path.read_bytes(), suffix[1:], "file"
     except OSError as exc:
-        raise OrgPackError(f"cannot read Org Pack file: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read Org Pack file: {exc.strerror or exc}") from exc
 
 
 def safe_member_name(name: str) -> str:
@@ -571,7 +608,34 @@ def read_bytes_or_none(path: Path) -> bytes | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise SeatConfigError(f"cannot read {path}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {path}: {exc.strerror or exc}") from exc
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """True only for the brief Windows refusals another program's open handle causes."""
+    return (_ON_WINDOWS and isinstance(exc, PermissionError)
+            and getattr(exc, "winerror", None) in TRANSIENT_WINERRORS)
+
+
+def retry_transient(action: Callable[..., Any], *args: Any) -> Any:
+    """Run action(*args); retry with a short, growing pause while Windows reports a transient
+    refusal. Any other error, or the last refusal, is raised at once."""
+    delay = RETRY_FIRST_DELAY
+    attempt = 1
+    while True:
+        try:
+            return action(*args)
+        except PermissionError as exc:
+            if attempt >= RETRY_ATTEMPTS or not is_transient_error(exc):
+                raise
+        _sleep(delay)
+        attempt += 1
+        delay = min(delay * 2, RETRY_MAX_DELAY)
+
+
+def replace_path(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    """os.replace with the transient Windows refusals retried."""
+    retry_transient(os.replace, src, dst)
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -584,10 +648,10 @@ def atomic_write(path: Path, data: bytes) -> None:
             os.fsync(handle.fileno())
         if os.name != "nt" and path.exists():  # keep POSIX permission bits; Windows ACLs are inherited
             shutil.copymode(path, tmp)
-        os.replace(tmp, path)
+        replace_path(tmp, path)
     except BaseException:
         try:
-            os.unlink(tmp)
+            retry_transient(os.unlink, tmp)
         except OSError:
             pass
         raise
@@ -612,14 +676,14 @@ def write_backup(path: Path, data: bytes, stamp: str) -> Path:
 
 def _unlink_quiet(path: Path) -> None:
     try:
-        path.unlink()
+        retry_transient(os.unlink, path)
     except FileNotFoundError:
         pass
 
 
 def _rmdir_if_empty(path: Path) -> None:
     try:
-        path.rmdir()
+        retry_transient(os.rmdir, path)
     except OSError:
         pass
 
@@ -677,18 +741,18 @@ class Transaction:
         old = None
         if final.exists():
             old = final.with_name(f".old-{final.name}-{secrets.token_hex(4)}")
-            os.replace(final, old)
+            replace_path(final, old)
         try:
-            os.replace(staging, final)
+            replace_path(staging, final)
         except OSError:
             if old is not None:
-                os.replace(old, final)
+                replace_path(old, final)
             raise
 
         def undo(final: Path = final, old: Path | None = old) -> None:
             shutil.rmtree(final, ignore_errors=True)
             if old is not None:
-                os.replace(old, final)
+                replace_path(old, final)
 
         self._undo.append(undo)
         if old is not None:
@@ -1096,7 +1160,7 @@ def _apply(writes: Sequence[PlannedWrite], txn: Transaction, before: Callable[[]
         if isinstance(exc, WizardError):
             raise type(exc)(f"{exc} ({note})") from exc
         if isinstance(exc, OSError):
-            raise SeatConfigError(f"write failed: {exc.strerror or exc} ({note})") from exc
+            raise IOFailure(f"write failed: {exc.strerror or exc} ({note})") from exc
         raise
     txn.commit()
 
@@ -1105,11 +1169,11 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
     root = validate_install_root(opts.install_root)
     state_dir = root / STATE_DIRNAME
     if opts.mode not in MODES:
-        raise WizardError(f"unknown mode {opts.mode!r}; choose local-only or server")
+        raise UsageError(f"unknown mode {opts.mode!r}; choose local-only or server")
     if opts.org_pack_sha256 and not opts.org_pack:
-        raise OrgPackError("--org-pack-sha256 was given without --org-pack")
+        raise UsageError("--org-pack-sha256 was given without --org-pack")
     if opts.server_url and opts.mode != "server":
-        raise WizardError("--server-url is only used with --mode server")
+        raise UsageError("--server-url is only used with --mode server")
     pack = load_org_pack(opts.org_pack, opts.org_pack_sha256, opener) if opts.org_pack else None
     server_url = None
     if opts.mode == "server":
@@ -1197,7 +1261,7 @@ def parse_providers(value: str) -> list[str] | None:
         if not item:
             continue
         if item not in PROVIDERS:
-            raise WizardError(f"unknown AI seat {item!r}; choose from claude, codex, gemini")
+            raise UsageError(f"unknown AI seat {item!r}; choose from claude, codex, gemini")
         chosen.add(item)
     return [pid for pid in PROVIDER_ORDER if pid in chosen]
 
@@ -1217,7 +1281,7 @@ def _retry(ask: Callable[[str], str], say: Callable[[str], None], prompt: str,
             return convert(answer)
         except WizardError as exc:
             say(f"  {exc}")
-    raise WizardError("too many invalid answers; nothing was changed")
+    raise RefusedError("too many invalid answers; nothing was changed")
 
 
 def interactive_options(args: argparse.Namespace, env: Mapping[str, str], ask: Callable[[str], str],
@@ -1225,7 +1289,7 @@ def interactive_options(args: argparse.Namespace, env: Mapping[str, str], ask: C
     try:
         return _interactive(args, env, ask, say)
     except EOFError as exc:
-        raise WizardError("no answer received; rerun with --non-interactive and the options you need") from exc
+        raise UsageError("no answer received; rerun with --non-interactive and the options you need") from exc
 
 
 def _interactive(args: argparse.Namespace, env: Mapping[str, str], ask: Callable[[str], str],
@@ -1244,7 +1308,7 @@ def _interactive(args: argparse.Namespace, env: Mapping[str, str], ask: Callable
             return "local-only"
         if choice in ("2", "server"):
             return "server"
-        raise WizardError("answer 1 or 2")
+        raise UsageError("answer 1 or 2")
 
     mode = _retry(ask, say, "Mode: 1) Local-only (no server needed)  2) Connect to a Helen server  "
                             f"[{'1' if default_mode == 'local-only' else '2'}]: ", pick_mode)
@@ -1357,14 +1421,16 @@ def _terminal_ask(to_stderr: bool) -> Callable[[str], str]:
 
 
 class _Parser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> None:  # argparse would exit 2, which means "refused" here
         self.print_usage(sys.stderr)
         sys.stderr.write(f"{self.prog}: error: {message}\n")
-        raise SystemExit(EXIT_USAGE)
+        raise SystemExit(EXIT_ERROR)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = _Parser(prog="first_run_wizard", description="Helen Suite First-Run Setup Wizard (Wave 1).")
+    parser = _Parser(prog="first_run_wizard",
+                     description="Helen Suite First-Run Setup Wizard, Wave 1 (exit 0 ok, 2 refused, 1 usage or I/O "
+                                 "error).")
     parser.add_argument("--non-interactive", action="store_true", help="Use only these options; never prompt.")
     parser.add_argument("--install-root", help="Helen install folder (default: %%LOCALAPPDATA%%\\Helen).")
     parser.add_argument("--mode", choices=MODES, help="local-only (default) or server.")
@@ -1414,14 +1480,14 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
                 prompt = ask
                 if prompt is None:
                     if not _stdin_is_tty():
-                        raise WizardError("no terminal for prompts; rerun with --non-interactive and the options "
-                                          "you need")
+                        raise UsageError("no terminal for prompts; rerun with --non-interactive and the options "
+                                         "you need")
                     prompt = _terminal_ask(args.json)
                 opts = interactive_options(args, environ, prompt, say)
             report = run_setup(opts, environ, opener)
     except WizardError as exc:
         report = failure_report(exc)
-        code = EXIT_FAILED
+        code = exc.exit_code
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

@@ -3,7 +3,8 @@ rem Helen Suite First-Run Setup Wizard launcher.
 rem Runs first_run_wizard.py (next to this file) on the private Python runtime that ships with
 rem Helen at ..\runtime\python\python.exe. If that runtime is missing it falls back to the
 rem Python on PATH. Both run in isolated mode (-I -B) and every argument is passed through.
-rem Exit code: the wizard's own (0 success, 1 refused or failed, 2 usage), or 1 if no runtime.
+rem Exit code: the wizard's own (0 success, 2 refused, 1 usage or I/O error), or 1 if no
+rem runtime was found.
 setlocal EnableExtensions DisableDelayedExpansion
 set "HELEN_WIZARD=%~dp0first_run_wizard.py"
 set "HELEN_PYTHON=%~dp0..\runtime\python\python.exe"

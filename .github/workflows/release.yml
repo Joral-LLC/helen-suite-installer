@@ -1,0 +1,349 @@
+# Helen Suite CI and release pipeline.
+#
+# Pull requests, pushes to main and manual runs: tests, leak scan and manifest checks, then a
+# smoke build from a synthetic payload (installer compiled when Inno Setup is available). The
+# smoke artifacts are for pipeline tests only; build_release.py --release refuses that payload.
+#
+# Version tags (v*): the same checks, then a release build from the real payload archive
+# (repository variables HELEN_PAYLOAD_URL and HELEN_PAYLOAD_SHA256), strict manifest validation,
+# the installer compile, optional Authenticode signing, checksums and verify, and a DRAFT GitHub
+# release. A person publishes the draft only after the CONSTRAINTS.md section 5 review gate.
+#
+# Every run step names its shell (bash or cmd). Windows runners would otherwise use their
+# default shell, which CONSTRAINTS.md section 1 bans; tools/privacy_leak_scan.py checks this file.
+#
+# Optional repository settings:
+#   vars.INNO_SETUP_URL, vars.INNO_SETUP_SHA256  pinned Inno Setup installer (https) and its SHA-256;
+#                                               without them the runner's own Inno Setup is used
+#   vars.HELEN_TIMESTAMP_URL                    RFC 3161 timestamp server for signing
+#   secrets.HELEN_SIGNING_PFX_BASE64            code-signing certificate (.pfx, base64)
+#   secrets.HELEN_SIGNING_PFX_PASSWORD          its password (no double quotes or percent signs)
+#   secrets.HELEN_LEAKSCAN_DENYLIST             private denylist for the leak scanner
+
+name: release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PYTHONUTF8: "1"
+  SOURCE_DATE_EPOCH: "315532800"
+
+jobs:
+  checks:
+    name: Tests, leak scan and manifest
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Unit tests
+        shell: bash
+        run: python -I -B -m unittest discover -s tests -v
+
+      - name: Privacy leak scan
+        shell: bash
+        env:
+          HELEN_LEAKSCAN_DENYLIST: ${{ secrets.HELEN_LEAKSCAN_DENYLIST }}
+        run: python -I -B tools/privacy_leak_scan.py
+
+      - name: Manifest schema
+        shell: bash
+        run: python -I -B tools/validate_manifest.py manifest.json
+
+      - name: Installer payload layout
+        shell: bash
+        run: python -I -B installer/windows/build_release.py layout
+
+  build:
+    name: Build installer and archives
+    needs: checks
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      signed: ${{ steps.signed.outputs.signed }}
+    env:
+      RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      SIGNING_CONFIGURED: ${{ secrets.HELEN_SIGNING_PFX_BASE64 != '' && secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}
+      INNO_PINNED: ${{ vars.INNO_SETUP_URL != '' && vars.INNO_SETUP_SHA256 != '' }}
+      HELEN_STAGE: ${{ github.workspace }}\build\ci\out\stage
+      HELEN_DIST: ${{ github.workspace }}\build\ci\out\dist
+      HELEN_MANIFEST: ${{ github.workspace }}\build\ci\out\dist\manifest.json
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Fetch release payload
+        if: env.RELEASE_BUILD == 'true'
+        shell: bash
+        env:
+          PAYLOAD_URL: ${{ vars.HELEN_PAYLOAD_URL }}
+          PAYLOAD_SHA256: ${{ vars.HELEN_PAYLOAD_SHA256 }}
+        run: |
+          if [ -z "$PAYLOAD_URL" ] || [ -z "$PAYLOAD_SHA256" ]; then
+            echo "::error::Set the repository variables HELEN_PAYLOAD_URL and HELEN_PAYLOAD_SHA256 before tagging a release."
+            exit 1
+          fi
+          case "$PAYLOAD_URL" in
+            https://*) ;;
+            *) echo "::error::HELEN_PAYLOAD_URL must be an https URL."; exit 1 ;;
+          esac
+          payload_dir="$(cygpath -u "$RUNNER_TEMP")/helen-payload"
+          rm -rf "$payload_dir"
+          mkdir -p "$payload_dir"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$payload_dir/payload.zip" "$PAYLOAD_URL"
+
+      - name: Write smoke-test payload
+        if: env.RELEASE_BUILD != 'true'
+        shell: bash
+        run: python -I -B installer/windows/build_release.py smoke-payload --dest build/ci/input
+
+      - name: Build stage, archives, manifest and checksums
+        id: build
+        shell: bash
+        env:
+          PAYLOAD_SHA256: ${{ vars.HELEN_PAYLOAD_SHA256 }}
+        run: |
+          if [ "$RELEASE_BUILD" = "true" ]; then
+            payload="$(cygpath -w "$(cygpath -u "$RUNNER_TEMP")/helen-payload/payload.zip")"
+            python -I -B installer/windows/build_release.py build \
+              --input-archive "$payload" --input-sha256 "$PAYLOAD_SHA256" \
+              --out build/ci/out --release --expect-version "${GITHUB_REF_NAME#v}"
+          else
+            python -I -B installer/windows/build_release.py build --input build/ci/input --out build/ci/out
+          fi
+          version="$(python -I -B -c "import json, sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['releaseVersion'])" build/ci/out/build-report.json)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Validate release manifest
+        shell: bash
+        run: |
+          python -I -B tools/validate_manifest.py build/ci/out/dist/manifest.json
+          if [ "$RELEASE_BUILD" = "true" ]; then
+            python -I -B tools/validate_manifest.py --strict-release build/ci/out/dist/manifest.json
+          fi
+
+      - name: Download pinned Inno Setup
+        if: env.INNO_PINNED == 'true'
+        shell: bash
+        env:
+          INNO_SETUP_URL: ${{ vars.INNO_SETUP_URL }}
+          INNO_SETUP_SHA256: ${{ vars.INNO_SETUP_SHA256 }}
+        run: |
+          case "$INNO_SETUP_URL" in
+            https://*) ;;
+            *) echo "::error::INNO_SETUP_URL must be an https URL."; exit 1 ;;
+          esac
+          setup="$(cygpath -u "$RUNNER_TEMP")/innosetup-setup.exe"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --output "$setup" "$INNO_SETUP_URL"
+          echo "$INNO_SETUP_SHA256  $setup" | sha256sum --check --strict
+
+      - name: Install pinned Inno Setup
+        if: env.INNO_PINNED == 'true'
+        shell: cmd
+        run: |
+          "%RUNNER_TEMP%\innosetup-setup.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- "/DIR=%RUNNER_TEMP%\innosetup" "/LOG=%RUNNER_TEMP%\innosetup-install.log"
+
+      - name: Locate Inno Setup compiler
+        id: find-iscc
+        shell: cmd
+        run: |
+          @echo off
+          set "ISCC="
+          if exist "%RUNNER_TEMP%\innosetup\ISCC.exe" set "ISCC=%RUNNER_TEMP%\innosetup\ISCC.exe"
+          if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 7\ISCC.exe"
+          if not defined ISCC if exist "%ProgramFiles%\Inno Setup 7\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 7\ISCC.exe"
+          if not defined ISCC if exist "%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
+          if not defined ISCC if exist "%ProgramFiles%\Inno Setup 6\ISCC.exe" set "ISCC=%ProgramFiles%\Inno Setup 6\ISCC.exe"
+          >>"%GITHUB_OUTPUT%" echo iscc=%ISCC%
+
+      - name: Check Inno Setup availability
+        id: inno
+        shell: bash
+        env:
+          ISCC_PATH: ${{ steps.find-iscc.outputs.iscc }}
+        run: |
+          if [ -n "$ISCC_PATH" ]; then
+            echo "Using $ISCC_PATH"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          elif [ "$RELEASE_BUILD" = "true" ]; then
+            echo "::error::Inno Setup was not found. Set INNO_SETUP_URL and INNO_SETUP_SHA256 to install a pinned copy."
+            exit 1
+          else
+            echo "::warning::Inno Setup was not found, so the smoke build skips the installer compile. Set INNO_SETUP_URL and INNO_SETUP_SHA256 to install a pinned copy."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compile installer (unsigned)
+        if: steps.inno.outputs.available == 'true' && env.SIGNING_CONFIGURED != 'true'
+        shell: cmd
+        env:
+          ISCC: ${{ steps.find-iscc.outputs.iscc }}
+          HELEN_VERSION: ${{ steps.build.outputs.version }}
+        run: |
+          "%ISCC%" /Q "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+
+      - name: Prepare signing certificate
+        id: cert
+        if: steps.inno.outputs.available == 'true' && env.SIGNING_CONFIGURED == 'true'
+        shell: bash
+        env:
+          PFX_BASE64: ${{ secrets.HELEN_SIGNING_PFX_BASE64 }}
+        run: |
+          umask 077
+          cert_dir="$(cygpath -u "$RUNNER_TEMP")/helen-signing"
+          rm -rf "$cert_dir"
+          mkdir -p "$cert_dir"
+          printf '%s' "$PFX_BASE64" | tr -d '\r\n ' | base64 --decode > "$cert_dir/signing.pfx"
+          echo "pfx=$(cygpath -w "$cert_dir/signing.pfx")" >> "$GITHUB_OUTPUT"
+
+      - name: Compile and sign installer
+        if: steps.inno.outputs.available == 'true' && env.SIGNING_CONFIGURED == 'true'
+        shell: cmd
+        env:
+          ISCC: ${{ steps.find-iscc.outputs.iscc }}
+          HELEN_VERSION: ${{ steps.build.outputs.version }}
+          SIGN_PFX: ${{ steps.cert.outputs.pfx }}
+          SIGN_PASSWORD: ${{ secrets.HELEN_SIGNING_PFX_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.HELEN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          @echo off
+          set "SIGNTOOL="
+          for /f "delims=" %%F in ('dir /b /s /o:n "%ProgramFiles(x86)%\Windows Kits\10\bin\signtool.exe" 2^>nul ^| findstr /i /r /c:"x64.signtool\.exe"') do set "SIGNTOOL=%%F"
+          if not defined SIGNTOOL goto :no_signtool
+          "%ISCC%" /Q "/Shelensign=$q%SIGNTOOL%$q sign /fd sha256 /td sha256 /tr $q%TIMESTAMP_URL%$q /f $q%SIGN_PFX%$q /p $q%SIGN_PASSWORD%$q $f" "/DSignToolName=helensign" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+          if errorlevel 1 exit /b 1
+          "%SIGNTOOL%" verify /pa /all "%HELEN_DIST%\Helen-Suite-Setup.exe"
+          exit /b %ERRORLEVEL%
+          :no_signtool
+          echo ::error::signtool.exe from the Windows SDK was not found on this runner.
+          exit /b 1
+
+      - name: Remove signing certificate
+        if: always() && env.SIGNING_CONFIGURED == 'true'
+        shell: bash
+        run: rm -rf "$(cygpath -u "$RUNNER_TEMP")/helen-signing"
+
+      - name: Record signing state
+        id: signed
+        shell: bash
+        env:
+          INNO_AVAILABLE: ${{ steps.inno.outputs.available }}
+        run: |
+          if [ "$INNO_AVAILABLE" = "true" ] && [ "$SIGNING_CONFIGURED" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::The installer is not Authenticode-signed (signing secrets are not set)."
+          fi
+
+      - name: Re-run checksums and verify
+        shell: bash
+        env:
+          INNO_AVAILABLE: ${{ steps.inno.outputs.available }}
+        run: |
+          if [ "$INNO_AVAILABLE" = "true" ] && [ ! -f build/ci/out/dist/Helen-Suite-Setup.exe ]; then
+            echo "::error::Helen-Suite-Setup.exe was not written to the dist folder."
+            exit 1
+          fi
+          python -I -B installer/windows/build_release.py checksums --dist build/ci/out/dist
+          python -I -B installer/windows/build_release.py verify --dist build/ci/out/dist
+          cat build/ci/out/dist/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: helen-suite-${{ steps.build.outputs.version }}-${{ env.RELEASE_BUILD == 'true' && 'release' || 'smoke' }}
+          path: |
+            build/ci/out/dist/
+            build/ci/out/build-report.json
+          if-no-files-found: error
+          retention-days: ${{ env.RELEASE_BUILD == 'true' && 90 || 14 }}
+
+  release:
+    name: Create draft GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: helen-suite-${{ needs.build.outputs.version }}-release
+          path: release
+
+      - name: Verify artifacts again
+        shell: bash
+        run: |
+          test -f release/dist/Helen-Suite-Setup.exe
+          python -I -B installer/windows/build_release.py verify --dist release/dist
+          python -I -B tools/validate_manifest.py --strict-release release/dist/manifest.json
+
+      - name: Create draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HELEN_VERSION: ${{ needs.build.outputs.version }}
+          SIGNED: ${{ needs.build.outputs.signed }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Helen Suite $HELEN_VERSION, built by CI from tag $GITHUB_REF_NAME at commit $GITHUB_SHA."
+            echo
+            if [ "$SIGNED" = "true" ]; then
+              echo "Helen-Suite-Setup.exe is Authenticode-signed."
+            else
+              echo "UNSIGNED BUILD. Do not publish: CONSTRAINTS.md section 4 requires an Authenticode signature."
+            fi
+            echo
+            echo "This is a draft. Publish it only after the CONSTRAINTS.md section 5 release review passes."
+            echo
+            echo "SHA-256 checksums:"
+            echo
+            echo '```'
+            cat release/dist/SHA256SUMS.txt
+            echo '```'
+          } > "$notes"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Helen Suite $HELEN_VERSION" --notes-file "$notes" release/dist/*
