@@ -8,8 +8,11 @@
 ;
 ; Per-user install into {localappdata}\Helen with no administrator rights (no command-line
 ; override to an all-users install). Every file under {app} is therefore writable by the user, so
-; the uninstaller refuses to run elevated (InitializeUninstall below): an administrator token must
-; never run the .cmd and .py files a standard user can change. The only programs it runs are the bundled
+; setup, repair and uninstall share one check (ElevationAllowed below): an administrator token may
+; run the .cmd and .py files there only when {app} is strictly inside that token's own
+; {localappdata} or {userappdata} folder (never %USERPROFILE%, which runas /env can pass in) and
+; no folder from that root down to {app} is a link, junction or other reparse point. Any other
+; elevated run is refused before a file is copied or run. The only programs it runs are the bundled
 ; runtime\python\python.exe in isolated mode (-I -B), started directly for module_manager.py and
 ; through cmd.exe for Run-First-Run-Wizard.cmd. No other Python or scripting host is used, and
 ; both scripts get --install-root "{app}" so they never guess the install folder.
@@ -184,11 +187,18 @@ const
   OwnerMarker = '.helen-owned';
   OwnedFolderCount = 9;
   ModuleCount = 5;
-  ReparsePointAttribute = $400;
+  ReparsePointAttribute = $00000400;
+  InvalidFileAttributes = -1; { INVALID_FILE_ATTRIBUTES ($FFFFFFFF) read as a signed Integer }
+  ErrorFileNotFound = 2;
+  ErrorPathNotFound = 3;
 
 var
   PurgeUserData: Boolean;
   FolderForeign: array of Boolean;
+
+{ Win32 GetFileAttributesW. The DWORD result is read as a signed Integer, so failure is -1. }
+function GetFileAttributesW(lpFileName: String): Integer;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 
 { Top-level folders this setup creates and may delete again on uninstall. modules is not listed:
   module_manager.py remove-all owns it. State is not listed: it is deleted only on request. }
@@ -209,7 +219,8 @@ begin
   end;
 end;
 
-{ Wave 2 module folders under {app}\modules and the component that copies each one ([Files]). }
+{ Wave 2 module folders under the install folder's modules folder, and the component that copies
+  each one ([Files]). }
 function ModuleId(I: Integer): String;
 begin
   case I of
@@ -261,42 +272,103 @@ begin
   Result := (Length(P) > Length(R)) and (Copy(P, 1, Length(R)) = R);
 end;
 
-{ True when Dir is inside the profile of the account this process runs as. }
-function InsideOwnProfile(const Dir: String): Boolean;
+{ The folder of this process's own account that Dir is strictly inside: the localappdata or the
+  userappdata constant. Windows resolves both from the process token. %USERPROFILE% is never used:
+  it is only an environment variable, and runas /env passes in another account's value. '' when
+  Dir is inside neither. }
+function OwnProfileRoot(const Dir: String): String;
 begin
-  Result := IsStrictlyInside(Dir, ExpandConstant('{localappdata}')) or
-    IsStrictlyInside(Dir, ExpandConstant('{userappdata}')) or
-    IsStrictlyInside(Dir, GetEnv('USERPROFILE'));
+  Result := '';
+  if IsStrictlyInside(Dir, ExpandConstant('{localappdata}')) then
+    Result := ExpandConstant('{localappdata}')
+  else if IsStrictlyInside(Dir, ExpandConstant('{userappdata}')) then
+    Result := ExpandConstant('{userappdata}');
+end;
+
+{ True when Path, Root or any folder between them is a symbolic link, junction or other reparse
+  point, read with GetFileAttributesW on each one. A folder that does not exist yet (a new install
+  folder) is skipped; any other failure to read the attributes counts as a reparse point, so the
+  check fails closed. Path must be strictly inside Root (OwnProfileRoot). }
+function ReparsePointOnPath(const Root, Path: String): Boolean;
+var
+  Current, Parent, Stop: String;
+  Attrs, LastError: Integer;
+begin
+  Result := True;
+  Stop := NormalizedFolder(Root);
+  Current := Trim(Path);
+  StringChangeEx(Current, '/', '\', True);
+  Current := RemoveBackslashUnlessRoot(ExpandFileName(Current));
+  while True do
+  begin
+    Attrs := GetFileAttributesW(Current);
+    if Attrs = InvalidFileAttributes then
+    begin
+      LastError := DLLGetLastError();
+      if (LastError <> ErrorFileNotFound) and (LastError <> ErrorPathNotFound) then
+      begin
+        Log('Cannot read the attributes of ' + Current + ' (error ' + IntToStr(LastError) + ').');
+        Exit;
+      end;
+    end
+    else if (Attrs and ReparsePointAttribute) <> 0 then
+    begin
+      Log(Current + ' is a symbolic link, junction or other reparse point.');
+      Exit;
+    end;
+    if NormalizedFolder(Current) = Stop then
+      Break;
+    Parent := ExtractFileDir(Current);
+    if (Parent = Current) or (Length(NormalizedFolder(Parent)) < Length(Stop)) then
+    begin
+      Log(Path + ' is not below ' + Root + '.');
+      Exit;
+    end;
+    Current := Parent;
+  end;
+  Result := False;
 end;
 
 { Setup, repair and uninstall run the .cmd and .py files under the install folder, which a per-user
   install leaves writable by its user. A process with an administrator token may do that only
-  when the folder is inside its own account's profile (an always-elevated account such as the
-  built-in Administrator, a PC with UAC off, or Windows Sandbox): that account can already change
-  those files, so nothing is gained. Any other folder (another user's profile or a shared folder
+  when the folder is strictly inside that token's own localappdata or userappdata folder (an
+  always-elevated account such as the built-in Administrator, a PC with UAC off, or Windows
+  Sandbox): that account can already change those files, so nothing is gained. The folder, the
+  root and every folder between them must also be real folders: a link or junction could point
+  the run at another user's files. Any other folder (another user's profile or a shared folder
   users can write) would let a standard user's files run as administrator, so it is refused.
   A process without an administrator token is never refused here. }
 function ElevationAllowed(const Dir, Action: String): Boolean;
+var
+  Root: String;
 begin
   Result := True;
   if not (IsAdmin or IsAdminInstallMode) then
     Exit;
-  if InsideOwnProfile(Dir) then
+  Result := False;
+  Root := OwnProfileRoot(Dir);
+  if Root = '' then
   begin
-    Log('Elevated ' + Action + ' allowed: ' + Dir + ' is inside this account''s own profile.');
+    Log('Refused: the ' + Action + ' is running with administrator rights, but ' + Dir +
+      ' is outside this account''s own AppData folders, so a standard user could change the files it runs.');
     Exit;
   end;
-  Log('Refused: the ' + Action + ' is running with administrator rights, but ' + Dir +
-    ' is outside this account''s own profile, so a standard user could change the files it runs.');
-  Result := False;
+  if ReparsePointOnPath(Root, Dir) then
+  begin
+    Log('Refused: the ' + Action + ' is running with administrator rights, and a folder from ' + Root +
+      ' down to ' + Dir + ' is a link, junction or other reparse point, or cannot be checked.');
+    Exit;
+  end;
+  Log('Elevated ' + Action + ' allowed: ' + Dir + ' is a real folder inside ' + Root + '.');
+  Result := True;
 end;
 
 function ElevationRefusal(const Dir, Action: String): String;
 begin
-  Result := 'Helen Suite installs for one Windows user in that user''s own profile.' + #13#10 +
+  Result := 'Helen Suite installs for one Windows user in that user''s own AppData folder.' + #13#10 +
     'This ' + Action + ' is running with administrator rights for a folder outside this ' +
-    'account''s profile:' + #13#10 + Dir + #13#10#13#10 +
-    'Run it from that user''s own Windows session, without "Run as administrator".';
+    'account''s own AppData folders, or one reached through a link or junction:' + #13#10 + Dir +
+    #13#10#13#10 + 'Run it from that user''s own Windows session, without "Run as administrator".';
 end;
 
 { Install and repair: the install folder is known here, after the folder page, also when silent. }
@@ -404,6 +476,30 @@ begin
   end;
 end;
 
+{ After uninstall, a module folder that is still there holds files that are not Helen's (or files
+  remove-all could not delete). Its ownership marker is deleted, so a later setup never adopts
+  those files as Helen's; the folder itself goes only when that leaves it empty. }
+procedure UnmarkModuleFolders();
+var
+  I: Integer;
+  Modules, Dir: String;
+begin
+  Modules := ExpandConstant('{app}\modules');
+  if (not DirExists(Modules)) or IsReparsePoint(Modules) then
+    Exit;
+  for I := 0 to ModuleCount - 1 do
+  begin
+    Dir := Modules + '\' + ModuleId(I);
+    if DirExists(Dir) and (not IsReparsePoint(Dir)) and FileExists(Dir + '\' + OwnerMarker) then
+    begin
+      if DeleteFile(Dir + '\' + OwnerMarker) then
+        RemoveDir(Dir)
+      else
+        Log('Could not remove the ownership marker from ' + Dir);
+    end;
+  end;
+end;
+
 procedure DeleteOwnedFolder(const Dir: String);
 begin
   if not DirExists(Dir) then
@@ -439,6 +535,7 @@ begin
   begin
     for I := 0 to OwnedFolderCount - 1 do
       DeleteOwnedFolder(ExpandConstant('{app}\') + OwnedFolder(I));
+    UnmarkModuleFolders();
     RemoveDir(ExpandConstant('{app}\modules'));
     if PurgeUserData and DirExists(StateDir) then
     begin

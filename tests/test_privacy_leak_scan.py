@@ -198,6 +198,16 @@ class IdentifierTests(unittest.TestCase):
             with self.subTest(text):
                 self.assertEqual(rules_of("a.md", text), set())
 
+    def test_windows_module_imports_are_not_email_addresses(self):
+        # Inno Setup and other Win32 import declarations name 'Function@module.dll'.
+        for text in ("external 'GetFileAttributesW@kernel32.dll stdcall';", "MessageBoxW@user32.dll",
+                     "Setup@helper.EXE", "Init@driver.sys"):
+            with self.subTest(text):
+                self.assertEqual(rules_of("setup.iss", text), set())
+        for text in ("@".join(["jane.doe", "widgets-inc.dll.com"]), "@".join(["ops", "dll.example-corp.net"])):
+            with self.subTest(text):
+                self.assertEqual(rules_of("a.md", "mail " + text), {"email-address"})
+
 
 class SecretTests(unittest.TestCase):
     def test_vendor_tokens_and_keys(self):
@@ -1167,6 +1177,206 @@ class ArchiveIntegrityTests(unittest.TestCase):
             self.assertIn("MemoryError", self.refused("big.tar", tar_bytes({"a.txt": b"x\n"})))
         with mock.patch.object(SCAN.zipfile.ZipFile, "infolist", side_effect=MemoryError()):
             self.assertIn("MemoryError", self.refused("big.zip", zip_bytes({"a.txt": b"x\n"})))
+
+
+def zip_folder_with_local_header(*, hidden: bytes = b"", local_crc: int | None = None,
+                                 local_size: int | None = None, local_flags: int = 0) -> bytes:
+    """A zip with a folder entry 'lib/' whose central directory record is clean (no size, no
+    bytes, zero CRC) while its local header may say otherwise: hidden bytes stored behind it,
+    a CRC, a size or the data-descriptor flag. ZipFile.open() reads only the central sizes."""
+    info = zipfile.ZipInfo("lib/")
+    info.external_attr = (0o40755 << 16) | 0x10
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr(info, hidden)
+        archive.writestr("lib/a.txt", b"fine\n")
+    data = bytearray(buf.getvalue())
+    struct.pack_into("<III", data, data.find(b"PK\x01\x02") + 16, 0, 0, 0)  # central CRC and sizes
+    local = data.find(b"PK\x03\x04")
+    if local_crc is not None:
+        struct.pack_into("<I", data, local + 14, local_crc)
+    if local_size is not None:
+        struct.pack_into("<I", data, local + 22, local_size)
+    data[local + 6] |= local_flags
+    return bytes(data)
+
+
+def tar_header(name: str, size: int, kind: bytes = tarfile.REGTYPE) -> bytes:
+    """One ustar header block for name with the given size and type flag."""
+    info = tarfile.TarInfo(name)
+    info.size = size
+    block = bytearray(info.tobuf(tarfile.USTAR_FORMAT))
+    block[156:157] = kind
+    tar_header_checksum(block)
+    return bytes(block)
+
+
+def tar_block(data: bytes) -> bytes:
+    return data + bytes(-len(data) % 512)
+
+
+def pax_tar(pax_headers: dict[str, str], *, solaris: bool = False, global_headers: dict[str, str] | None = None,
+            uname: str = "", mode: str = "w") -> bytes:
+    """A pax-format tar with one file carrying pax_headers (its 'x' header turned into a Solaris
+    'X' header when solaris is set) and an optional global 'g' header in front."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT, pax_headers=global_headers or {}) as tar:
+        info = tarfile.TarInfo("notes.txt")
+        info.pax_headers = pax_headers
+        info.uname = uname
+        info.size = 3
+        tar.addfile(info, io.BytesIO(b"ok\n"))
+    data = bytearray(buf.getvalue())
+    if solaris:
+        for pos in range(0, len(data), 512):
+            if data[pos + 156:pos + 157] == b"x" and data[pos:pos + 512] != bytes(512):
+                block = data[pos:pos + 512]
+                block[156:157] = b"X"
+                tar_header_checksum(block)
+                data[pos:pos + 512] = block
+                break
+        else:
+            raise AssertionError("no pax header to turn into a Solaris one")
+    raw = bytes(data)
+    if mode == "w:gz":
+        gz = io.BytesIO()
+        with tarfile.open(fileobj=io.BytesIO(raw)) as source, tarfile.open(fileobj=gz, mode="w:gz",
+                                                                           format=tarfile.PAX_FORMAT) as target:
+            for member in source:
+                target.addfile(member, source.extractfile(member) if member.isreg() else None)
+        return gz.getvalue()
+    return raw
+
+
+class ArchiveHeaderTests(unittest.TestCase):
+    """Zip folder entries are checked in their own local header, Solaris 'X' pax headers are
+    charged and read like 'x', an old-style folder entry may not carry a body, every tar member
+    must sit where the header walk found it, and tar header metadata is scanned for leaks."""
+
+    setUp = ArchiveIntegrityTests.setUp
+    refused = ArchiveIntegrityTests.refused
+    assert_clean = ArchiveIntegrityTests.assert_clean
+
+    def test_a_zip_folder_entry_is_checked_in_its_own_local_header(self):
+        self.assert_clean("clean.zip", zip_folder_with_local_header())
+        cases = {
+            "hidden body behind a clean central record": (zip_folder_with_local_header(hidden=leak_line("7")),
+                                                          "local header declares a size"),
+            "local CRC only": (zip_folder_with_local_header(local_crc=0x1234ABCD), "local header declares"),
+            "local size only": (zip_folder_with_local_header(local_size=7), "local header declares"),
+            "data descriptor": (zip_folder_with_local_header(local_flags=0x08), "data descriptor"),
+        }
+        for label, (data, reason) in cases.items():
+            with self.subTest(label):
+                self.assertIn(reason, self.refused("forged.zip", data))
+        # ZipFile.open() alone sees nothing wrong with the hidden body.
+        with zipfile.ZipFile(io.BytesIO(cases["hidden body behind a clean central record"][0])) as archive:
+            with archive.open("lib/") as handle:
+                self.assertEqual(handle.read(), b"")
+
+    def test_a_folder_local_header_outside_the_archive_is_refused(self):
+        data = zip_folder_with_local_header()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            info = archive.getinfo("lib/")
+        info.header_offset = len(data) - 4
+        with self.assertRaises(SCAN._ArchiveRefused) as caught:
+            SCAN._check_zip_folder_header(data, info)
+        self.assertIn("outside the archive", str(caught.exception))
+        info.header_offset = data.find(b"PK\x03\x04", 1)
+        with self.assertRaises(SCAN._ArchiveRefused):
+            SCAN._check_zip_folder_header(data[:info.header_offset + 31], info)
+
+    def test_solaris_pax_headers_are_charged_and_read_like_pax_headers(self):
+        data = pax_tar({"comment": "x" * 4000}, solaris=True)
+        self.assertIn(b"X", data[156:157] + data[512 + 156:512 + 157])
+        self.assert_clean("solaris.tar", data)
+        with mock.patch.object(SCAN, "MAX_TAR_EXTENDED_HEADER", 1024), \
+                mock.patch.object(SCAN.tarfile.TarInfo, "_proc_pax", side_effect=AssertionError("parsed")):
+            self.assertIn("extended header is", self.refused("solaris.tar", data))
+        with mock.patch.object(SCAN, "MAX_TAR_EXTENDED_TOTAL", 2048):
+            self.assertIn("extended headers exceed", self.refused("solaris.tar", data))
+        # A Solaris header's size record moves the next header exactly as a pax one does.
+        sized = pax_tar({"comment": "y" * 100, "size": "3"}, solaris=True)
+        self.assert_clean("sized.tar", sized)
+        entries = SCAN._check_tar_stream(sized)
+        with tarfile.open(fileobj=io.BytesIO(sized)) as tar:
+            self.assertEqual([(m.offset, m.offset_data, m.size) for m in tar],
+                             [(e.offset, e.offset_data, e.size) for e in entries])
+
+    def test_size_zero_solaris_headers_are_accounted_or_refused(self):
+        member = tar_header("a.txt", 3) + tar_block(b"ok\n")
+        empty_x = tar_header("PaxHeaders/a.txt", 0, b"X")
+        end = bytes(1024)
+        self.assert_clean("empty-x.tar", empty_x + member + end)
+        [entry] = SCAN._check_tar_stream(empty_x + member + end)
+        self.assertEqual((entry.offset, entry.offset_data, entry.size), (0, 1024, 3))
+        self.assertIn("not followed by a member", self.refused("dangling.tar", member + empty_x + end))
+        with mock.patch.object(SCAN, "MAX_TAR_HEADERS", 2):
+            self.assertIn("more than 2 tar headers", self.refused("many.tar", empty_x * 2 + member + end))
+
+    def test_an_old_style_folder_entry_may_not_carry_a_body(self):
+        hidden = tar_header("smuggled.txt", 5) + tar_block(leak_line("3"))
+        v7 = tar_header("hidden/", len(hidden), b"\x00")
+        data = v7 + hidden + tar_header("b.txt", 3) + tar_block(b"ok\n") + bytes(1024)
+        self.assertIn("old-style tar folder entry declares a body", self.refused("v7.tar", data))
+        self.assert_clean("v7-empty.tar", tar_header("empty/", 0, b"\x00") + bytes(1024))
+
+    def test_every_tar_member_must_sit_where_the_header_walk_found_it(self):
+        # tarfile reads the old-style folder entry as a folder and parses its 'body' as the next
+        # header, whose size then swallows the member the walk sees: two members on each side.
+        visible = tar_header("visible.txt", 3) + tar_block(b"ok\n")
+        smuggled = tar_header("smuggled.txt", 512 + len(visible))
+        data = tar_header("hidden/", 1024, b"\x00") + smuggled + bytes(512) + visible + bytes(1024)
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            self.assertEqual(len(tar.getmembers()), 2)
+        self.assertIn("old-style tar folder entry declares a body", self.refused("shifted.tar", data))
+        with mock.patch.object(SCAN, "_TAR_V7_REGULAR", b"\xff"):  # without the old-style folder check
+            self.assertEqual(len(SCAN._check_tar_stream(data)), 2)  # equal counts: only the offsets differ
+            self.assertIn("is not where the header walk found it", self.refused("shifted.tar", data))
+
+    def test_leaks_in_pax_records_and_owner_names_are_found(self):
+        ip = ".".join(["10", "5", "5", "8"])
+        cases = {
+            "comment.tar.gz": pax_tar({"comment": f"deploy host {ip}"}, mode="w:gz"),
+            "xattr.tgz": pax_tar({"SCHILY.xattr.user.note": f"ip {ip}"}, mode="w:gz"),
+            "solaris.tar": pax_tar({"comment": f"deploy host {ip}"}, solaris=True),
+            "global.tar.gz": pax_tar({}, global_headers={"comment": f"build box {ip}"}, mode="w:gz"),
+            "owner.tar": pax_tar({}, uname=f"svc-{TERM}"),
+        }
+        config = deny(TERM)
+        for name, data in cases.items():
+            with self.subTest(name):
+                for old in self.root.iterdir():
+                    old.unlink()
+                (self.root / name).write_bytes(data)
+                report = SCAN.scan_tree(self.root, config=config, payload=True)
+                rules = {(f.path, f.rule) for f in report.findings}
+                where = f"{name}{SEP}notes.txt{SCAN.TAR_METADATA_SUFFIX}"
+                expected = "denylist" if name == "owner.tar" else "private-ip"
+                self.assertIn((where, expected), rules, report.findings)
+                self.assertNotIn("unscannable", {f.rule for f in report.findings})
+                # The raw record and tarfile's decoded copy hold the same value: reported once.
+                self.assertEqual(sum(1 for f in report.findings if f.path == where and f.rule == expected), 1)
+        self.assert_clean("clean-pax.tar", pax_tar({"comment": "release notes"}))
+
+    def test_many_short_pax_records_are_parsed_in_one_pass(self):
+        record = b"8 a=bcd\n"
+        body = record * 100_000 + b"12 size=345\n" + bytes(100)
+
+        class Sliced(bytes):
+            taken = 0
+
+            def __getitem__(self, key):
+                piece = bytes.__getitem__(self, key)
+                if isinstance(key, slice):
+                    Sliced.taken += len(piece)
+                return piece
+
+        self.assertEqual(SCAN._pax_size(Sliced(body)), 345)
+        self.assertLess(Sliced.taken, 4 * len(body))
+        for bad in (b"8x a=bcd\n", b"+8 a=bc\n", b"0000000000000000000000008 a=b\n", b"8 abcdef\n"):
+            with self.subTest(bad=bad), self.assertRaises(SCAN._ArchiveRefused):
+                SCAN._pax_size(bad)
 
 
 class RepositoryCleanTests(unittest.TestCase):

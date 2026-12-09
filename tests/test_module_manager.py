@@ -947,6 +947,54 @@ class MalformedStateTests(unittest.TestCase):
         self.assertEqual(report["modules"][0]["status"], "missing")
 
 
+class StateSizeTests(unittest.TestCase):
+    """The writer never produces a state file the reader refuses (MAX_STATE_BYTES)."""
+
+    def test_an_oversized_state_write_is_refused_before_the_disk_changes(self):
+        box = Box(self)
+        self.assertEqual(box.install("3d-engine", V1, "engine-v1.zip")[0], 0)
+        state_before = box.state_file.read_bytes()
+        self.assertFalse(box.state_file.with_name("installed-modules.json.bak").exists())
+        path, digest = box.archive("bridge.zip", {"bridge.py": b"BRIDGE = 1\n"})
+        before_files, before_tree = box.files(), box.tree()
+        # The current file still loads; the one the install would write would not.
+        with mock.patch.object(MM, "MAX_STATE_BYTES", len(state_before) + 16):
+            code, report = box.run("install", "--module", "cad-bridge", "--archive", path, "--sha256", digest)
+        self.assertEqual((code, report["error"]["code"]), (2, "state"), report)
+        self.assertIn("refused before the state file was written", report["error"]["message"])
+        self.assertIn("every change was rolled back", report["error"]["message"])
+        self.assertEqual(box.files(), before_files)
+        self.assertEqual(box.tree(), before_tree)
+        self.assertEqual(box.state_file.read_bytes(), state_before)
+        self.assertEqual(box.work_folders(), [])
+        self.assertTrue(box.lock_is_free())
+        code, report = box.run("status")
+        self.assertEqual((code, [r["id"] for r in report["modules"]]), (0, ["3d-engine"]), report)
+
+    def test_write_state_checks_the_size_before_the_backup_or_the_file(self):
+        box = Box(self)
+        raw = (json.dumps(state_doc()) + "\n").encode("utf-8")
+        box.put(box.state_file, raw)
+        state = MM.State(box.state_file, raw, {})
+        big = {"3d-engine": {**state_doc()["modules"]["3d-engine"],
+                             "inventory": [f"assets/{i:06d}-{'x' * 40}.bin" for i in range(30000)]}}
+        self.assertGreater(len(MM.state_bytes(big)), MM.MAX_STATE_BYTES)
+        txn = MM.Transaction()
+        with self.assertRaises(MM.StateError) as caught:
+            MM.write_state(txn, state, big)
+        self.assertIn(f"{MM.MAX_STATE_BYTES}-byte limit", str(caught.exception))
+        self.assertEqual(txn.rollback(), [])
+        self.assertEqual(box.state_file.read_bytes(), raw)
+        self.assertFalse(box.state_file.with_name("installed-modules.json.bak").exists())
+        self.assertEqual([p.name for p in box.state_file.parent.iterdir() if p.name.endswith(".helen-tmp")], [])
+        # At the limit itself the file is written, and the reader takes it back.
+        small = {"3d-engine": state_doc()["modules"]["3d-engine"]}
+        with mock.patch.object(MM, "MAX_STATE_BYTES", len(MM.state_bytes(small))):
+            MM.write_state(MM.Transaction(), state, small)
+            catalog = MM.load_catalog(MANIFEST)
+            self.assertEqual(set(MM.load_state(box.state_file, catalog).modules), {"3d-engine"})
+
+
 # ---------------------------------------------------------------------------
 # Dry run, paths and source hygiene
 # ---------------------------------------------------------------------------
@@ -1873,9 +1921,50 @@ class SetupParityTests(unittest.TestCase):
         results = {r["id"]: r["result"] for r in report["modules"]}
         self.assertEqual(results, {"3d-engine": "removed", "task-driver": "removed-owned-files"})
         self.assertFalse((self.box.modules / "3d-engine").exists())
-        # The changed folder cannot tell Helen's files from the user's, so nothing in it is deleted.
+        # The changed folder cannot tell Helen's files from the user's, so none of them is deleted.
+        # Only the ownership marker goes: kept, it would let the next setup adopt the user's file.
         self.assertEqual(mine.read_bytes(), b"the user's\n")
-        self.assertTrue((self.box.modules / "task-driver" / MM.OWNER_MARKER).exists())
+        self.assertTrue((self.box.modules / "task-driver" / "tasks.py").exists())
+        self.assertFalse((self.box.modules / "task-driver" / MM.OWNER_MARKER).exists())
+        self.assertEqual({r["id"]: r.get("ownerMarker") for r in report["modules"]},
+                         {"3d-engine": None, "task-driver": "removed"})
+
+    def test_a_user_file_survives_two_install_and_uninstall_cycles(self):
+        for legacy in (True, False):
+            with self.subTest(legacy=legacy):
+                folder = self.box.modules / "task-driver"
+                shutil.rmtree(folder, ignore_errors=True)
+                self.box.state_file.unlink(missing_ok=True)
+                # Cycle 1: setup creates and marks the folder, registers it (a legacy entry has no
+                # inventory), the user adds a file, then Helen is uninstalled.
+                [(code, report)] = self.run_setup("task-driver")
+                self.assertEqual(code, 0, report)
+                if legacy:
+                    doc = json.loads(self.box.state_file.read_text(encoding="utf-8"))
+                    del doc["modules"]["task-driver"]["inventory"]
+                    self.box.state_file.write_text(json.dumps(doc), encoding="utf-8")
+                mine = self.box.put(folder / "my-tasks.md", b"the user's own tasks\n")
+                code, report = self.box.run("remove-all", "--dry-run")
+                self.assertEqual(report["modules"][0].get("ownerMarker"), "would-remove", report)
+                self.assertTrue((folder / MM.OWNER_MARKER).exists())
+                code, report = self.invoke(self.cleanup[0])
+                self.assertEqual((code, report["modules"][0]["result"]), (0, "removed-owned-files"), report)
+                self.assertEqual(mine.read_bytes(), b"the user's own tasks\n")
+                self.assertFalse((folder / MM.OWNER_MARKER).exists())
+                self.assertEqual(self.state(), {})
+
+                # Cycle 2: setup runs again. The folder exists, so it is not marked again, and
+                # register-bundled must not adopt it: the user's file is not Helen's.
+                [(code, report)] = self.run_setup("task-driver")
+                self.assertEqual((code, report["error"]["code"]), (2, "not-owned"), report)
+                code, report = self.box.run("register-bundled")
+                self.assertEqual(code, 0, report)
+                self.assertEqual({r["id"]: r["result"] for r in report["modules"]}["task-driver"], "not-owned")
+                self.assertEqual(self.state(), {})
+                code, report = self.invoke(self.cleanup[0])
+                self.assertEqual((code, report["modules"]), (0, []), report)
+                self.assertEqual(mine.read_bytes(), b"the user's own tasks\n")
+                self.assertTrue((folder / "tasks.py").exists())
 
     def test_a_state_inventory_must_be_sorted_unique_and_relative(self):
         self.run_setup("3d-engine")
@@ -1942,6 +2031,62 @@ class SetupParityTests(unittest.TestCase):
         self.assertEqual({name: tree_of(self.box.modules / name) for name in unsafe}, kept_before)
         self.assertEqual(self.state(), {})
 
+    def test_recovery_copies_are_judged_again_under_the_lock(self):
+        # Two copies of the installed module, identical to it: before the lock both are superseded.
+        self.run_setup("3d-engine")
+        live = self.box.modules / "3d-engine"
+        early = self.box.modules / f".old-3d-engine-{TAG}"
+        late = self.box.modules / f".removing-3d-engine-{'f' * 12}"
+        for copy in (early, late):
+            shutil.copytree(live, copy)
+        code, report = self.box.run("remove-all", "--dry-run")
+        self.assertEqual(sorted(Path(p).name for p in report["workFolders"]), sorted([early.name, late.name]))
+
+        real_lock, real_write = MM.state_lock, MM.write_state
+
+        @contextlib.contextmanager
+        def lock_after_a_user_save(root):
+            # The user saves a file into one copy after remove-all first looked, before the lock.
+            self.box.put(early / "rescued.txt", b"saved before the lock\n")
+            with real_lock(root) as path:
+                yield path
+
+        def write_after_a_user_save(*args, **kwargs):
+            # And into the other one after it was judged again under the lock.
+            self.box.put(late / "rescued.txt", b"saved under the lock\n")
+            return real_write(*args, **kwargs)
+
+        with mock.patch.object(MM, "state_lock", lock_after_a_user_save), \
+                mock.patch.object(MM, "write_state", write_after_a_user_save):
+            code, report = self.invoke(self.cleanup[0])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["workFolders"], [])
+        self.assertEqual(sorted(Path(r["path"]).name for r in report["keptWorkFolders"]),
+                         sorted([early.name, late.name]))
+        for row in report["keptWorkFolders"]:
+            self.assertFalse(row["safeToDelete"])
+            self.assertIn("do not delete", row["note"])
+        self.assertEqual((early / "rescued.txt").read_bytes(), b"saved before the lock\n")
+        self.assertEqual((late / "rescued.txt").read_bytes(), b"saved under the lock\n")
+        self.assertFalse(live.exists())
+        self.assertEqual(self.state(), {})
+
+    def test_a_user_file_added_before_the_lock_keeps_the_module_folder(self):
+        self.run_setup("3d-engine")
+        folder = self.box.modules / "3d-engine"
+        real_lock = MM.state_lock
+
+        @contextlib.contextmanager
+        def lock_after_a_user_save(root):
+            self.box.put(folder / "late.md", b"added after the first look\n")
+            with real_lock(root) as path:
+                yield path
+
+        with mock.patch.object(MM, "state_lock", lock_after_a_user_save):
+            code, report = self.invoke(self.cleanup[0])
+        self.assertEqual((code, report["modules"][0]["result"]), (0, "removed-owned-files"), report)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["late.md"])
+
     def test_the_old_copy_of_a_modified_module_survives_uninstall(self):
         self.run_setup("3d-engine")
         old = self.box.put(self.box.modules / f".old-3d-engine-{TAG}" / "module.json", b"{}").parent
@@ -1983,24 +2128,57 @@ class SetupParityTests(unittest.TestCase):
             self.assertEqual(code.count(start), 1, start)
             return code[code.index(start):code.index(end)]
 
-        # One shared check: a process without an admin token passes; an elevated one passes only
-        # for a folder inside its own profile, and is refused (Result := False) everywhere else.
+        # One shared check: a process without an admin token passes; an elevated one is refused
+        # (Result := False) unless the folder is inside one of its token's own roots and no folder
+        # from that root down to the install folder is a reparse point.
         check = body("function ElevationAllowed(const Dir, Action: String): Boolean;", "function ElevationRefusal")
-        self.assertLess(check.index("Result := True;"), check.index("if not (IsAdmin or IsAdminInstallMode) then"))
-        own = check.index("if InsideOwnProfile(Dir) then")
-        self.assertLess(check.index("if not (IsAdmin or IsAdminInstallMode) then"), own)
-        self.assertIn("Exit;", check[own:check.index("Result := False;")])
-        self.assertGreater(check.index("Result := False;"), own)
+        admin = check.index("if not (IsAdmin or IsAdminInstallMode) then")
+        self.assertLess(check.index("Result := True;"), admin)
+        refuse = check.index("Result := False;", admin)
+        root = check.index("Root := OwnProfileRoot(Dir);")
+        empty = check.index("if Root = '' then")
+        links = check.index("if ReparsePointOnPath(Root, Dir) then")
+        allow = check.rindex("Result := True;")
+        self.assertLess(admin, refuse)
+        self.assertLess(refuse, root)
+        self.assertLess(root, empty)
+        self.assertLess(empty, links)
+        self.assertLess(links, allow)
+        self.assertIn("Exit;", check[empty:links])
+        self.assertIn("Exit;", check[links:allow])
+        self.assertNotIn("USERPROFILE", check)
 
-        # The three roots of this account's own profile, each matched case-insensitively and only
-        # strictly below the root with a path boundary (a profile named Admin2 is not inside Admin).
-        roots = body("function InsideOwnProfile(const Dir: String): Boolean;", "function ElevationAllowed")
-        for root in ("ExpandConstant('{localappdata}')", "ExpandConstant('{userappdata}')", "GetEnv('USERPROFILE')"):
-            self.assertIn(f"IsStrictlyInside(Dir, {root})", roots)
+        # Only the two roots Windows derives from the process token, each matched
+        # case-insensitively and only strictly below the root with a path boundary (a profile named
+        # Admin2 is not inside Admin). %USERPROFILE% is an environment variable (runas /env).
+        roots = body("function OwnProfileRoot(const Dir: String): String;", "function ReparsePointOnPath")
+        for token_root in ("ExpandConstant('{localappdata}')", "ExpandConstant('{userappdata}')"):
+            self.assertIn(f"IsStrictlyInside(Dir, {token_root})", roots)
+            self.assertIn(f"Result := {token_root}", roots)
+        self.assertNotIn("GetEnv", code)
+        self.assertNotIn("InsideOwnProfile", code)
+
+        # Every existing folder from the install folder up to and including the root is read with
+        # GetFileAttributesW; a reparse point, or attributes that cannot be read, refuses the run.
+        self.assertIn("function GetFileAttributesW(lpFileName: String): Integer;\n"
+                      "  external 'GetFileAttributesW@kernel32.dll stdcall';", code)
+        self.assertRegex(code, r"ReparsePointAttribute = \$00000400;")
+        self.assertRegex(code, r"InvalidFileAttributes = -1;")
+        walk = body("function ReparsePointOnPath(const Root, Path: String): Boolean;", "function ElevationAllowed")
+        self.assertLess(walk.index("Result := True;"), walk.index("while True do"))
+        self.assertIn("Attrs := GetFileAttributesW(Current);", walk)
+        self.assertIn("(Attrs and ReparsePointAttribute) <> 0", walk)
+        self.assertIn("if (LastError <> ErrorFileNotFound) and (LastError <> ErrorPathNotFound) then", walk)
+        # The root itself is checked before the loop stops at it, and walking past it fails closed.
+        self.assertLess(walk.index("Attrs := GetFileAttributesW(Current);"),
+                        walk.index("if NormalizedFolder(Current) = Stop then"))
+        self.assertIn("if (Parent = Current) or (Length(NormalizedFolder(Parent)) < Length(Stop)) then", walk)
+        self.assertEqual(walk.count("Result := False;"), 1)
+        self.assertGreater(walk.index("Result := False;"), walk.index("Current := Parent;"))
         normal = body("function NormalizedFolder(const Path: String): String;", "function IsStrictlyInside")
         self.assertIn("AddBackslash(Lowercase(ExpandFileName(Result)))", normal)
         self.assertIn("StringChangeEx(Result, '/', '\\', True);", normal)
-        inside = body("function IsStrictlyInside(const Path, Root: String): Boolean;", "function InsideOwnProfile")
+        inside = body("function IsStrictlyInside(const Path, Root: String): Boolean;", "function OwnProfileRoot")
         self.assertIn("if (P = '') or (R = '') then", inside)
         self.assertIn("Result := (Length(P) > Length(R)) and (Copy(P, 1, Length(R)) = R);", inside)
 
@@ -2022,8 +2200,53 @@ class SetupParityTests(unittest.TestCase):
         text = (support.REPO_ROOT / "CONSTRAINTS.md").read_text(encoding="utf-8")
         section = text[text.index("## 4."):text.index("## 5.")]
         for phrase in ("inside the current user's own profile", "another user's profile",
-                       "built-in Administrator", "`Admin2` never counts as inside one named `Admin`"):
+                       "built-in Administrator", "`Admin2` never counts as inside one named `Admin`",
+                       "`{localappdata}` or `{userappdata}`. `%USERPROFILE%` never counts",
+                       "every folder between them that exists must be a real folder",
+                       "symbolic link, junction or other reparse point",
+                       "loses its `.helen-owned` marker"):
             self.assertIn(phrase, " ".join(section.split()))
+        self.assertNotIn("or `%USERPROFILE%`", " ".join(section.split()))
+
+    def test_uninstall_unmarks_every_module_folder_it_leaves(self):
+        code = ISS_FILE.read_text(encoding="utf-8-sig")
+        code = code[code.index("[Code]"):]
+        unmark = code[code.index("procedure UnmarkModuleFolders"):code.index("procedure DeleteOwnedFolder")]
+        self.assertIn("if (not DirExists(Modules)) or IsReparsePoint(Modules) then", unmark)
+        self.assertIn("for I := 0 to ModuleCount - 1 do", unmark)
+        self.assertIn("if DirExists(Dir) and (not IsReparsePoint(Dir)) and FileExists(Dir + '\\' + OwnerMarker) then",
+                      unmark)
+        self.assertIn("if DeleteFile(Dir + '\\' + OwnerMarker) then", unmark)
+        self.assertNotIn("DelTree", unmark)
+        post = code[code.index("else if CurUninstallStep = usPostUninstall then"):]
+        self.assertLess(post.index("UnmarkModuleFolders();"), post.index("RemoveDir(ExpandConstant('{app}\\modules'));"))
+
+    def test_pascal_brace_comments_never_hold_a_brace(self):
+        # Pascal brace comments do not nest: a constant such as {app} written inside one ends the
+        # comment early, and the rest of the comment is compiled as code.
+        code = ISS_FILE.read_text(encoding="utf-8-sig")
+        code = code[code.index("[Code]"):]
+        problems, i = [], 0
+        while i < len(code):
+            if code[i] == "'":
+                end = code.index("'", i + 1)
+                while code.startswith("''", end):
+                    end = code.index("'", end + 2)
+                i = end + 1
+            elif code.startswith("//", i):
+                i = code.index("\n", i)
+            elif code.startswith("(*", i):
+                i = code.index("*)", i) + 2
+            elif code[i] == "{":
+                end = code.index("}", i)
+                if "{" in code[i + 1:end]:
+                    problems.append(code[i:end + 1])
+                i = end + 1
+            else:
+                if code[i] == "}":
+                    problems.append(code[max(0, i - 60):i + 1])
+                i += 1
+        self.assertEqual(problems, [])
 
 
 # ---------------------------------------------------------------------------

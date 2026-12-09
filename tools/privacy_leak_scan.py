@@ -78,6 +78,7 @@ import math
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -115,6 +116,7 @@ MAX_TAR_HEADERS = 2 * MAX_ARCHIVE_MEMBERS + 2  # a member and its extended heade
 MAX_TAR_EXTENDED_HEADER = 1024 * 1024  # one pax or GNU long-name header body
 MAX_TAR_EXTENDED_TOTAL = 16 * 1024 * 1024  # every extended header body in one tar stream
 ARCHIVE_SEPARATOR = "!/"
+TAR_METADATA_SUFFIX = " (tar header)"  # where a finding in a member's pax records or owner names is reported
 DENYLIST_ENV = "HELEN_LEAKSCAN_DENYLIST"
 DENYLIST_FILE_ENV = "HELEN_LEAKSCAN_DENYLIST_FILE"
 DEFAULT_DENYLIST_NAME = "leakscan-denylist.txt"
@@ -427,6 +429,9 @@ _EMAIL_RE = re.compile(
     r"(?P<domain>(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24})(?![\w-]|\.[A-Za-z0-9])"
 )
 _ALLOWED_EMAIL_LOCALS = frozenset({"noreply", "no-reply", "donotreply", "do-not-reply", "git"})
+# Windows module names are not mail domains: Inno Setup and other Win32 import declarations write
+# 'GetFileAttributesW@kernel32.dll'. None of these suffixes is a top-level domain.
+_MODULE_SUFFIXES = frozenset({"dll", "exe", "sys", "ocx", "drv", "cpl"})
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key block", re.compile(r"-{5}BEGIN[ A-Z0-9]{0,24}PRIVATE KE[Y](?: BLOCK)?-{5}")),
@@ -626,6 +631,8 @@ def _check_ids(view: _View, out: _Collector) -> None:
             out.add("private-uuid", view, m.start(), m.end(), "32-hex compact identifier")
     for m in _EMAIL_RE.finditer(text):
         if m.group("local").lower() in _ALLOWED_EMAIL_LOCALS or _is_placeholder_host(m.group("domain")):
+            continue
+        if m.group("domain").rsplit(".", 1)[-1].lower() in _MODULE_SUFFIXES:
             continue
         out.add("email-address", view, m.start(), m.end(), "e-mail address")
 
@@ -967,8 +974,38 @@ def _member_name(raw: str) -> str:
     return "/".join(parts)
 
 
-def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, bool, bytes]]:
-    """(name, is_dir, bytes) for every member, read with the declared sizes as hard limits."""
+# One archive member: (name, is_dir, body, metadata). metadata is header text that is not part of
+# the body (tar pax records, owner names) and is scanned with the text rules as well.
+_Member = tuple[str, bool, bytes, bytes]
+
+_ZIP_LOCAL_HEADER = struct.Struct("<4sHHHHHIIIHH")
+_ZIP_LOCAL_SIGNATURE = b"PK\x03\x04"
+
+
+def _check_zip_folder_header(data: bytes, info: zipfile.ZipInfo) -> None:
+    """Read the local file header of a folder entry straight from the archive bytes. ZipFile.open()
+    trusts the central directory's sizes, so a local header that declares stored bytes, defers
+    its sizes to a data descriptor or disagrees with the central directory could hide a body the
+    scan never reads. Any of those is refused."""
+    start = info.header_offset
+    header = data[start:start + _ZIP_LOCAL_HEADER.size] if start >= 0 else b""
+    if len(header) != _ZIP_LOCAL_HEADER.size:
+        raise _ArchiveRefused("a folder entry's local header lies outside the archive")
+    signature, _, flags, _, _, _, crc, packed, unpacked, name_len, extra_len = _ZIP_LOCAL_HEADER.unpack(header)
+    if signature != _ZIP_LOCAL_SIGNATURE:
+        raise _ArchiveRefused("a folder entry's local header is missing or corrupt")
+    if start + _ZIP_LOCAL_HEADER.size + name_len + extra_len > len(data):
+        raise _ArchiveRefused("a folder entry's local header runs past the end of the archive")
+    if flags & 0x08:
+        raise _ArchiveRefused("a folder entry's local header defers its sizes to a data descriptor")
+    if crc or packed or unpacked:
+        raise _ArchiveRefused("a folder entry's local header declares a size, stored bytes or a CRC")
+    if (crc, packed, unpacked) != (info.CRC, info.compress_size, info.file_size):
+        raise _ArchiveRefused("a folder entry's local header disagrees with the central directory")
+
+
+def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[_Member]:
+    """(name, is_dir, bytes, b"") for every member, read with the declared sizes as hard limits."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             for info in archive.infolist():
@@ -977,14 +1014,16 @@ def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, boo
                     raise _ArchiveRefused("a member is encrypted")
                 if info.is_dir():
                     # A folder entry carries nothing: no declared size, no stored bytes, the CRC of
-                    # empty data. Anything else could hide a body the scan would never read.
-                    if info.file_size or info.compress_size or info.CRC:
+                    # empty data, in the central directory and in its own local header. Anything
+                    # else could hide a body the scan would never read.
+                    if info.file_size or info.compress_size or info.CRC or info.flag_bits & 0x08:
                         raise _ArchiveRefused("a folder entry declares a size, stored bytes or a CRC")
+                    _check_zip_folder_header(data, info)
                     budget.take(0)
                     with archive.open(info) as handle:
                         if handle.read(1):
                             raise _ArchiveRefused("a folder entry carries data")
-                    yield name, True, b""
+                    yield name, True, b"", b""
                     continue
                 budget.take(info.file_size)
                 if _ratio_exceeded(info.file_size, info.compress_size):
@@ -994,7 +1033,7 @@ def _zip_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, boo
                     body = handle.read(info.file_size + 1)
                 if len(body) != info.file_size:
                     raise _ArchiveRefused("a member unpacks to a size other than the one it declares")
-                yield name, False, body
+                yield name, False, body, b""
     except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error,
             lzma.LZMAError, MemoryError, ValueError, OSError) as exc:
         raise _ArchiveRefused(f"zip archive cannot be read ({type(exc).__name__})") from exc
@@ -1057,20 +1096,24 @@ def _tar_number(field: bytes) -> int:
         raise _ArchiveRefused("a tar header holds a corrupt number field") from None
 
 
+_PAX_LENGTH_DIGITS = 20  # a record length is a short decimal number; a longer run is refused
+
+
 def _pax_size(body: bytes) -> int | None:
-    """The 'size' record of a pax extended header body, or None. Malformed records are refused."""
+    """The 'size' record of a pax extended header body, or None. Malformed records are refused.
+    One pass with an integer cursor: the body is never sliced from the cursor to its end, so many
+    short records cost linear time."""
     size = None
     pos = 0
-    while pos < len(body):
-        if body[pos:].strip(b"\0") == b"":
-            break
-        space = body.find(b" ", pos)
+    end = len(body.rstrip(b"\0"))  # trailing NUL padding ends the records
+    while pos < end:
+        space = body.find(b" ", pos, min(end, pos + _PAX_LENGTH_DIGITS + 1))
         if space < 0:
             raise _ArchiveRefused("a pax header record is malformed")
-        try:
-            length = int(body[pos:space])
-        except ValueError:
-            raise _ArchiveRefused("a pax header record is malformed") from None
+        digits = body[pos:space]
+        if not digits.isdigit():  # plain ASCII digits only, as tarfile reads them
+            raise _ArchiveRefused("a pax header record is malformed")
+        length = int(digits)
         record = body[pos:pos + length]
         if length <= space - pos + 1 or len(record) != length or not record.endswith(b"\n"):
             raise _ArchiveRefused("a pax header record is malformed")
@@ -1089,20 +1132,40 @@ def _pax_size(body: bytes) -> int | None:
 
 
 _TAR_ZERO_BLOCK = bytes(TAR_BLOCK)
-_TAR_EXTENDED = (b"x", b"g", b"L", b"K")  # pax local, pax global, GNU long name, GNU long link
+# pax local, Solaris pax local (tarfile reads 'X' as 'x'), pax global, GNU long name, GNU long link
+_TAR_PAX = (b"x", b"X", b"g")
+_TAR_EXTENDED = (*_TAR_PAX, b"L", b"K")
 _TAR_NO_BODY = (b"1", b"2", b"3", b"4", b"5", b"6")  # links, devices, folders and pipes
+_TAR_V7_REGULAR = b"\x00"  # an old V7 header; tarfile reads one whose name ends in '/' as a folder
 
 
-def _check_tar_stream(raw: bytes) -> int:
-    """Walk every 512-byte header of a plain tar stream before tarfile parses it, and return the
-    number of members. Each header checksum must match, each body must lie inside the stream,
-    extended headers must stay within MAX_TAR_EXTENDED_HEADER and MAX_TAR_EXTENDED_TOTAL, and the
-    stream must end with the two-block end-of-archive marker followed only by zero bytes. tarfile
-    alone stops quietly at a corrupt header after the first, which would end a scan early."""
+@dataclass(frozen=True)
+class _TarEntry:
+    """One member as the pre-walk sees it: where its first header starts (an extended header in
+    front of it included), where its data starts, its size after any pax 'size' record, and the
+    raw pax bodies in front of it."""
+    offset: int
+    offset_data: int
+    size: int
+    pax: bytes
+
+
+def _check_tar_stream(raw: bytes) -> list[_TarEntry]:
+    """Walk every 512-byte header of a plain tar stream before tarfile parses it, and return every
+    member's offsets and size. Each header checksum must match, each body must lie inside the
+    stream, extended headers (pax 'x', 'g' and Solaris 'X', GNU 'L' and 'K') must stay within
+    MAX_TAR_EXTENDED_HEADER and MAX_TAR_EXTENDED_TOTAL, an extended header must be followed by a
+    member, and the stream must end with the two-block end-of-archive marker followed only by zero
+    bytes. tarfile alone stops quietly at a corrupt header after the first, which would end a scan
+    early; the caller compares every member tarfile reads with this list."""
     if len(raw) % TAR_BLOCK:
         raise _ArchiveRefused("the tar stream is not a whole number of 512-byte blocks (truncated)")
-    pos = headers = members = extended_total = 0
+    pos = headers = extended_total = 0
+    entries: list[_TarEntry] = []
     pending_size: int | None = None
+    in_chain = False  # an extended header was read and its member has not come yet
+    chain_start: int | None = None  # tarfile dates a member from its first 'x', 'X', 'L' or 'K' header
+    pax: list[bytes] = []
     while True:
         block = raw[pos:pos + TAR_BLOCK]
         if len(block) < TAR_BLOCK:
@@ -1112,9 +1175,9 @@ def _check_tar_stream(raw: bytes) -> int:
                 raise _ArchiveRefused("the tar end-of-archive marker is incomplete or followed by a header")
             if raw[pos + 2 * TAR_BLOCK:].strip(b"\0"):
                 raise _ArchiveRefused("the tar stream holds data after its end-of-archive marker")
-            if pending_size is not None:
+            if in_chain:
                 raise _ArchiveRefused("a tar extended header is not followed by a member")
-            return members
+            return entries
         headers += 1
         if headers > MAX_TAR_HEADERS:
             raise _ArchiveRefused(f"more than {MAX_TAR_HEADERS} tar headers in one archive")
@@ -1138,7 +1201,11 @@ def _check_tar_stream(raw: bytes) -> int:
             body = raw[pos + TAR_BLOCK:pos + TAR_BLOCK + size]
             if len(body) != size:
                 raise _ArchiveRefused("a tar extended header runs past the end of the stream (truncated)")
-            if kind in (b"x", b"g"):
+            in_chain = True
+            if chain_start is None and kind != b"g":
+                chain_start = pos
+            if kind in _TAR_PAX:
+                pax.append(body)
                 override = _pax_size(body)
                 if kind == b"g" and override is not None:
                     raise _ArchiveRefused("a global pax header sets a size for every member")
@@ -1146,32 +1213,60 @@ def _check_tar_stream(raw: bytes) -> int:
                     pending_size = override
             body_size = size
         else:
-            members += 1
             if pending_size is not None:
                 size, pending_size = pending_size, None
+            if kind == _TAR_V7_REGULAR and block[:100].split(b"\0", 1)[0].endswith(b"/") and size:
+                # tarfile reads this header as a folder and never skips its body, so the body
+                # would be parsed as further headers the walk below never sees.
+                raise _ArchiveRefused("an old-style tar folder entry declares a body")
+            entries.append(_TarEntry(pos if chain_start is None else chain_start, pos + TAR_BLOCK, size,
+                                     b"\n".join(pax)))
+            if len(entries) > MAX_ARCHIVE_MEMBERS:
+                raise _ArchiveRefused(f"more than {MAX_ARCHIVE_MEMBERS} archive members in one payload file")
+            in_chain, chain_start, pax = False, None, []
             body_size = 0 if kind in _TAR_NO_BODY else size
         pos += TAR_BLOCK + -(-body_size // TAR_BLOCK) * TAR_BLOCK
         if pos > len(raw):
             raise _ArchiveRefused("a tar member's data runs past the end of the stream (truncated)")
 
 
-def _tar_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, bool, bytes]]:
+def _tar_metadata(entry: _TarEntry, member: tarfile.TarInfo) -> bytes:
+    """The header text of one tar member that is not its name or body: the raw pax records in
+    front of it, its pax keys and values as tarfile decoded them, its owner and group names, and
+    a link target (a link's target is already scanned as its body)."""
+    parts = [entry.pax]
+    parts.extend(f"{key}={value}".encode("utf-8", "surrogateescape") for key, value in member.pax_headers.items())
+    parts.extend(value.encode("utf-8", "surrogateescape") for value in (member.uname, member.gname) if value)
+    if member.linkname and not (member.issym() or member.islnk()):
+        parts.append(member.linkname.encode("utf-8", "surrogateescape"))
+    return b"\n".join(part for part in parts if part)
+
+
+def _tar_members(data: bytes, budget: _ArchiveBudget) -> Iterator[_Member]:
     unpacked = 0
     seen_members = 0
     try:
         raw = _tar_stream(data)
-        expected_members = _check_tar_stream(raw)
+        expected = _check_tar_stream(raw)
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
             for member in archive:
                 seen_members += 1
+                # Every member must be exactly the one the pre-walk found at that place: a member
+                # tarfile reads from somewhere else (inside another member's body) is refused.
+                if seen_members > len(expected):
+                    raise _ArchiveRefused(f"tarfile read more members than the {len(expected)} in the stream")
+                entry = expected[seen_members - 1]
+                if (member.offset, member.offset_data, member.size) != (entry.offset, entry.offset_data, entry.size):
+                    raise _ArchiveRefused(f"tar member {seen_members} is not where the header walk found it")
                 name = _member_name(member.name)
+                metadata = _tar_metadata(entry, member)
                 if member.isdir():
                     budget.take(0)
-                    yield name, True, b""
+                    yield name, True, b"", metadata
                     continue
                 if member.issym() or member.islnk():
                     budget.take(len(member.linkname))
-                    yield name, False, member.linkname.encode("utf-8", "surrogateescape")
+                    yield name, False, member.linkname.encode("utf-8", "surrogateescape"), metadata
                     continue
                 if not member.isreg():
                     raise _ArchiveRefused("a member is a device, pipe or other special file")
@@ -1187,11 +1282,21 @@ def _tar_members(data: bytes, budget: _ArchiveBudget) -> Iterator[tuple[str, boo
                     body = handle.read(member.size + 1)
                 if len(body) != member.size:
                     raise _ArchiveRefused("a member unpacks to a size other than the one it declares")
-                yield name, False, body
-        if seen_members != expected_members:
-            raise _ArchiveRefused(f"tarfile read {seen_members} of the {expected_members} members in the stream")
+                yield name, False, body, metadata
+        if seen_members != len(expected):
+            raise _ArchiveRefused(f"tarfile read {seen_members} of the {len(expected)} members in the stream")
     except (tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, MemoryError, ValueError, OSError) as exc:
         raise _ArchiveRefused(f"tar archive cannot be read ({type(exc).__name__})") from exc
+
+
+def _metadata_findings(label: str, metadata: bytes, config: ScanConfig) -> list[Finding]:
+    """Text-rule findings in one member's header metadata, each distinct match once (the raw pax
+    records and tarfile's decoded copy of them hold the same values)."""
+    content, _ = _scan_content(label, metadata, config)
+    unique: dict[tuple[str, str], Finding] = {}
+    for finding in content:
+        unique.setdefault((finding.rule, finding.match), finding)
+    return list(unique.values())
 
 
 def _relabel(findings: Iterable[Finding], path: str) -> list[Finding]:
@@ -1211,7 +1316,7 @@ def scan_archive(rel: str, data: bytes, config: ScanConfig, report: ScanReport,
     findings: list[Finding] = []
     seen: set[str] = set()
     try:
-        for name, is_dir, body in reader(data, budget):
+        for name, is_dir, body, metadata in reader(data, budget):
             path = f"{rel}{ARCHIVE_SEPARATOR}{name}" + ("/" if is_dir else "")
             key = unicodedata.normalize("NFC", name).casefold()
             if key in seen and not is_dir:
@@ -1219,6 +1324,8 @@ def scan_archive(rel: str, data: bytes, config: ScanConfig, report: ScanReport,
             seen.add(key)
             report.archive_members += 1
             findings.extend(_relabel(scan_path_name(name, config), path))
+            if metadata:
+                findings.extend(_metadata_findings(f"{path}{TAR_METADATA_SUFFIX}", metadata, config))
             if is_dir:
                 continue
             content, is_binary = _scan_content(path, body, config)

@@ -56,7 +56,8 @@ Each rule says how it is held today:
   - It removes the files this setup copied, using its own uninstall log.
   - It runs `module_manager.py remove-all`, which removes only the modules it tracks, and inside
     each module folder only the files Helen put there. Files the user added stay, and so does a
-    backup folder that holds any file the installed module lacks.
+    backup folder that holds any file the installed module lacks. A module folder kept for the
+    user's files loses its `.helen-owned` marker, so a later setup never adopts those files.
   - It runs the wizard with `--unwire`, which removes only this install's MCP entries from this
     account's AI seat configs, after a backup of each file.
   - It keeps `%LOCALAPPDATA%\Helen\State` (vaults and settings) unless the user confirms deletion,
@@ -68,10 +69,15 @@ Each rule says how it is held today:
   rights may go ahead, once the install folder is known:
   - Without administrator rights, setup, repair and uninstall always go ahead.
   - With administrator rights, they go ahead only when the install folder is strictly inside the
-    current user's own profile: `{localappdata}`, `{userappdata}` or `%USERPROFILE%`. Paths are
-    compared without regard to case and only at a folder boundary, so a profile folder named
-    `Admin2` never counts as inside one named `Admin`. This covers accounts that always run
-    elevated: the built-in Administrator, a PC with UAC turned off, and Windows Sandbox.
+    current user's own profile, as Windows reports it for the account the process runs as:
+    `{localappdata}` or `{userappdata}`. `%USERPROFILE%` never counts, because `runas /env` can
+    pass in another account's value. Paths are compared without regard to case and only at a
+    folder boundary, so a profile folder named `Admin2` never counts as inside one named `Admin`.
+    This covers accounts that always run elevated: the built-in Administrator, a PC with UAC
+    turned off, and Windows Sandbox.
+  - The install folder, that profile folder, and every folder between them that exists must be
+    a real folder. If any of them is a symbolic link, junction or other reparse point, or its
+    attributes cannot be read, a run with administrator rights stops.
   - With administrator rights and an install folder in another user's profile or a shared folder
     that users can write, setup and repair stop before copying anything, and uninstall stops
     before running anything. A standard user could otherwise change files that then run as

@@ -387,6 +387,27 @@ def shown_name(name: str) -> str:
     return repr(name)
 
 
+def shown_path(path: str | os.PathLike[str]) -> str:
+    """How a diagnostic names a folder or file path: as is, or, when any part of it looks like a
+    secret, only by its path SHA-256 (see shown_name)."""
+    text = os.fspath(path)
+    return shown_name(text) if _secret_like(text) else text
+
+
+def os_reason(exc: OSError) -> str:
+    """Why an OS call failed, for a diagnostic. Python's strerror never holds the file name; the
+    fallback text can, so a secret-looking file name in it is replaced by its path SHA-256."""
+    if exc.strerror:
+        return exc.strerror
+    text = str(exc)
+    for name in (exc.filename, exc.filename2):
+        if isinstance(name, (str, os.PathLike)):
+            raw = os.fspath(name)
+            if raw and _secret_like(raw):
+                text = text.replace(repr(raw), shown_path(raw)).replace(raw, shown_path(raw))
+    return text
+
+
 def excluded_entry(rel: str, reason: str) -> dict[str, str]:
     return {"reason": reason, "pathSha256": path_digest(rel)}
 
@@ -603,7 +624,7 @@ def load_pins(path: Path) -> ReleasePins:
     except FileNotFoundError as exc:
         raise IOFailure(f"pins file not found: {path}") from exc
     except OSError as exc:
-        raise IOFailure(f"cannot read pins file {path}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read pins file {path}: {os_reason(exc)}") from exc
     v = validator()
     try:
         doc = v.parse_manifest(data)
@@ -723,7 +744,7 @@ def check_pe_executable(path: Path, label: str) -> dict[str, Any]:
                     code_sections.append((raw_pointer, raw_size))
             has_code = any(_has_nonzero_bytes(handle, pointer, length) for pointer, length in code_sections)
     except OSError as exc:
-        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {label}: {os_reason(exc)}") from exc
     if machine not in PE_MACHINES:
         raise ExecutableError(f"{label} targets an unknown machine type 0x{machine:04x}")
     if machine != PE_REQUIRED_MACHINE:
@@ -772,7 +793,7 @@ def check_runtime_pin(stage: Path, doc: Mapping[str, Any]) -> str | None:
     try:
         actual = runtime_tree_digest(folder)
     except OSError as exc:
-        raise IOFailure(f"cannot read the staged runtime {folder}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read the staged runtime {folder}: {os_reason(exc)}") from exc
     if not hmac.compare_digest(actual, str(pinned)):
         raise PinsError(f"embeddedPython.sha256 is {pinned}, but the staged runtime/python tree hashes to {actual}; "
                         "the pinned runtime is not the one in this payload; refused")
@@ -838,7 +859,7 @@ def load_layout(iss_path: Path, module_ids: Sequence[str]) -> Layout:
     try:
         text = iss_path.read_text(encoding="utf-8-sig")
     except OSError as exc:
-        raise IOFailure(f"cannot read {iss_path}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {iss_path}: {os_reason(exc)}") from exc
     defines = {m.group("name"): m.group("value") for m in _DEFINE_RE.finditer(text)}
     launcher_exe = defines.get("LauncherExe")
     if not launcher_exe or "/" in launcher_exe or "\\" in launcher_exe:
@@ -923,9 +944,9 @@ def collect_tree(root: Path, label: str) -> Tree:
     A folder that cannot be listed stops the walk (fail closed): os.walk would otherwise skip it
     and its files would silently be missing from the release."""
     if _is_link(root):
-        raise UnsafeInputError(f"{label} folder {root} is a link or junction; refused")
+        raise UnsafeInputError(f"{label} folder {shown_path(root)} is a link or junction; refused")
     if not root.is_dir():
-        raise IOFailure(f"{label} folder not found: {root}")
+        raise IOFailure(f"{label} folder not found: {shown_path(root)}")
     tree = Tree(root)
     seen: dict[str, str] = {}
 
@@ -936,9 +957,8 @@ def collect_tree(root: Path, label: str) -> Tree:
         seen[key] = rel
 
     def unreadable(exc: OSError) -> None:
-        where = os.fspath(exc.filename) if exc.filename else str(root)
-        where = shown_name(where) if _secret_like(where) else where
-        raise IOFailure(f"cannot list a {label} folder ({where}): {exc.strerror or exc}; the build "
+        where = shown_path(os.fspath(exc.filename) if exc.filename else root)
+        raise IOFailure(f"cannot list a {label} folder ({where}): {os_reason(exc)}; the build "
                         "stops instead of leaving its files out") from exc
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
@@ -969,7 +989,7 @@ def collect_tree(root: Path, label: str) -> Tree:
             try:
                 info = os.lstat(path)
             except OSError as exc:
-                raise IOFailure(f"cannot read {label} file {shown_name(rel)}: {exc.strerror or exc}") from exc
+                raise IOFailure(f"cannot read {label} file {shown_name(rel)}: {os_reason(exc)}") from exc
             if not stat.S_ISREG(info.st_mode):
                 raise UnsafeInputError(f"{label}: {shown_name(rel)} is not a regular file; refused")
             try:
@@ -978,7 +998,7 @@ def collect_tree(root: Path, label: str) -> Tree:
                                       "remove it from the payload. To find it on a private machine run "
                                       "tools/privacy_leak_scan.py --payload <folder> --show-matches")
             except OSError as exc:
-                raise IOFailure(f"cannot read a {label} file: {exc.strerror or exc}") from exc
+                raise IOFailure(f"cannot read a {label} file: {os_reason(exc)}") from exc
             remember(rel)
             tree.files.append(FileEntry(rel, path, info.st_size))
     tree.files.sort(key=lambda e: e.rel)
@@ -994,11 +1014,11 @@ def check_payload(root: Path, layout: Layout) -> tuple[Tree, bool]:
     tree.files = [e for e in tree.files if e.rel != SMOKE_MARKER]
     for entry in tree.files:
         if layout.owner(entry.rel) is None:
-            raise LayoutError(f"payload file {entry.rel!r} is outside every folder helen-suite.iss installs; "
+            raise LayoutError(f"payload file {shown_name(entry.rel)} is outside every folder helen-suite.iss installs; "
                               f"expected only {', '.join(layout.stage_dirs)}")
     for rel in tree.dirs:
         if not layout.allows_dir(rel):
-            raise LayoutError(f"payload folder {rel!r} is not one helen-suite.iss installs")
+            raise LayoutError(f"payload folder {shown_name(rel)} is not one helen-suite.iss installs")
     for folder in layout.stage_dirs:
         if not any(e.rel.startswith(folder + "/") for e in tree.files):
             raise LayoutError(f"payload folder {folder!r} is missing or empty; helen-suite.iss installs it")
@@ -1038,7 +1058,7 @@ def copy_tree(tree: Tree, dest: Path) -> None:
                 copied += len(chunk)
                 dst.write(chunk)
         if copied != entry.size:
-            raise IOFailure(f"{entry.path} changed while the release was being built")
+            raise IOFailure(f"{shown_path(entry.path)} changed while the release was being built")
 
 
 # ---------------------------------------------------------------------------
@@ -1083,7 +1103,7 @@ def write_zip(dest: Path, files: Sequence[FileEntry], dirs: Sequence[str], epoch
                     copied += len(chunk)
                     dst.write(chunk)
             if copied != entry.size:
-                raise IOFailure(f"{entry.path} changed while the release was being built")
+                raise IOFailure(f"{shown_path(entry.path)} changed while the release was being built")
 
 
 def write_tarball(dest: Path, prefix: str, files: Sequence[FileEntry], dirs: Sequence[str], epoch: int) -> None:
@@ -1112,9 +1132,9 @@ def write_tarball(dest: Path, prefix: str, files: Sequence[FileEntry], dirs: Seq
                 try:
                     tar.addfile(info, src)
                 except OSError as exc:  # tarfile reports a file that shrank as "unexpected end of data"
-                    raise IOFailure(f"{entry.path} changed while the release was being built") from exc
+                    raise IOFailure(f"{shown_path(entry.path)} changed while the release was being built") from exc
                 if src.read(1):
-                    raise IOFailure(f"{entry.path} changed while the release was being built")
+                    raise IOFailure(f"{shown_path(entry.path)} changed while the release was being built")
 
 
 def check_zip(path: Path, label: str, limits: ArchiveLimits | None = None) -> tuple[int, int]:
@@ -1124,7 +1144,7 @@ def check_zip(path: Path, label: str, limits: ArchiveLimits | None = None) -> tu
         with open(path, "rb") as handle:
             return check_zip_stream(handle, os.fstat(handle.fileno()).st_size, label, limits)
     except OSError as exc:
-        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {label}: {os_reason(exc)}") from exc
 
 
 def check_zip_stream(handle: Any, size: int, label: str, limits: ArchiveLimits | None = None) -> tuple[int, int]:
@@ -1137,7 +1157,7 @@ def check_zip_stream(handle: Any, size: int, label: str, limits: ArchiveLimits |
     except (zipfile.BadZipFile, ValueError, EOFError) as exc:
         raise UnsafeInputError(f"{label} is not a valid zip file ({exc})") from exc
     except OSError as exc:
-        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {label}: {os_reason(exc)}") from exc
     seen: set[str] = set()
     files: set[str] = set()
     parents: set[str] = set()
@@ -1187,7 +1207,7 @@ def check_tarball(path: Path, prefix: str, label: str, limits: ArchiveLimits | N
     try:
         size = path.stat().st_size
     except OSError as exc:
-        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {label}: {os_reason(exc)}") from exc
     if size > limits.archive_bytes:
         raise UnsafeInputError(f"{label} is larger than {limits.archive_bytes} bytes; refused")
     files: set[str] = set()
@@ -1228,7 +1248,7 @@ def check_tarball(path: Path, prefix: str, label: str, limits: ArchiveLimits | N
     except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
         raise UnsafeInputError(f"{label} is not a valid .tar.gz ({exc})") from exc
     except OSError as exc:
-        raise IOFailure(f"cannot read {label}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {label}: {os_reason(exc)}") from exc
     if not root_seen:
         raise UnsafeInputError(f"{label} has no top folder {prefix}/")
     missing = [name for name in SERVER_REQUIRED_FILES if name not in files]
@@ -1243,9 +1263,9 @@ def extract_input_archive(archive: Path, expected: str, dest: Path) -> None:
     try:
         size = archive.stat().st_size
     except FileNotFoundError as exc:
-        raise IOFailure(f"input archive not found: {archive}") from exc
+        raise IOFailure(f"input archive not found: {shown_path(archive)}") from exc
     except OSError as exc:
-        raise IOFailure(f"cannot read input archive {archive}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read input archive {shown_path(archive)}: {os_reason(exc)}") from exc
     if size > MAX_INPUT_ARCHIVE_BYTES:
         raise UnsafeInputError(f"input archive is larger than {MAX_INPUT_ARCHIVE_BYTES} bytes; refused")
     # Single-stage copy: the zip is read once, into a private copy beside dest, and hashed while it
@@ -1304,15 +1324,15 @@ def _unpack_zip_stream(handle: Any, dest: Path) -> None:
 
 def dist_files(dist: Path) -> list[Path]:
     if _is_link(dist) or not dist.is_dir():
-        raise IOFailure(f"dist folder not found: {dist}")
+        raise IOFailure(f"dist folder not found: {shown_path(dist)}")
     found: list[Path] = []
     for path in dist.iterdir():
         if path.name == SUMS_NAME:
             continue
         if _is_link(path) or not path.is_file():
-            raise TargetError(f"{path} is not a plain file; the dist folder must hold release files only")
+            raise TargetError(f"{shown_path(path)} is not a plain file; the dist folder must hold release files only")
         if not _SUMS_LINE_RE.fullmatch("0" * 64 + "  " + path.name):
-            raise TargetError(f"{path.name!r} cannot be listed in {SUMS_NAME}")
+            raise TargetError(f"{shown_name(path.name)} cannot be listed in {SUMS_NAME}")
         found.append(path)
     return sorted(found, key=lambda p: p.name)
 
@@ -1320,7 +1340,7 @@ def dist_files(dist: Path) -> list[Path]:
 def write_checksums(dist: Path) -> tuple[Path, int]:
     lines = [f"{sha256_file(path)}  {path.name}\n" for path in dist_files(dist)]
     if not lines:
-        raise TargetError(f"{dist} holds no release files to list")
+        raise TargetError(f"{shown_path(dist)} holds no release files to list")
     target = dist / SUMS_NAME
     tmp = dist / (SUMS_NAME + ".tmp")
     try:
@@ -1342,11 +1362,11 @@ def verify_dist(dist: Path) -> dict[str, Any]:
     try:
         text = sums.read_bytes().decode("ascii")
     except FileNotFoundError as exc:
-        raise ChecksumError(f"{sums} is missing") from exc
+        raise ChecksumError(f"{shown_path(sums)} is missing") from exc
     except UnicodeDecodeError as exc:
-        raise ChecksumError(f"{sums} is not plain ASCII") from exc
+        raise ChecksumError(f"{shown_path(sums)} is not plain ASCII") from exc
     except OSError as exc:
-        raise IOFailure(f"cannot read {sums}: {exc.strerror or exc}") from exc
+        raise IOFailure(f"cannot read {shown_path(sums)}: {os_reason(exc)}") from exc
     problems: list[str] = []
     if not text.endswith("\n") or "\r" in text:
         problems.append(f"{SUMS_NAME} must use LF line endings and end with a newline")
@@ -1359,18 +1379,18 @@ def verify_dist(dist: Path) -> dict[str, Any]:
             continue
         name = match.group("name")
         if name in listed:
-            problems.append(f"{name} is listed twice")
+            problems.append(f"{shown_path(name)} is listed twice")
         listed[name] = match.group("digest")
         order.append(name)
     if order != sorted(order):
         problems.append(f"{SUMS_NAME} is not sorted by file name")
     for name in sorted(set(present) - set(listed)):
-        problems.append(f"{name} is in the dist folder but not in {SUMS_NAME}")
+        problems.append(f"{shown_path(name)} is in the dist folder but not in {SUMS_NAME}")
     for name in sorted(set(listed) - set(present)):
-        problems.append(f"{name} is listed in {SUMS_NAME} but missing")
+        problems.append(f"{shown_path(name)} is listed in {SUMS_NAME} but missing")
     for name in sorted(set(listed) & set(present)):
         if not hmac.compare_digest(sha256_file(present[name]), listed[name]):
-            problems.append(f"{name} does not match its SHA-256 in {SUMS_NAME}")
+            problems.append(f"{shown_path(name)} does not match its SHA-256 in {SUMS_NAME}")
     modules: list[dict[str, Any]] = []
     stats: TarballStats | None = None
     manifest_path = dist / MANIFEST_NAME
@@ -1382,7 +1402,7 @@ def verify_dist(dist: Path) -> dict[str, Any]:
         expected = {MANIFEST_NAME, INSTALLER_NAME, SERVER_ARCHIVE.format(version=release)}
         expected.update(MODULE_ARCHIVE.format(id=item["id"], version=release) for item in doc["wave2OptionalModules"])
         for name in sorted(set(present) - expected):
-            problems.append(f"{name} is not a release file; the dist folder holds only {MANIFEST_NAME}, "
+            problems.append(f"{shown_path(name)} is not a release file; the dist folder holds only {MANIFEST_NAME}, "
                             f"{SUMS_NAME}, {INSTALLER_NAME} and the archives {MANIFEST_NAME} names")
         for item in doc["wave2OptionalModules"]:
             name = MODULE_ARCHIVE.format(id=item["id"], version=release)
@@ -1450,13 +1470,13 @@ def run_layout(opts: Options) -> dict[str, Any]:
 def _empty_target(path: Path, label: str) -> bool:
     """Refuse a link or a non-empty folder. Returns True when the folder already existed."""
     if _is_link(path):
-        raise TargetError(f"{label} {path} is a link or junction; refused")
+        raise TargetError(f"{label} {shown_path(path)} is a link or junction; refused")
     if not os.path.lexists(path):
         return False
     if not path.is_dir():
-        raise TargetError(f"{label} {path} is not a folder; refused")
+        raise TargetError(f"{label} {shown_path(path)} is not a folder; refused")
     if any(path.iterdir()):
-        raise TargetError(f"{label} {path} is not empty; use a fresh folder so no stale file is released")
+        raise TargetError(f"{label} {shown_path(path)} is not empty; use a fresh folder so no stale file is released")
     return True
 
 
@@ -1501,8 +1521,8 @@ def _acquire_lock(out: Path) -> Path:
     try:
         fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError as exc:
-        raise LockedError(f"another build holds the lock {lock} for --out {out}; if no build is running, delete "
-                          "that lock file") from exc
+        raise LockedError(f"another build holds the lock {shown_path(lock)} for --out {shown_path(out)}; if no build "
+                          "is running, delete that lock file") from exc
     with os.fdopen(fd, "w", encoding="ascii", newline="\n") as handle:
         handle.write(f"{os.getpid()}\n")
     return lock
@@ -1528,11 +1548,12 @@ def _publish(work: Path, out: Path, names: Sequence[str]) -> None:
             try:
                 _replace(out / name, work / name)
             except OSError as back:
-                stuck.append(f"{out / name} ({back.strerror or back})")
+                stuck.append(f"{shown_path(out / name)} ({os_reason(back)})")
         if stuck:
-            raise RecoveryError(f"publishing into --out failed ({exc}), and moving the published items back also "
+            reason = os_reason(exc) if isinstance(exc, OSError) else exc
+            raise RecoveryError(f"publishing into --out failed ({reason}), and moving the published items back also "
                                 f"failed, so they were left in place for you to remove by hand: {'; '.join(stuck)}. "
-                                f"The work folder {work} is kept as well") from exc
+                                f"The work folder {shown_path(work)} is kept as well") from exc
         if not existed:
             try:
                 out.rmdir()
@@ -1593,14 +1614,15 @@ def run_build(opts: Options) -> dict[str, Any]:
     privacy = _privacy_config(opts)
     out = opts.out.absolute()
     if not out.name:
-        raise UsageError(f"--out {out} must name a folder, not a drive or share root")
+        raise UsageError(f"--out {shown_path(out)} must name a folder, not a drive or share root")
     server_dir = opts.server_dir.absolute()
     sources = [server_dir] + ([opts.input_dir.absolute()] if opts.input_dir is not None else [])
     for source in sources:
         if _within(out, source) or _within(source, out):
-            raise UsageError(f"--out {out} must not be inside, or contain, the source folder {source}")
+            raise UsageError(f"--out {shown_path(out)} must not be inside, or contain, the source folder "
+                             f"{shown_path(source)}")
     if _is_link(out.parent):
-        raise TargetError(f"the folder that holds --out ({out.parent}) is a link or junction; refused")
+        raise TargetError(f"the folder that holds --out ({shown_path(out.parent)}) is a link or junction; refused")
     out.parent.mkdir(parents=True, exist_ok=True)
     lock = _acquire_lock(out)
     work: Path | None = None
@@ -1617,16 +1639,16 @@ def run_build(opts: Options) -> dict[str, Any]:
     finally:
         problems: list[str] = []
         if keep_work:
-            problems.append(f"the work folder {work} was kept because the rollback did not finish")
+            problems.append(f"the work folder {shown_path(work)} was kept because the rollback did not finish")
         elif work is not None and os.path.lexists(work):
             try:
                 _rmtree(work)
             except OSError as exc:
-                problems.append(f"could not remove the work folder {work}: {exc.strerror or exc}")
+                problems.append(f"could not remove the work folder {shown_path(work)}: {os_reason(exc)}")
         try:
             lock.unlink()
         except OSError as exc:
-            problems.append(f"could not remove the build lock {lock}: {exc.strerror or exc}")
+            problems.append(f"could not remove the build lock {shown_path(lock)}: {os_reason(exc)}")
         for problem in problems:
             print(f"{TOOL}: warning: {problem}", file=sys.stderr)
     return report
@@ -1772,7 +1794,7 @@ def run(opts: Options) -> dict[str, Any]:
             return run_checksums(opts)
         return verify_dist(Path(opts.dist or "").absolute())
     except OSError as exc:
-        raise IOFailure(f"{exc.strerror or exc}") from exc
+        raise IOFailure(f"{os_reason(exc)}") from exc
 
 
 def failure_report(action: str, exc: BuildError) -> dict[str, Any]:

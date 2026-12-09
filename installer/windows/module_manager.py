@@ -27,7 +27,9 @@ uninstaller runs: it removes every module the state file tracks (also modules ad
 this tool, and modules a newer manifest no longer lists) and this tool's own leftover work
 folders that are safe to delete. An .old- or .removing- folder that may hold the only copy of a
 module, and any work folder this tool cannot identify, is kept and reported. Folders it does not
-track are left alone.
+track are left alone. A module folder it keeps because the user's own files are in it loses its
+.helen-owned marker, so a later setup can never adopt those files as Helen's. remove-all judges
+every folder again after it takes the state lock, and acts only on that second judgement.
 
 Only the optional modules listed in manifest.json wave2OptionalModules are installed. A module the
 state file still tracks after a newer manifest retired it can still be removed. Wave 1 Core
@@ -48,7 +50,8 @@ Safety rules:
     there and swapped in with renames. installed-modules.json is copied to installed-modules.json.bak
     and then replaced atomically. A failure part-way through restores the previous module folder,
     the state file and its backup.
-  * A malformed installed-modules.json stops every command before anything is written.
+  * A malformed installed-modules.json stops every command before anything is written, and a new
+    state file larger than the size this tool reads back is refused before it is written.
   * Every command that writes holds an exclusive cross-process lock on
     State\installed-modules.lock (msvcrt.locking on Windows, fcntl.flock elsewhere) from the
     moment it reloads the state file until its commit or rollback has finished. A second module
@@ -778,8 +781,14 @@ class Transaction:
 
 
 def write_state(txn: Transaction, state: State, modules: Mapping[str, dict[str, Any]]) -> None:
-    """Back up the current state file to <name>.bak, then replace it atomically."""
+    """Back up the current state file to <name>.bak, then replace it atomically. A new state file
+    that load_state could not read back (larger than MAX_STATE_BYTES) is refused before the
+    backup or the state file is touched, so status, upgrade and remove-all keep working."""
     path = state.path
+    data = state_bytes(modules)
+    if len(data) > MAX_STATE_BYTES:
+        raise StateError(f"the new {path.name} would be {len(data)} bytes, more than the {MAX_STATE_BYTES}-byte "
+                         "limit the module manager reads back; refused before the state file was written")
     txn.mkdirs(path.parent)
     if read_bytes_or_none(path) != state.raw:
         raise StateError(f"{path} changed while the module manager was running")
@@ -788,7 +797,7 @@ def write_state(txn: Transaction, state: State, modules: Mapping[str, dict[str, 
         previous_backup = read_bytes_or_none(backup)
         atomic_write(backup, state.raw)
         txn.undo(lambda: _restore(backup, previous_backup))
-    atomic_write(path, state_bytes(modules))
+    atomic_write(path, data)
     txn.undo(lambda: _restore(path, state.raw))
 
 
@@ -1524,65 +1533,139 @@ def run_register_bundled(ctx: Context, opts: Options) -> dict[str, Any]:
     return report
 
 
-def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
-    """Uninstall cleanup: remove every tracked module (retired ones too), unregister it, and delete
-    this tool's own work folders. A tracked module folder that is a link is unregistered but left in
-    place; untracked folders are never touched."""
+@dataclass
+class RemovalPlan:
+    """What remove-all would do to the install as it is now. Built once for the report (and the
+    dry run) and again under the state lock, where only the second one is acted on."""
+    rows: list[dict[str, Any]]
+    owned_files: dict[str, list[str]]
+    # Work folders safe to delete, each with the tree digest it had when it was judged (None for
+    # a .staging- or .failed- folder, which holds only files unpacked from an archive).
+    work: list[tuple[Path, str | None]]
+    kept: list[dict[str, Any]]
+    warnings: list[str]
+
+
+def plan_remove_all(ctx: Context, dry_run: bool) -> RemovalPlan:
+    """Classify every tracked module folder and every work folder without changing anything."""
     rows: list[dict[str, Any]] = []
     owned_files: dict[str, list[str]] = {}
+    notes: list[str] = []
     for module_id in sorted(ctx.state.modules):
         folder = ctx.module_dir(module_id)
         row: dict[str, Any] = {"id": module_id, "path": str(folder), "previousStatus": ctx.presence(module_id),
                                "inManifest": module_id in ctx.catalog.modules}
         if _is_link(folder):
             row["result"] = "unregistered-link-left"
-            ctx.warnings.append(f"{folder} is a link or junction; it was unregistered and left in place (delete the "
-                                "link by hand)")
+            notes.append(f"{folder} is a link or junction; it was unregistered and left in place (delete the link by "
+                         "hand)")
         elif os.path.lexists(folder) and not folder.is_dir():
             row["result"] = "unregistered-file-left"
-            ctx.warnings.append(f"{folder} is not a folder; it was unregistered and left in place")
+            notes.append(f"{folder} is not a folder; it was unregistered and left in place")
         elif os.path.lexists(folder):
             owned, others = owned_split(ctx, module_id, ctx.state.modules[module_id])
             if others:
-                row["result"] = "would-remove-owned-files" if opts.dry_run else "removed-owned-files"
+                row["result"] = "would-remove-owned-files" if dry_run else "removed-owned-files"
                 owned_files[module_id] = owned
                 row["keptEntries"] = len(others)
-                ctx.warnings.append(f"{folder}: {len(others)} file(s) or link(s) there were not put there by Helen; "
-                                    "only Helen's files are removed and the folder is kept with them")
+                notes.append(f"{folder}: {len(others)} file(s) or link(s) there were not put there by Helen; only "
+                             "Helen's files are removed and the folder is kept with them")
+                if owned_by_setup(folder):
+                    row["ownerMarker"] = "would-remove" if dry_run else "removed"
             else:
-                row["result"] = "would-remove" if opts.dry_run else "removed"
+                row["result"] = "would-remove" if dry_run else "removed"
         else:
-            row["result"] = "would-unregister" if opts.dry_run else "unregistered"
+            row["result"] = "would-unregister" if dry_run else "unregistered"
         rows.append(row)
     # A work folder is deleted only when describe_leftover calls it safe: .staging- and .failed-
     # folders hold only files unpacked from an archive, and an .old- or .removing- copy is
     # superseded only while its module is installed and intact. Any other one may be the only
     # surviving copy of a module after a rollback that did not finish, so it is kept and reported.
-    # Safety is decided before any tracked module is moved, against the install as it is now.
-    work: list[Path] = []
+    work: list[tuple[Path, str | None]] = []
     kept: list[dict[str, Any]] = []
     if ctx.modules_dir.is_dir() and not _is_link(ctx.modules_dir):
         for child in sorted(ctx.modules_dir.iterdir()):
             if not child.name.startswith(WORK_PREFIXES) or _is_link(child) or not child.is_dir():
                 continue
             leftover = describe_leftover(ctx, child)
-            if leftover["safeToDelete"]:
-                work.append(child)
-            else:
+            if not leftover["safeToDelete"]:
                 kept.append(leftover)
-                ctx.warnings.append(f"kept {leftover['note']}")
+            elif leftover["kind"] in ("staging", "failed"):
+                work.append((child, None))
+            else:
+                try:
+                    work.append((child, tree_digest(child)[0]))
+                except OSError:
+                    kept.append(_changed_backup(child))
+    notes.extend(f"kept {row['note']}" for row in kept)
+    return RemovalPlan(rows, owned_files, work, kept, notes)
+
+
+def _changed_backup(child: Path) -> dict[str, Any]:
+    """The report row of a recovery copy that changed, or could not be read again, after it was
+    judged safe to delete: it is kept."""
+    match = _WORK_NAME_RE.fullmatch(child.name)
+    module_id = match.group("id") if match else None
+    target = module_id or "a module"
+    return {"path": str(child), "kind": match.group("kind") if match else "unknown", "module": module_id,
+            "safeToDelete": False,
+            "note": (f"{child} changed or could not be read again after it was checked, so it may hold the only copy "
+                     f"of {target}; do not delete it. Check 'status --module {target}' first")}
+
+
+def _same_tree(folder: Path, digest: str) -> bool:
+    try:
+        return hmac.compare_digest(tree_digest(folder)[0], digest)
+    except OSError:
+        return False
+
+
+def drop_owner_marker(txn: Transaction, folder: Path) -> None:
+    """Delete the .helen-owned marker from a module folder remove-all leaves in place because it
+    still holds the user's files. Kept, the marker would tell a later setup that every file in the
+    folder is Helen's, and the next uninstall would delete the user's files. The marker comes back
+    if the transaction rolls back (the module is then still tracked)."""
+    if not owned_by_setup(folder):
+        return
+    marker = folder / OWNER_MARKER
+    data = marker.read_bytes()
+    try:
+        retry_transient(os.unlink, marker)
+    except PermissionError:
+        make_writable(marker)
+        retry_transient(os.unlink, marker)
+    txn.undo(lambda: atomic_write(marker, data))
+
+
+def _report_removal(report: dict[str, Any], ctx: Context, plan: RemovalPlan) -> dict[str, Any]:
+    report["modules"] = plan.rows
+    report["workFolders"] = [str(child) for child, _ in plan.work]
+    report["keptWorkFolders"] = plan.kept
+    ctx.warnings.extend(plan.warnings)
+    return report
+
+
+def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
+    """Uninstall cleanup: remove every tracked module (retired ones too), unregister it, and delete
+    this tool's own work folders. A tracked module folder that is a link is unregistered but left in
+    place; untracked folders are never touched. Everything is judged again under the state lock,
+    before any tracked module is moved, and only that judgement is acted on."""
     report = _base_report("remove-all", ctx, opts.dry_run)
-    report["modules"] = rows
-    report["workFolders"] = [str(child) for child in work]
-    report["keptWorkFolders"] = kept
-    if opts.dry_run or (not rows and not work):
-        return report
+    plan = plan_remove_all(ctx, opts.dry_run)
+    if opts.dry_run or (not plan.rows and not plan.work):
+        return _report_removal(report, ctx, plan)
 
     with locked_state(ctx):
+        # No other module manager can change the modules folder now. A file added to a module or
+        # to a recovery copy after the first look is seen here.
+        plan = plan_remove_all(ctx, dry_run=False)
         txn = Transaction()
         doomed: list[Path] = []
         try:
-            for row in rows:
+            for row in plan.rows:
+                if row["result"] == "removed-owned-files":
+                    drop_owner_marker(txn, Path(row["path"]))
+            for row in plan.rows:
                 if row["result"] != "removed":
                     continue
                 final = Path(row["path"])
@@ -1590,7 +1673,7 @@ def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
                 _replace(final, target)
                 txn.undo(lambda f=final, t=target: _replace(t, f))
                 doomed.append(target)
-            if rows:
+            if plan.rows:
                 write_state(txn, ctx.state, {})
         except BaseException as exc:
             converted = _with_rollback_note(exc, txn.rollback())
@@ -1598,15 +1681,23 @@ def run_remove_all(ctx: Context, opts: Options) -> dict[str, Any]:
                 raise
             raise converted from exc
         txn.commit()
-        for folder in [*doomed, *work]:
-            problem = _rmtree_quiet(folder)
-            if problem:
-                ctx.warnings.append(f"cleanup: {problem}; delete it by hand")
-        for row in rows:
+        problems = [_rmtree_quiet(folder) for folder in doomed]
+        deleted: list[tuple[Path, str | None]] = []
+        for folder, digest in plan.work:
+            # A recovery copy is deleted only while it still holds exactly what was judged above.
+            if digest is not None and not _same_tree(folder, digest):
+                leftover = _changed_backup(folder)
+                plan.kept.append(leftover)
+                plan.warnings.append(f"kept {leftover['note']}")
+                continue
+            deleted.append((folder, digest))
+            problems.append(_rmtree_quiet(folder))
+        plan.work = deleted
+        for row in plan.rows:
             if row["result"] == "removed-owned-files":
-                for problem in remove_owned_files(Path(row["path"]), owned_files[row["id"]]):
-                    ctx.warnings.append(f"cleanup: {problem}; delete it by hand")
-    return report
+                problems.extend(remove_owned_files(Path(row["path"]), plan.owned_files[row["id"]]))
+        plan.warnings.extend(f"cleanup: {problem}; delete it by hand" for problem in problems if problem)
+    return _report_removal(report, ctx, plan)
 
 
 def owned_split(ctx: Context, module_id: str, entry: Mapping[str, Any]) -> tuple[list[str], list[str]]:

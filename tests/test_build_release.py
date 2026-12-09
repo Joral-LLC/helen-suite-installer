@@ -1930,6 +1930,101 @@ class ChecksumsAndVerifyTests(TempCase):
 
 
 # ---------------------------------------------------------------------------
+# Refusals name a secret-looking path only by its SHA-256 (stderr and the JSON report)
+# ---------------------------------------------------------------------------
+
+REFUSAL_SECRET_NAMES = (f".env.{TERM}", f"{TERM}-signing.pfx")
+
+
+class RefusalRedactionTests(TempCase):
+    def assert_redacted(self, name: str, fragment: str, *argv: object) -> None:
+        """Run the command as text and as --json: it is refused, says what was wrong, and never
+        shows the secret-looking name (only its path SHA-256)."""
+        for extra in ((), ("--json",)):
+            with self.subTest(name=name, json=bool(extra)):
+                code, stdout, stderr = run_main(*argv, *extra)
+                self.assertNotEqual(code, BR.EXIT_OK, stdout + stderr)
+                self.assertIn(fragment, stdout + stderr)
+                self.assertIn("path SHA-256", stdout + stderr)
+                for text in (stdout, stderr):
+                    self.assertNotIn(TERM, text)
+                    self.assertNotIn(name, text)
+                if extra:
+                    message = json.loads(stdout)["error"]["message"]
+                    self.assertIn("path SHA-256", message)
+                    self.assertNotIn(TERM, message)
+
+    def test_a_linked_input_root_with_a_secret_looking_name(self):
+        real = self.payload("real")
+        for name in REFUSAL_SECRET_NAMES:
+            link = self.tmp / name
+            make_dir_link(real, link)
+            self.addCleanup(remove_link, link)
+            self.assert_redacted(name, "is a link or junction", "build", "--input", link,
+                                 "--out", self.tmp / f"out-{len(name)}")
+            self.assertFalse((self.tmp / f"out-{len(name)}").exists())
+
+    def test_a_link_in_the_dist_folder_with_a_secret_looking_name(self):
+        dist = self.built_dist()
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        for name in REFUSAL_SECRET_NAMES:
+            link = dist / name
+            make_dir_link(target, link)
+            for command in ("checksums", "verify"):
+                self.assert_redacted(name, "is not a plain file", command, "--dist", dist)
+            remove_link(link)
+        self.assertEqual(run_json("verify", "--dist", dist)[0], BR.EXIT_OK)
+
+    def test_a_duplicate_checksum_entry_with_a_secret_looking_name(self):
+        dist = self.built_dist()
+        sums = dist / BR.SUMS_NAME
+        good = sums.read_bytes()
+        for name in REFUSAL_SECRET_NAMES:
+            line = f"{hashlib.sha256(b'x').hexdigest()}  {name}\n"
+            lines = sorted(good.decode("ascii").splitlines(keepends=True) + [line, line])
+            sums.write_bytes("".join(lines).encode("ascii"))
+            self.assert_redacted(name, "is listed twice", "verify", "--dist", dist)
+            self.assert_redacted(name, "but missing", "verify", "--dist", dist)
+        sums.write_bytes(good)
+
+    def test_an_unexpected_dist_file_with_a_secret_looking_name(self):
+        dist = self.built_dist()
+        for name in REFUSAL_SECRET_NAMES:
+            stray = put(dist, name, b"not part of this release")
+            self.assert_redacted(name, "is in the dist folder but not in", "verify", "--dist", dist)
+            self.assertEqual(run_json("checksums", "--dist", dist)[0], BR.EXIT_OK)
+            self.assert_redacted(name, "is not a release file", "verify", "--dist", dist)
+            stray.write_bytes(b"changed after the checksums")
+            self.assert_redacted(name, "does not match its SHA-256", "verify", "--dist", dist)
+            stray.unlink()
+            self.assertEqual(run_json("checksums", "--dist", dist)[0], BR.EXIT_OK)
+        self.assertEqual(run_json("verify", "--dist", dist)[0], BR.EXIT_OK)
+
+    def test_a_payload_folder_outside_the_layout_with_a_secret_looking_name(self):
+        for index, name in enumerate((f"{TERM}-signing.pfx", f"id_rsa.{TERM}.key")):
+            payload = write_payload(self.tmp / f"p{index}")
+            put(payload, f"{name}/inner.txt", "x\n")
+            self.assert_redacted(name, "helen-suite.iss installs", "build", "--input", payload,
+                                 "--out", self.tmp / f"out{index}")
+
+    def test_shown_path_and_os_reason_redact_only_secret_looking_names(self):
+        plain = self.tmp / "dist" / "notes.txt"
+        self.assertEqual(BR.shown_path(plain), str(plain))
+        secret = self.tmp / f".env.{TERM}" / "file.txt"
+        self.assertNotIn(TERM, BR.shown_path(secret))
+        self.assertIn(BR.path_digest(str(secret).replace("\\", "/")), BR.shown_path(secret))
+        self.assertEqual(BR.os_reason(FileNotFoundError(2, "No such file", str(secret))), "No such file")
+        bare = OSError(f"cannot open {secret}")
+        bare.filename = str(secret)
+        self.assertNotIn(TERM, BR.os_reason(bare))
+        self.assertIn("path SHA-256", BR.os_reason(bare))
+        other = OSError(f"cannot open {plain}")
+        other.filename = str(plain)
+        self.assertEqual(BR.os_reason(other), str(other))
+
+
+# ---------------------------------------------------------------------------
 # Command line and exit codes (0 success, 2 refused, 1 usage or I/O error)
 # ---------------------------------------------------------------------------
 
