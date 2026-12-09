@@ -2221,6 +2221,84 @@ class SetupParityTests(unittest.TestCase):
         post = code[code.index("else if CurUninstallStep = usPostUninstall then"):]
         self.assertLess(post.index("UnmarkModuleFolders();"), post.index("RemoveDir(ExpandConstant('{app}\\modules'));"))
 
+    def iss_code(self) -> str:
+        text = ISS_FILE.read_text(encoding="utf-8-sig")
+        return text[text.index("[Code]"):]
+
+    def iss_body(self, code: str, start: str, end: str) -> str:
+        self.assertEqual(code.count(start), 1, start)
+        return code[code.index(start):code.index(end, code.index(start))]
+
+    def test_setup_refuses_a_launcher_folder_the_suite_does_not_own(self):
+        """Windows folder names ignore case: {app}\\launcher is the same folder as the Launcher
+        folder of a standalone install. PrepareToInstall refuses a link there, and a folder that
+        holds anything unless a Suite marker shows the suite owns it."""
+        code = self.iss_code()
+        self.assertEqual(re.search(r"SuiteOwnerMarker = '([^']+)';", code).group(1), ".helen-suite-owned")
+        self.assertEqual(re.search(r"\bOwnerMarker = '([^']+)';", code).group(1), MM.OWNER_MARKER)
+        prepare = self.iss_body(code, "function PrepareToInstall(var NeedsRestart: Boolean): String;",
+                                "function InitializeUninstall")
+        self.assertLess(prepare.index("if not ElevationAllowed(ExpandConstant('{app}'), 'setup') then"),
+                        prepare.index("Result := LauncherCollisionRefusal();"))
+        self.assertIn("else\n    Result := LauncherCollisionRefusal();", prepare)  # read_text gives \n line ends
+        # Pascal needs every function declared before its first use.
+        for helper in ("function IsReparsePoint(const Path: String): Boolean;",
+                       "function FolderHasEntries(const Dir: String): Boolean;",
+                       "function MarkerPresent(const Path: String): Boolean;",
+                       "function LauncherCollisionRefusal(): String;"):
+            self.assertLess(code.index(helper), code.index("function PrepareToInstall"), helper)
+        guard = self.iss_body(code, "function LauncherCollisionRefusal(): String;", "function PrepareToInstall")
+        self.assertIn("Launcher := App + '\\launcher';", guard)
+        self.assertIn("App := ExpandConstant('{app}');", guard)
+        steps = [guard.index("if IsReparsePoint(Launcher) then"), guard.index("if FileExists(Launcher) then"),
+                 guard.index("if not DirExists(Launcher) then"),
+                 guard.index("if MarkerPresent(App + '\\' + SuiteOwnerMarker) or "
+                             "MarkerPresent(Launcher + '\\' + OwnerMarker) then"),
+                 guard.index("if FolderHasEntries(Launcher) then")]
+        self.assertEqual(steps, sorted(steps))
+        # The link, the file and the foreign folder each give a non-empty refusal; the missing
+        # folder and the owned one exit with the empty result set first.
+        self.assertLess(guard.index("Result := '';"), steps[0])
+        refusals = re.findall(r"Result := 'Helen Suite cannot be installed into this folder:'", guard)
+        self.assertEqual(len(refusals), 3)
+        self.assertEqual(guard.count("Exit;"), 4)
+        foreign = guard[steps[4]:]
+        self.assertIn("did not create", foreign)
+        self.assertIn("Choose another install folder, or migrate or uninstall the standalone launcher first", foreign)
+        self.assertIn("never installs through a link", guard)
+        entries = self.iss_body(code, "function FolderHasEntries(const Dir: String): Boolean;", "function MarkerPresent")
+        for token in ("More := FindFirst(AddBackslash(Dir) + '*', Rec);", "(Rec.Name <> '.') and (Rec.Name <> '..')",
+                      "More := FindNext(Rec);", "finally\n    FindClose(Rec);"):
+            self.assertIn(token, entries)
+        marker = self.iss_body(code, "function MarkerPresent(const Path: String): Boolean;",
+                               "function LauncherCollisionRefusal")
+        self.assertIn("Result := FileExists(Path) and (not IsReparsePoint(Path));", marker)
+
+    def test_suite_marker_is_written_on_install_and_removed_on_uninstall(self):
+        code = self.iss_code()
+        write = self.iss_body(code, "procedure WriteSuiteMarker();", "procedure CurStepChanged")
+        self.assertIn("Marker := App + '\\' + SuiteOwnerMarker;", write)
+        self.assertLess(write.index("if IsReparsePoint(App) then"), write.index("SaveStringToFile(Marker,"))
+        self.assertIn("else if IsReparsePoint(Marker) or DirExists(Marker) then", write)
+        self.assertIn("else if not FileExists(Marker) then", write)
+        step = code[code.index("procedure CurStepChanged"):code.index("procedure DeleteOwnedFolder")]
+        install = step[step.index("if CurStep = ssInstall then"):step.index("else if (CurStep = ssPostInstall)")]
+        self.assertIn("WriteSuiteMarker();", install)
+        self.assertLess(install.index("WriteSuiteMarker();"), install.index("MarkNewModuleFolders();"))
+        remove = self.iss_body(code, "procedure RemoveSuiteMarker();", "procedure CurUninstallStepChanged")
+        self.assertIn("Marker := App + '\\' + SuiteOwnerMarker;", remove)
+        self.assertIn("if IsReparsePoint(App) then", remove)
+        self.assertIn("else if MarkerPresent(Marker) then", remove)
+        self.assertIn("if not DeleteFile(Marker) then", remove)
+        self.assertNotIn("DelTree", remove)
+        post = code[code.index("else if CurUninstallStep = usPostUninstall then"):]
+        self.assertLess(post.index("UnmarkModuleFolders();"), post.index("RemoveSuiteMarker();"))
+        self.assertLess(post.index("RemoveSuiteMarker();"), post.index("RemoveDir(ExpandConstant('{app}'));"))
+        # The per-folder .helen-owned tracking is unchanged: launcher is still an owned folder.
+        self.assertIn("1: Result := 'launcher';", code)
+        self.assertIn("FolderForeign[I] := DirExists(Dir) and (IsReparsePoint(Dir) or not FileExists(Dir + '\\' + "
+                      "OwnerMarker));", code)
+
     def test_pascal_brace_comments_never_hold_a_brace(self):
         # Pascal brace comments do not nest: a constant such as {app} written inside one ends the
         # comment early, and the rest of the comment is compiled as code.

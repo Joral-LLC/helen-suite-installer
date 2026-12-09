@@ -20,11 +20,18 @@
 ;
 ; Staged payload layout expected under StageDir (prepared and pinned by CI from manifest.json):
 ;   runtime\python\          embedded CPython with pinned wheels (python.exe)
-;   launcher\                Helen Launcher and Switchbox host, plus mcp_server.py for "helen"
+;   launcher\                Helen Launcher and Switchbox host, plus mcp_server.py (MCP server key "helen")
 ;   ui\                      pre-built UI assets (compiled in CI; no Node.js on user PCs)
 ;   operating-layer\         shared skills shelf, rules engine and seat sync utility
-;   mnemonic-vault\          MnemonicVault client, session hooks and mcp_server.py
-;   gut-layer\               GutLayer sidecar and mcp_server.py
+;   mnemonic-vault\          MnemonicVault client, session hooks and mcp_server.py (MCP server key "mnemonic")
+;   gut-layer\               GutLayer sidecar and mcp_server.py (MCP server key "gut")
+; The install folders keep their component names; the First-Run Wizard wires the short MCP server
+; keys helen, mnemonic and gut (first_run_wizard.py MCP_ENTRYPOINTS).
+;
+; Windows folder names ignore case, so {app}\launcher is the same folder as a Launcher folder that a
+; standalone Helen Launcher install left there. PrepareToInstall refuses to install over such a
+; folder unless it carries a Helen Suite ownership marker ({app}\.helen-suite-owned, written during
+; install and removed on uninstall, or the launcher folder's own .helen-owned marker).
 ;   modules\<module id>\     one folder per Wave 2 module in manifest.json wave2OptionalModules
 ;
 ; User data lives in {app}\State (vaults and settings). Uninstall keeps it unless the user
@@ -155,8 +162,9 @@ Filename: "{app}\runtime\python\python.exe"; Parameters: "-I -B ""{app}\wizard\m
 Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--pause-on-exit --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Description: "Run the Helen First-Run Setup Wizard now"; Flags: postinstall nowait skipifsilent; Components: core\first_run_wizard
 
 [UninstallRun]
-; Remove only this install's helen, mnemonic-vault and gut-layer MCP entries from the AI seat
-; configs (each file is backed up first). Other servers and settings are left untouched.
+; Remove only this install's helen, mnemonic and gut MCP entries (and its own entries under the
+; alpha keys mnemonic-vault and gut-layer) from the AI seat configs, Claude Code project maps
+; included (each file is backed up first). Other servers and settings are left untouched.
 ; Both run, and finish, before any file is removed.
 Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--unwire --non-interactive --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "HelenUnwireSeats"
 ; Remove every optional module module_manager.py tracks (bundled or added later) and its own work
@@ -185,6 +193,7 @@ Type: dirifempty; Name: "{app}"
 const
   PurgeSwitch = '/PURGEUSERDATA';
   OwnerMarker = '.helen-owned';
+  SuiteOwnerMarker = '.helen-suite-owned';
   OwnedFolderCount = 9;
   ModuleCount = 5;
   ReparsePointAttribute = $00000400;
@@ -371,12 +380,106 @@ begin
     #13#10#13#10 + 'Run it from that user''s own Windows session, without "Run as administrator".';
 end;
 
-{ Install and repair: the install folder is known here, after the folder page, also when silent. }
+{ True for a symbolic link, junction or other reparse point. Helen never deletes or installs through one. }
+function IsReparsePoint(const Path: String): Boolean;
+var
+  Rec: TFindRec;
+begin
+  Result := False;
+  if FindFirst(Path, Rec) then
+  begin
+    Result := (Rec.Attributes and ReparsePointAttribute) <> 0;
+    FindClose(Rec);
+  end;
+end;
+
+{ True when Dir holds at least one file or folder of any kind (hidden and system ones included),
+  not counting the . and .. entries. }
+function FolderHasEntries(const Dir: String): Boolean;
+var
+  Rec: TFindRec;
+  More: Boolean;
+begin
+  Result := False;
+  More := FindFirst(AddBackslash(Dir) + '*', Rec);
+  if not More then
+    Exit;
+  try
+    while More and (not Result) do
+    begin
+      if (Rec.Name <> '.') and (Rec.Name <> '..') then
+        Result := True
+      else
+        More := FindNext(Rec);
+    end;
+  finally
+    FindClose(Rec);
+  end;
+end;
+
+{ True for a marker file that is a real file: not a folder, link or junction. }
+function MarkerPresent(const Path: String): Boolean;
+begin
+  Result := FileExists(Path) and (not IsReparsePoint(Path));
+end;
+
+{ The launcher folder under the install folder is the same folder as a Launcher folder another
+  install left there, because Windows folder names ignore case. Setup copies into it only when it
+  is missing or empty, or when a Helen Suite marker shows this suite owns it: the install folder's
+  SuiteOwnerMarker (a repair or upgrade) or the launcher folder's own OwnerMarker. A link or
+  junction there is always refused. Returns '' to go ahead, or the refusal shown to the user. }
+function LauncherCollisionRefusal(): String;
+var
+  App, Launcher: String;
+begin
+  Result := '';
+  App := ExpandConstant('{app}');
+  Launcher := App + '\launcher';
+  if IsReparsePoint(Launcher) then
+  begin
+    Log('Refused: ' + Launcher + ' is a symbolic link, junction or other reparse point.');
+    Result := 'Helen Suite cannot be installed into this folder:' + #13#10 + App + #13#10#13#10 +
+      'Its launcher folder is a symbolic link, junction or other reparse point:' + #13#10 + Launcher + #13#10#13#10 +
+      'Helen Suite never installs through a link. Choose another folder, or replace the link with a real ' +
+      'folder, then run Setup again.';
+    Exit;
+  end;
+  if FileExists(Launcher) then
+  begin
+    Log('Refused: ' + Launcher + ' is a file, not a folder.');
+    Result := 'Helen Suite cannot be installed into this folder:' + #13#10 + App + #13#10#13#10 +
+      'It holds a file named launcher where Helen Suite needs its launcher folder:' + #13#10 + Launcher +
+      #13#10#13#10 + 'Choose another folder, or move that file away, then run Setup again.';
+    Exit;
+  end;
+  if not DirExists(Launcher) then
+    Exit;
+  if MarkerPresent(App + '\' + SuiteOwnerMarker) or MarkerPresent(Launcher + '\' + OwnerMarker) then
+  begin
+    Log('Repair or upgrade: ' + Launcher + ' belongs to Helen Suite.');
+    Exit;
+  end;
+  if FolderHasEntries(Launcher) then
+  begin
+    Log('Refused: ' + Launcher + ' holds files that Helen Suite did not install.');
+    Result := 'Helen Suite cannot be installed into this folder:' + #13#10 + App + #13#10#13#10 +
+      'It already holds a launcher folder that Helen Suite did not create, for example from a standalone ' +
+      'Helen Launcher install:' + #13#10 + Launcher + #13#10#13#10 +
+      'Windows folder names ignore case, so Setup would overwrite that launcher. Helen Suite never overwrites ' +
+      'an existing non-Suite launcher folder.' + #13#10#13#10 +
+      'Choose another install folder, or migrate or uninstall the standalone launcher first, then run Setup again.';
+  end;
+end;
+
+{ Install and repair: the install folder is known here, after the folder page, also when silent.
+  The elevation check runs first; then the launcher folder check. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not ElevationAllowed(ExpandConstant('{app}'), 'setup') then
-    Result := ElevationRefusal(ExpandConstant('{app}'), 'setup');
+    Result := ElevationRefusal(ExpandConstant('{app}'), 'setup')
+  else
+    Result := LauncherCollisionRefusal();
 end;
 
 function InitializeUninstall(): Boolean;
@@ -401,19 +504,6 @@ begin
       Result := True;
       Exit;
     end;
-end;
-
-{ True for a symbolic link, junction or other reparse point. Helen never deletes through one. }
-function IsReparsePoint(const Path: String): Boolean;
-var
-  Rec: TFindRec;
-begin
-  Result := False;
-  if FindFirst(Path, Rec) then
-  begin
-    Result := (Rec.Attributes and ReparsePointAttribute) <> 0;
-    FindClose(Rec);
-  end;
 end;
 
 { Before any file is copied: a ticked module whose folder does not exist yet is created here with
@@ -446,6 +536,32 @@ begin
     end;
 end;
 
+{ Marks the install folder as a Helen Suite install once PrepareToInstall has passed, so a later
+  repair or upgrade passes the launcher folder check. Never written through a link or junction,
+  and an existing marker is left as it is. }
+procedure WriteSuiteMarker();
+var
+  App, Marker: String;
+begin
+  App := ExpandConstant('{app}');
+  Marker := App + '\' + SuiteOwnerMarker;
+  if (not DirExists(App)) and (not ForceDirectories(App)) then
+  begin
+    Log('Could not create ' + App);
+    Exit;
+  end;
+  if IsReparsePoint(App) then
+    Log('Left ' + App + ' unmarked: it is a link or junction')
+  else if IsReparsePoint(Marker) or DirExists(Marker) then
+    Log('Left ' + Marker + ': it is a link, junction or folder')
+  else if not FileExists(Marker) then
+  begin
+    if not SaveStringToFile(Marker,
+      'Installed by Helen Suite Setup. Uninstalling Helen Suite deletes this file.' + #13#10, False) then
+      Log('Could not mark ' + App);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   I: Integer;
@@ -453,6 +569,7 @@ var
 begin
   if CurStep = ssInstall then
   begin
+    WriteSuiteMarker();
     { A folder that is already there without the marker belongs to someone else: never mark it. }
     SetArrayLength(FolderForeign, OwnedFolderCount);
     for I := 0 to OwnedFolderCount - 1 do
@@ -515,6 +632,23 @@ begin
     Log('Left ' + Dir + ': it was not created by this setup and is not empty');
 end;
 
+{ Deletes the install folder's SuiteOwnerMarker after uninstall, so a later setup into this folder
+  is checked like a new one. The launcher folder's own OwnerMarker is handled by DeleteOwnedFolder. }
+procedure RemoveSuiteMarker();
+var
+  App, Marker: String;
+begin
+  App := ExpandConstant('{app}');
+  Marker := App + '\' + SuiteOwnerMarker;
+  if IsReparsePoint(App) then
+    Log('Left ' + Marker + ': ' + App + ' is a link or junction')
+  else if MarkerPresent(Marker) then
+  begin
+    if not DeleteFile(Marker) then
+      Log('Could not remove ' + Marker);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   I: Integer;
@@ -544,6 +678,7 @@ begin
       else if not DelTree(StateDir, True, True, True) then
         Log('Could not delete ' + StateDir);
     end;
+    RemoveSuiteMarker();
     RemoveDir(ExpandConstant('{app}'));
   end;
 end;

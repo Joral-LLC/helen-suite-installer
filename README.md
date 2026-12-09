@@ -27,9 +27,38 @@ This project is alpha software, and no release has been published yet.
    optional NVIDIA `gpu` profile. See `server/README.md`.
 
 After install, the First-Run Wizard sets up Local-Only or Server mode, can load an Org Pack, and
-adds the `helen`, `mnemonic-vault` and `gut-layer` MCP entries to the Claude Code, Codex and
-Gemini CLI configs it finds. It never bundles or downloads those CLIs and never stores API keys
-or tokens; users install them from the vendors and sign in to their own accounts.
+adds the `helen`, `mnemonic` and `gut` MCP server entries to the Claude Code, Codex and Gemini
+CLI configs it finds. It never bundles or downloads those CLIs and never stores API keys or
+tokens; users install them from the vendors and sign in to their own accounts.
+
+The MCP server keys are short, but the install folders keep their component names:
+
+| MCP server key | Install folder | Entry point |
+|---|---|---|
+| `helen` | `launcher\` | `launcher\mcp_server.py` |
+| `mnemonic` | `mnemonic-vault\` | `mnemonic-vault\mcp_server.py` |
+| `gut` | `gut-layer\` | `gut-layer\mcp_server.py` |
+
+Alpha builds wired the keys `mnemonic-vault` and `gut-layer`. The wizard folds an entry under an
+old key into its new key, and `--unwire` removes it, but only when the entry is this install's
+own: it carries `HELEN_WIRED_BY`, and its program, script and `HELEN_HOME` all point into this
+install folder. An entry under an old key that another tool wrote is never touched.
+
+### AI seat options
+
+- `--claude-config-dir DIR` can be repeated to wire, or unwire, several Claude Code config
+  folders. Each folder must exist on a local disk, and no folder on the way to it may be a link
+  or junction. Without the option the wizard uses `CLAUDE_CONFIG_DIR`, or your home folder.
+  Setup records each seat config in `State\helen-config.json`, and `--unwire` (which the
+  uninstaller runs without this option) also cleans every Claude Code folder recorded there.
+- Setup writes Claude Code entries only to the top-level `mcpServers` map. It never adds entries
+  to a project's `projects.<path>.mcpServers` map. When a project map defines its own `helen`,
+  `mnemonic` or `gut` entry, the wizard leaves it and warns you, because Claude Code uses that
+  entry in that project. `--unwire` removes this install's own entries from the top-level map
+  and from every project map.
+- `--replace-existing` takes over a `helen`, `mnemonic` or `gut` entry only when another Helen
+  install wrote it. An entry Helen did not write is never overwritten blindly, not even with this
+  option. To retire or replace one, use an MCP lifecycle rule (see the Org Packs section).
 
 ## Repository layout
 
@@ -133,6 +162,66 @@ The `orgPack` block of `manifest.json` is the release policy for packs:
 Limits: 64 MiB per pack, 256 MiB unpacked and 5,000 zip entries. The wizard refuses a download
 that is redirected away from `https://` or to another host, a local pack on a network share, and
 zip entries that would land outside the target folder or fail their CRC check.
+
+### MCP lifecycle rules (`mcp-lifecycle.json`)
+
+A `.zip` Org Pack can carry `mcp-lifecycle.json` at its root to retire or replace named legacy MCP
+entries in the AI seat configs. The pack's SHA-256 covers this file. Without a pack, pass a local
+file with `--lifecycle-rules FILE`. That file gets the same checks as a local pack: no network
+share, no link or junction on the way, at most 1 MiB. A run may use only one of the two sources.
+
+```json
+{
+  "schema": "helen.mcp-lifecycle/1",
+  "protectedNames": ["example-cad-bridge"],
+  "protectedPathFragments": ["dev-sandbox-runtime/"],
+  "rules": [
+    {
+      "id": "retire-legacy-relay",
+      "action": "retire",
+      "serverName": "legacy-relay",
+      "scopes": ["claude-top", "claude-project", "codex", "gemini"],
+      "match": { "argsContains": "legacy-relay/server.js" },
+      "requiredSuccessor": "helen",
+      "reason": "Helen now serves what legacy-relay did"
+    }
+  ]
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `protectedNames` | Server keys, compared without regard to case. A protected entry is never modified, replaced or retired, and `--replace-existing` cannot take it over. |
+| `protectedPathFragments` | Text compared with forward slashes and without regard to case against the entry's `cwd`, `command`, every `args` item, and `cwd` joined with each relative `command` or argument. A matching entry is protected. |
+| `rules[].id` | Unique, non-empty. |
+| `rules[].action` | `retire` removes the matched entry. `replace` removes it so the wizard writes its own entry under that key, so its `serverName` must be `helen`, `mnemonic` or `gut`. In the `claude-project` scope, `replace` removes the project entry that hides Helen's top-level entry. |
+| `rules[].serverName` | The exact server key, compared without regard to case. |
+| `rules[].scopes` | Optional subset of `claude-top`, `claude-project`, `codex` and `gemini`. The default is all four. |
+| `rules[].match` | Required, with at least one of `commandContains`, `argsContains`, `urlEquals`, `urlPrefixes` (a list) or `envContains` (an object of variable names and text). Every matcher named must hold. A rule never matches by server key alone. |
+| `rules[].requiredSuccessor` | Optional server key. The rule runs only when that server stays in the same seat, or this run wires it. Otherwise the entry is reported as `skipped_missing_successor` and left alone. |
+| `rules[].reason` | Required, non-empty text shown in the report. |
+
+Any unknown key, empty value or unsupported matcher refuses the whole file. The wizard never
+applies a rule to an entry it wrote for this install.
+
+The rules are a preview by default. The report's `lifecycle` section lists every match as
+`planned`, `protected` or `skipped_missing_successor`, with `applied: false`, and no entry
+changes. Add `--apply-lifecycle` to apply them. The wizard then writes a quarantine file to
+`<install root>\State\lifecycle-quarantine\<UTC time>-<token>.json`, in the same transaction as
+the seat configs. That file records each removed entry's exact payload, seat config, scope, rule
+id and backup file, plus the SHA-256 of each config as written. Only the current user can read
+it, and the report never shows entry payloads.
+
+To undo an applied run, pass that file to `--restore-lifecycle`. Add `--dry-run` to check first:
+
+```sh
+python -I -B first_run_wizard.py --restore-lifecycle "<install root>\State\lifecycle-quarantine\<file>.json" --json
+```
+
+The restore checks every seat config before it writes any of them. It skips a config that has
+changed since the run (`skipped_modified`), one larger than 4 MiB (`skipped_oversized`), and one
+whose backup is missing or changed. It restores the others in one transaction, backs each one up
+first and keeps its access rules. It exits 2 when it skipped any file.
 
 ## License
 

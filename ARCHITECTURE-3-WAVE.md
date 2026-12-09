@@ -31,8 +31,23 @@ release job checks before opening it.
 - Org Pack: loaded from an `https://` URL or a local file and checked against its SHA-256 before
   it is parsed (format in `README.md`).
 - AI seats: detects the Claude Code, Codex and Gemini CLIs, prints the vendors' official install
-  steps for missing ones, and merges the `helen`, `mnemonic-vault` and `gut-layer` MCP entries
-  into each selected seat config. The uninstaller runs the wizard with `--unwire` to remove them.
+  steps for missing ones, and merges the `helen`, `mnemonic` and `gut` MCP server entries into
+  each selected seat config. Claude Code entries go only into the top-level `mcpServers` map, of
+  one or more config folders (`--claude-config-dir`). The uninstaller runs the wizard with
+  `--unwire` to remove them, from Claude Code project maps too.
+- Names: the MCP server keys are `helen`, `mnemonic` and `gut`. The install folders stay
+  `launcher\`, `mnemonic-vault\` and `gut-layer\`. This install's own entries under the alpha
+  keys `mnemonic-vault` and `gut-layer` are folded into the new keys. An entry another tool wrote
+  under any of these keys is never overwritten, and `--replace-existing` takes over only an entry
+  another Helen install wrote.
+- MCP lifecycle: an Org Pack `mcp-lifecycle.json` (`helen.mcp-lifecycle/1`) can retire or
+  replace named legacy entries that match a concrete signature. The rules are a preview unless
+  `--apply-lifecycle` is given. An applied run keeps every removed entry in a quarantine file,
+  and `--restore-lifecycle` undoes it (format in `README.md`).
+- Launcher folder guard: Windows folder names ignore case, so `{app}\launcher` is also the
+  `Launcher` folder of a standalone launcher install. Setup refuses to install over a link there,
+  or over a non-empty folder without a Helen Suite marker (`{app}\.helen-suite-owned` or
+  `launcher\.helen-owned`).
 
 ## Wave 2: Optional modules
 

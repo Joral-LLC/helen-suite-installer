@@ -7,6 +7,7 @@ Standard library only. Runs under the embedded runtime in isolated mode:
     python -I -B first_run_wizard.py --non-interactive --mode local-only --providers claude,gemini
     python -I -B first_run_wizard.py --non-interactive --mode server --server-url https://helen.example.com
     python -I -B first_run_wizard.py --unwire --non-interactive    remove this install's MCP entries
+    python -I -B first_run_wizard.py --restore-lifecycle <quarantine .json> [--dry-run]
 
 Steps:
   1. Choose the install root (default %LOCALAPPDATA%\Helen) and initialise <root>\State with
@@ -22,11 +23,22 @@ Steps:
      refused before it is opened. Zip entries that would land outside the target folder, and
      entries that fail their CRC check, are refused.
   3. Detect the Claude Code, Codex and Gemini CLIs, print the vendors' official install steps for
-     missing ones, and merge the helen, mnemonic-vault and gut-layer MCP server entries into each
-     selected seat config. Other servers and settings are kept exactly as they were, numbers
+     missing ones, and merge the helen, mnemonic and gut MCP server entries into each selected
+     seat config (the install folders stay launcher, mnemonic-vault and gut-layer). Claude Code
+     entries go into the top-level mcpServers map only, of the default config or of every
+     --claude-config-dir given. Other servers and settings are kept exactly as they were, numbers
      included (a JSON number is written back with its original digits). An entry counts as this
      install's own only when it carries the HELEN_WIRED_BY marker and its program, script and
-     HELEN_HOME paths match this install root exactly.
+     HELEN_HOME paths match this install root exactly. An own entry under an alpha key
+     (mnemonic-vault, gut-layer) is folded into its new key; a foreign entry under any of these
+     keys is never overwritten, not even with --replace-existing, which takes over only an entry
+     another Helen install wrote.
+  4. Optionally evaluate an Org Pack mcp-lifecycle.json (schema helen.mcp-lifecycle/1, or a file
+     given with --lifecycle-rules) that retires or replaces named legacy MCP entries matched by
+     their command, arguments, URL or environment. Without --apply-lifecycle the rules are only
+     previewed. With it, every entry removed is recorded with its exact payload in a quarantine
+     file under <root>\State\lifecycle-quarantine, written in the same transaction as the seat
+     configs, and --restore-lifecycle puts the backed-up seat configs back.
 
 The wizard never bundles, downloads or runs vendor CLIs and never reads or stores API keys,
 OAuth tokens or passwords; users sign in to their own vendor accounts. Every write is planned
@@ -42,7 +54,9 @@ the run at once.
 
 Exit codes (the same convention as module_manager.py and the tools/ checkers):
   0  success
-  2  refused: an input, digest, safety check or the user said no; nothing was changed
+  2  refused: an input, digest, safety check or the user said no; nothing was changed (for
+     --restore-lifecycle: at least one file was skipped by its checks; every file that passed
+     them was restored, and the report names the status of each one)
   1  usage or I/O error: bad command line or install folder, or a file could not be read or
      written (every change from the run was rolled back)
 """
@@ -59,7 +73,9 @@ import io
 import ipaddress
 import json
 import math
+import ntpath
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -108,14 +124,35 @@ MAX_LINK_HOPS = 8
 DOWNLOAD_TIMEOUT_SECONDS = 60
 ORG_PACK_MANIFEST = "org-pack.json"
 
-# MCP servers this wizard owns, and the entry point each Wave 1 component stages under the
-# install root (layout contract shared with helen-suite.iss).
-HELEN_SERVER_NAMES = ("helen", "mnemonic-vault", "gut-layer")
+# MCP server keys this wizard owns, and the entry point each Wave 1 component stages under the
+# install root (layout contract shared with helen-suite.iss). The server keys are short; the
+# install folders keep their component names.
+HELEN_SERVER_NAMES = ("helen", "mnemonic", "gut")
 MCP_ENTRYPOINTS = {
     "helen": ("launcher", "mcp_server.py"),
-    "mnemonic-vault": ("mnemonic-vault", "mcp_server.py"),
-    "gut-layer": ("gut-layer", "mcp_server.py"),
+    "mnemonic": ("mnemonic-vault", "mcp_server.py"),
+    "gut": ("gut-layer", "mcp_server.py"),
 }
+# Server keys the alpha builds wired, and the key each one became. An entry under an old key is
+# folded into the new key (setup) or removed (--unwire) only when it is this install's own.
+LEGACY_SERVER_NAMES = {"mnemonic-vault": "mnemonic", "gut-layer": "gut"}
+ALL_HELEN_KEYS = (*HELEN_SERVER_NAMES, *LEGACY_SERVER_NAMES)
+
+# Org Pack MCP lifecycle rules (mcp-lifecycle.json) and the quarantine file an applied run writes.
+LIFECYCLE_SCHEMA = "helen.mcp-lifecycle/1"
+LIFECYCLE_FILENAME = "mcp-lifecycle.json"
+LIFECYCLE_SCOPES = ("claude-top", "claude-project", "codex", "gemini")
+LIFECYCLE_ACTIONS = ("retire", "replace")
+LIFECYCLE_MATCHERS = ("commandContains", "argsContains", "urlEquals", "urlPrefixes", "envContains")
+LIFECYCLE_RULE_KEYS = frozenset({"id", "action", "serverName", "scopes", "match", "requiredSuccessor", "reason"})
+LIFECYCLE_TOP_KEYS = frozenset({"schema", "protectedNames", "protectedPathFragments", "rules"})
+MAX_LIFECYCLE_BYTES = 1024 * 1024
+MAX_LIFECYCLE_RULES = 500
+MAX_LIFECYCLE_TEXT = 4096
+QUARANTINE_SCHEMA = "helen.mcp-lifecycle-quarantine/1"
+QUARANTINE_DIRNAME = "lifecycle-quarantine"
+MAX_RESTORE_BYTES = 4 * 1024 * 1024  # a quarantine file, a seat config or its backup
+SEAT_CONFIG_NAMES = frozenset({".claude.json", "config.toml", "settings.json"})
 # Written into the env of every MCP entry this wizard creates. Together with exact path matches it
 # marks the entry as this install's own (see owned_by_install).
 OWNER_ENV_KEY = "HELEN_WIRED_BY"
@@ -178,6 +215,10 @@ class CancelledError(RefusedError):
 
 class UnsafePathError(RefusedError):
     code = "unsafe-path"
+
+
+class LifecycleError(RefusedError):
+    code = "lifecycle"
 
 
 # ---------------------------------------------------------------------------
@@ -286,6 +327,55 @@ def seat_config_path(provider_id: str, env: Mapping[str, str]) -> Path:
     if provider_id == "gemini":
         return home / ".gemini" / "settings.json"
     raise UsageError(f"unknown provider: {provider_id}")
+
+
+def validate_claude_config_dir(raw: str) -> Path:
+    """One --claude-config-dir value: an absolute folder on a local disk that exists, with no
+    symbolic link, junction or other reparse point on the way down to it (a link could point the
+    wizard at another account's seat config)."""
+    text = (raw or "").strip()
+    if not text or "\x00" in text:
+        raise UsageError("--claude-config-dir is empty or invalid")
+    if _is_remote_text(text):
+        raise UsageError(f"--claude-config-dir must be a folder on a local disk, not a network share: {text}")
+    path = Path(text)
+    if not path.is_absolute():
+        raise UsageError(f"--claude-config-dir must be an absolute path: {text}")
+    if any(part == ".." for part in path.parts):
+        raise UsageError(f"--claude-config-dir must not contain '..': {text}")
+    path = Path(os.path.normpath(str(path)))
+    if _drive_is_remote(str(path)):
+        raise UsageError(f"--claude-config-dir is on a mapped network drive: {path}")
+    probe = Path(path.anchor)
+    for part in path.parts[1:]:
+        probe = probe / part
+        if _is_link(probe):
+            raise UnsafePathError(f"--claude-config-dir {path} goes through the link or junction {probe}; refused. "
+                                  "Pass the real folder instead. Nothing was changed")
+    if not path.is_dir():
+        raise UsageError(f"--claude-config-dir is not an existing folder: {path}")
+    if _is_link(path / ".claude.json"):
+        raise UnsafePathError(f"{path / '.claude.json'} is a symbolic link; Helen never writes through one. Nothing "
+                              "was changed")
+    return path
+
+
+def seat_config_paths(provider_id: str, env: Mapping[str, str],
+                      claude_config_dirs: Sequence[str] | None = None) -> list[Path]:
+    """Every seat config to handle for one provider. Claude Code takes the --claude-config-dir
+    folders when any are given (each folder once, compared without regard to case on Windows);
+    otherwise, like every other provider, the one config its environment points to."""
+    if provider_id != "claude" or not claude_config_dirs:
+        return [seat_config_path(provider_id, env)]
+    paths: list[Path] = []
+    seen: set[str] = set()
+    for raw in claude_config_dirs:
+        folder = validate_claude_config_dir(raw)
+        key = os.path.normcase(str(folder))
+        if key not in seen:
+            seen.add(key)
+            paths.append(folder / ".claude.json")
+    return paths
 
 
 def _within(child: str, root: str) -> bool:
@@ -550,6 +640,7 @@ class OrgPack:
     data: bytes
     manifest: dict[str, Any] | None
     members: list[tuple[zipfile.ZipInfo, str]] = field(default_factory=list)
+    lifecycle: bytes | None = None  # raw mcp-lifecycle.json at the root of a zip pack
 
     @property
     def file_count(self) -> int:
@@ -658,25 +749,27 @@ def _read_link(path: Path) -> str:
     return os.readlink(path)
 
 
-def check_local_pack_path(text: str, hops: int = 0) -> Path:
+def check_local_pack_path(text: str, hops: int = 0, label: str = "Org Pack",
+                          error: type[WizardError] = OrgPackError) -> Path:
     """Refuse a local pack path that reaches a network share, before anything there is opened.
 
     The raw text must not be a UNC or device path, its drive must not be a mapped network drive,
     and every folder on the way is examined without following links: a link or junction is read
-    (os.readlink, which contacts no server) and its target is checked the same way."""
+    (os.readlink, which contacts no server) and its target is checked the same way. The same
+    check guards --lifecycle-rules and --restore-lifecycle files (label and error say which)."""
     if hops > MAX_LINK_HOPS:
-        raise OrgPackError("Org Pack file path goes through too many links; refused")
+        raise error(f"{label} file path goes through too many links; refused")
     # abspath only joins text with the current folder (no file system access). A relative path
     # typed while the current folder is a network share becomes a UNC path here, so the check
     # below sees the canonical path before anything on the way is opened.
     absolute = os.path.abspath(text)
     if _is_remote_text(text) or _is_remote_text(absolute):
-        raise OrgPackError("Org Pack file must be on a local disk; network (UNC) and device paths are refused, "
-                           "including a relative path while the current folder is on a network share. "
-                           "Copy the pack to a local folder first")
+        raise error(f"{label} file must be on a local disk; network (UNC) and device paths are refused, "
+                    "including a relative path while the current folder is on a network share. "
+                    "Copy the file to a local folder first")
     path = Path(absolute)
     if _drive_is_remote(str(path)):
-        raise OrgPackError(f"Org Pack file {path} is on a mapped network drive; copy it to a local folder first")
+        raise error(f"{label} file {path} is on a mapped network drive; copy it to a local folder first")
     probe = Path(path.anchor)
     parts = path.parts[1:]
     for index, part in enumerate(parts):
@@ -686,15 +779,15 @@ def check_local_pack_path(text: str, hops: int = 0) -> Path:
         except FileNotFoundError:
             return path
         except OSError as exc:
-            raise IOFailure(f"cannot read Org Pack path {probe}: {exc.strerror or exc}") from exc
+            raise IOFailure(f"cannot read {label} path {probe}: {exc.strerror or exc}") from exc
         if _is_link_path(probe):
             try:
                 target = _read_link(probe)
             except OSError as exc:
-                raise OrgPackError(f"Org Pack path {probe} is a link Helen cannot read; refused") from exc
+                raise error(f"{label} path {probe} is a link Helen cannot read; refused") from exc
             if not _is_remote_text(target) and not os.path.isabs(target):
                 target = os.path.join(str(probe.parent), target)
-            check_local_pack_path(os.path.join(target, *parts[index + 1:]), hops + 1)
+            check_local_pack_path(os.path.join(target, *parts[index + 1:]), hops + 1, label, error)
             return path
     return path
 
@@ -764,7 +857,8 @@ def safe_member_name(name: str) -> str:
     return "/".join(parts)
 
 
-def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]], dict[str, Any] | None]:
+def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]], dict[str, Any] | None,
+                                               bytes | None]:
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except (zipfile.BadZipFile, ValueError) as exc:
@@ -801,6 +895,7 @@ def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]]
         if files & parents:
             raise OrgPackError("Org Pack zip uses one name for both a file and a folder; refused")
         manifest = None
+        lifecycle = None
         for info, rel in members:
             if info.is_dir():
                 continue
@@ -809,7 +904,9 @@ def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]]
             raw = _read_member(archive, info)
             if rel.casefold() == ORG_PACK_MANIFEST:
                 manifest = parse_json_object(raw, "Org Pack " + ORG_PACK_MANIFEST, OrgPackError)
-    return members, manifest
+            elif rel.casefold() == LIFECYCLE_FILENAME:
+                lifecycle = raw
+    return members, manifest, lifecycle
 
 
 _ZIP_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError, RuntimeError,
@@ -848,8 +945,8 @@ def load_org_pack(source: str, expected_sha256: str | None, opener: Any = None) 
     if payload == "json":
         manifest = parse_json_object(data, "Org Pack JSON", OrgPackError)
         return OrgPack(expected, "json", origin, data, manifest)
-    members, manifest = inspect_org_pack_zip(data)
-    return OrgPack(expected, "zip", origin, data, manifest, members)
+    members, manifest, lifecycle = inspect_org_pack_zip(data)
+    return OrgPack(expected, "zip", origin, data, manifest, members, lifecycle)
 
 
 def org_pack_dir(state_dir: Path, pack: OrgPack) -> Path:
@@ -1462,8 +1559,10 @@ def owned_by_install(entry: Any, install_root: Path, name: str) -> bool:
     """True only for an entry this wizard wrote for this install root: it carries the
     HELEN_WIRED_BY marker, HELEN_HOME is this root, the command is this root's bundled Python and
     the arguments name this root's entry script for the server. A path match alone is not
-    enough; another tool may launch something from the same folder."""
-    if not isinstance(entry, dict) or name not in MCP_ENTRYPOINTS:
+    enough; another tool may launch something from the same folder. An alpha key (mnemonic-vault,
+    gut-layer) is checked against the entry script of the key it became."""
+    canonical = LEGACY_SERVER_NAMES.get(name, name)
+    if not isinstance(entry, dict) or canonical not in MCP_ENTRYPOINTS:
         return False
     env = entry.get("env")
     if not isinstance(env, dict) or env.get(OWNER_ENV_KEY) != OWNER_ENV_VALUE:
@@ -1472,10 +1571,333 @@ def owned_by_install(entry: Any, install_root: Path, name: str) -> bool:
         return False
     if not _same_path(entry.get("command"), runtime_python(install_root)):
         return False
-    folder, script = MCP_ENTRYPOINTS[name]
+    folder, script = MCP_ENTRYPOINTS[canonical]
     args = entry.get("args")
     return isinstance(args, list) and any(_same_path(arg, install_root / folder / script) for arg in args)
 
+
+def helen_wired(entry: Any) -> bool:
+    """True for an entry some Helen install wrote (it carries the HELEN_WIRED_BY marker), whatever
+    its install root. Only such an entry may be taken over with --replace-existing."""
+    if not isinstance(entry, dict):
+        return False
+    env = entry.get("env")
+    return isinstance(env, dict) and env.get(OWNER_ENV_KEY) == OWNER_ENV_VALUE
+
+
+def _owned_keys(servers: Mapping[str, Any], install_root: Path) -> list[str]:
+    """Keys of a server map that hold this install's own entries, alpha keys included."""
+    return [name for name in servers if name in ALL_HELEN_KEYS and owned_by_install(servers[name], install_root, name)]
+
+
+# --- Org Pack MCP lifecycle rules (mcp-lifecycle.json, schema helen.mcp-lifecycle/1) ------------
+
+@dataclass(frozen=True)
+class LifecycleRule:
+    id: str
+    action: str  # "retire" or "replace"
+    server_name: str  # matched against server keys without regard to case
+    scopes: tuple[str, ...]
+    match: Mapping[str, Any]
+    successor: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class LifecycleRules:
+    source: str  # "org-pack" or "file"
+    location: str
+    sha256: str
+    protected_names: frozenset[str]  # case-folded
+    protected_fragments: tuple[str, ...]  # forward slashes, case-folded
+    rules: tuple[LifecycleRule, ...]
+
+    def protection(self, name: str, entry: Any) -> str | None:
+        """Why an entry must never be modified, replaced or retired, or None."""
+        if name.casefold() in self.protected_names:
+            return f"its server name '{name}' is listed in protectedNames"
+        if self.protected_fragments:
+            tokens = _entry_path_tokens(entry)
+            for fragment in self.protected_fragments:
+                if any(fragment in token for token in tokens):
+                    return f"one of its paths contains the protectedPathFragments value '{fragment}'"
+        return None
+
+
+def _slashed(text: str) -> str:
+    return text.replace("\\", "/").casefold()
+
+
+def _is_absolute_token(text: str) -> bool:
+    return ntpath.isabs(text) or posixpath.isabs(text) or bool(ntpath.splitdrive(text)[0])
+
+
+def _entry_path_tokens(entry: Any) -> list[str]:
+    """Every path-like string of an entry, slash-normalised and case-folded: cwd, command, each
+    argument, the URL, and cwd joined with each relative command or argument (a relative launch
+    path only says where it points once it is read against cwd)."""
+    if not isinstance(entry, dict):
+        return []
+    cwd = entry.get("cwd") if isinstance(entry.get("cwd"), str) else None
+    launch = [entry["command"]] if isinstance(entry.get("command"), str) else []
+    args = entry.get("args")
+    if isinstance(args, list):
+        launch.extend(arg for arg in args if isinstance(arg, str))
+    raw = list(launch)
+    raw.extend(_entry_urls(entry))
+    if cwd:
+        raw.append(cwd)
+        raw.extend(cwd.rstrip("/\\") + "/" + token for token in launch if token and not _is_absolute_token(token))
+    tokens: list[str] = []
+    for item in raw:
+        text = _slashed(item)
+        tokens.append(text)
+        if text:
+            normal = posixpath.normpath(text)
+            if normal != text:
+                tokens.append(normal)
+    return tokens
+
+
+def _entry_urls(entry: dict) -> list[str]:
+    return [entry[key] for key in ("url", "httpUrl") if isinstance(entry.get(key), str)]
+
+
+def rule_matches(rule: LifecycleRule, entry: Any) -> bool:
+    """Every matcher the rule names must hold. Paths compare slash-normalised and case-folded."""
+    if not isinstance(entry, dict):
+        return False
+    match = rule.match
+    if "commandContains" in match:
+        command = entry.get("command")
+        if not isinstance(command, str) or _slashed(match["commandContains"]) not in _slashed(command):
+            return False
+    if "argsContains" in match:
+        needle = _slashed(match["argsContains"])
+        args = entry.get("args")
+        if not isinstance(args, list) or not any(isinstance(a, str) and needle in _slashed(a) for a in args):
+            return False
+    urls = _entry_urls(entry)
+    if "urlEquals" in match and match["urlEquals"] not in urls:
+        return False
+    if "urlPrefixes" in match and not any(url.startswith(prefix) for url in urls for prefix in match["urlPrefixes"]):
+        return False
+    if "envContains" in match:
+        env = entry.get("env")
+        if not isinstance(env, dict):
+            return False
+        for name, needle in match["envContains"].items():
+            value = env.get(name)
+            if not isinstance(value, str) or needle.casefold() not in value.casefold():
+                return False
+    return True
+
+
+def _rules_text(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\x00" in value:
+        raise LifecycleError(f"{where} must be a non-empty string; refused")
+    if len(value) > MAX_LIFECYCLE_TEXT:
+        raise LifecycleError(f"{where} is longer than {MAX_LIFECYCLE_TEXT} characters; refused")
+    return value
+
+
+def _rules_text_list(value: Any, where: str) -> list[str]:
+    if not isinstance(value, list):
+        raise LifecycleError(f"{where} must be a list of non-empty strings; refused")
+    return [_rules_text(item, f"{where}[{index}]") for index, item in enumerate(value)]
+
+
+def _parse_rule_match(value: Any, where: str) -> dict[str, Any]:
+    """A match object needs at least one concrete signature, so no rule can remove an entry by its
+    name alone."""
+    if not isinstance(value, dict) or not value:
+        raise LifecycleError(f"{where} must be a non-empty object naming at least one of "
+                             f"{', '.join(LIFECYCLE_MATCHERS)}; a rule never matches by server name alone; refused")
+    unknown = sorted(set(value) - set(LIFECYCLE_MATCHERS))
+    if unknown:
+        raise LifecycleError(f"{where} uses unsupported matchers {unknown}; supported: "
+                             f"{', '.join(LIFECYCLE_MATCHERS)}; refused")
+    match: dict[str, Any] = {}
+    for key in ("commandContains", "argsContains", "urlEquals"):
+        if key in value:
+            match[key] = _rules_text(value[key], f"{where}.{key}")
+    if "urlPrefixes" in value:
+        prefixes = _rules_text_list(value["urlPrefixes"], f"{where}.urlPrefixes")
+        if not prefixes:
+            raise LifecycleError(f"{where}.urlPrefixes must not be empty; refused")
+        match["urlPrefixes"] = tuple(prefixes)
+    if "envContains" in value:
+        env = value["envContains"]
+        if not isinstance(env, dict) or not env:
+            raise LifecycleError(f"{where}.envContains must be a non-empty object of variable names and the text "
+                                 "each value must contain; refused")
+        match["envContains"] = {
+            _rules_text(name, f"{where}.envContains key"): _rules_text(text, f"{where}.envContains.{name}")
+            for name, text in env.items()}
+    return match
+
+
+def parse_lifecycle_rules(raw: bytes, source: str, location: str) -> LifecycleRules:
+    """Strictly validate an mcp-lifecycle.json document; any doubt refuses the whole file."""
+    label = f"MCP lifecycle rules ({location})"
+    if len(raw) > MAX_LIFECYCLE_BYTES:
+        raise LifecycleError(f"{label} is larger than {MAX_LIFECYCLE_BYTES} bytes; refused")
+    doc = parse_json_object(raw, label, LifecycleError)
+    unknown = sorted(set(doc) - LIFECYCLE_TOP_KEYS)
+    if unknown:
+        raise LifecycleError(f"{label} has unknown keys {unknown}; refused")
+    if doc.get("schema") != LIFECYCLE_SCHEMA:
+        raise LifecycleError(f"{label}: schema must be \"{LIFECYCLE_SCHEMA}\"; refused")
+    names = _rules_text_list(doc.get("protectedNames", []), f"{label}: protectedNames")
+    fragments = _rules_text_list(doc.get("protectedPathFragments", []), f"{label}: protectedPathFragments")
+    if "rules" not in doc:
+        raise LifecycleError(f"{label}: rules is missing (use [] for a file that only protects entries); refused")
+    items = doc["rules"]
+    if not isinstance(items, list):
+        raise LifecycleError(f"{label}: rules must be a list; refused")
+    if len(items) > MAX_LIFECYCLE_RULES:
+        raise LifecycleError(f"{label} has more than {MAX_LIFECYCLE_RULES} rules; refused")
+    rules: list[LifecycleRule] = []
+    seen: set[str] = set()
+    for index, item in enumerate(items):
+        where = f"{label}: rules[{index}]"
+        if not isinstance(item, dict):
+            raise LifecycleError(f"{where} must be an object; refused")
+        extra = sorted(set(item) - LIFECYCLE_RULE_KEYS)
+        if extra:
+            raise LifecycleError(f"{where} has unknown keys {extra}; refused")
+        rule_id = _rules_text(item.get("id"), f"{where}.id")
+        if rule_id.casefold() in seen:
+            raise LifecycleError(f"{where}.id '{rule_id}' is used by another rule; refused")
+        seen.add(rule_id.casefold())
+        action = item.get("action")
+        if action not in LIFECYCLE_ACTIONS:
+            raise LifecycleError(f"{where}.action must be \"retire\" or \"replace\"; refused")
+        server = _rules_text(item.get("serverName"), f"{where}.serverName")
+        if action == "replace" and server.casefold() not in HELEN_SERVER_NAMES:
+            raise LifecycleError(f"{where}: a replace rule puts this install's own entry in place of the one it "
+                                 f"matches, so serverName must be one of {', '.join(HELEN_SERVER_NAMES)}; refused")
+        scopes = _rules_text_list(item.get("scopes", list(LIFECYCLE_SCOPES)), f"{where}.scopes")
+        if not scopes or len(set(scopes)) != len(scopes) or not set(scopes) <= set(LIFECYCLE_SCOPES):
+            raise LifecycleError(f"{where}.scopes must be a non-empty list without repeats taken from "
+                                 f"{', '.join(LIFECYCLE_SCOPES)}; refused")
+        match = _parse_rule_match(item.get("match"), f"{where}.match")
+        successor = item.get("requiredSuccessor")
+        if successor is not None:
+            successor = _rules_text(successor, f"{where}.requiredSuccessor")
+            if successor.casefold() == server.casefold():
+                raise LifecycleError(f"{where}: requiredSuccessor must name another server; refused")
+        reason = _rules_text(item.get("reason"), f"{where}.reason")
+        rules.append(LifecycleRule(rule_id, action, server, tuple(scopes), match, successor, reason))
+    return LifecycleRules(source, location, hashlib.sha256(raw).hexdigest(), frozenset(n.casefold() for n in names),
+                          tuple(_slashed(f) for f in fragments), tuple(rules))
+
+
+def _read_small_local_file(text: str, label: str, limit: int) -> tuple[Path, bytes]:
+    """Read a local .json file with the Org Pack path checks (no network share; links on the way
+    examined without being followed), and also: a regular file, not a link, at most limit bytes."""
+    text = (text or "").strip()
+    if not text or Path(text).suffix.lower() != ".json":
+        raise LifecycleError(f"{label} must be a .json file; refused")
+    path = check_local_pack_path(text, label=label, error=LifecycleError)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise IOFailure(f"{label} not found: {path}") from exc
+    except OSError as exc:
+        raise IOFailure(f"cannot read {label} {path}: {exc.strerror or exc}") from exc
+    if _is_link(path) or not stat.S_ISREG(info.st_mode):
+        raise LifecycleError(f"{label} {path} is not a regular file; refused")
+    if info.st_size > limit:
+        raise LifecycleError(f"{label} {path} is larger than {limit} bytes; refused")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise IOFailure(f"cannot read {label} {path}: {exc.strerror or exc}") from exc
+    if len(data) > limit:
+        raise LifecycleError(f"{label} {path} is larger than {limit} bytes; refused")
+    return path, data
+
+
+def load_lifecycle_file(text: str) -> LifecycleRules:
+    path, data = _read_small_local_file(text, "MCP lifecycle rules", MAX_LIFECYCLE_BYTES)
+    return parse_lifecycle_rules(data, "file", str(path))
+
+
+@dataclass
+class LifecycleItem:
+    """One seat entry a lifecycle rule matched, and what happens to it."""
+
+    provider: str
+    seat: Path
+    scope: str
+    project: str | None
+    server_name: str
+    rule: LifecycleRule
+    status: str  # planned, protected, skipped_missing_successor or skipped_own_entry
+    detail: str
+    payload: Any
+
+    def report(self, applied: bool) -> dict:
+        """The report row. The entry itself (it may carry a token in its env) stays out of the
+        report and goes only into the owner-only quarantine file."""
+        return {
+            "provider": self.provider, "configPath": str(self.seat), "scope": self.scope, "project": self.project,
+            "serverName": self.server_name, "ruleId": self.rule.id, "action": self.rule.action,
+            "reason": self.rule.reason, "requiredSuccessor": self.rule.successor,
+            "status": "applied" if applied and self.status == "planned" else self.status, "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class SeatPolicy:
+    install_root: Path
+    replace_existing: bool = False
+    lifecycle: LifecycleRules | None = None
+    apply_lifecycle: bool = False
+
+
+def _lifecycle_matches(policy: SeatPolicy, provider_id: str, seat: Path, scope: str, servers: Mapping[str, Any],
+                       project: str | None) -> list[LifecycleItem]:
+    """The entries of one server map that a rule for this scope matches (the first matching rule
+    wins). This install's own entries and protected entries are reported, never planned."""
+    rules = policy.lifecycle
+    items: list[LifecycleItem] = []
+    if rules is None:
+        return items
+    for name, entry in servers.items():
+        rule = next((r for r in rules.rules if scope in r.scopes and r.server_name.casefold() == name.casefold()
+                     and rule_matches(r, entry)), None)
+        if rule is None:
+            continue
+        status, detail = "planned", ""
+        if name in ALL_HELEN_KEYS and owned_by_install(entry, policy.install_root, name):
+            status, detail = "skipped_own_entry", "this install wrote the entry; lifecycle rules never remove it"
+        else:
+            guard = rules.protection(name, entry)
+            if guard:
+                status, detail = "protected", f"left untouched: {guard}"
+        items.append(LifecycleItem(provider_id, seat, scope, project, name, rule, status, detail, copy.deepcopy(entry)))
+    return items
+
+
+def _check_successors(items: list[LifecycleItem], keys: Sequence[str], wired: Sequence[str],
+                      also: Sequence[str] = ()) -> None:
+    """A rule with requiredSuccessor runs only when that server stays in the seat after this run,
+    or is one this run wires. Checked as if every planned item ran, so a successor that another
+    rule removes counts as missing."""
+    leaving = {item.server_name.casefold() for item in items if item.status == "planned"}
+    staying = {k.casefold() for k in keys} - leaving
+    staying |= {k.casefold() for k in (*wired, *also)}
+    for item in items:
+        successor = item.rule.successor
+        if item.status == "planned" and successor and successor.casefold() not in staying:
+            item.status = "skipped_missing_successor"
+            item.detail = (f"left untouched: its successor '{successor}' is not in this seat and is not wired by "
+                           "this run")
+
+
+# --- Seat config merge ------------------------------------------------------------------------
 
 @dataclass
 class SeatPlan:
@@ -1484,6 +1906,16 @@ class SeatPlan:
     write: PlannedWrite | None
     status: str
     kept: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    lifecycle: list[LifecycleItem] = field(default_factory=list)
+
+
+@dataclass
+class _Outcome:
+    new_bytes: bytes | None = None
+    kept: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    items: list[LifecycleItem] = field(default_factory=list)
 
 
 def _servers_table(data: dict[str, Any], key: str, label: str) -> dict[str, Any]:
@@ -1495,48 +1927,142 @@ def _servers_table(data: dict[str, Any], key: str, label: str) -> dict[str, Any]
     return servers
 
 
-def _decide(servers: dict[str, Any], wanted: dict[str, dict], install_root: Path,
-            replace_existing: bool) -> tuple[dict[str, dict], list[str]]:
-    """Pick the Helen entries to write; keep entries another setup created unless told to replace."""
+def _decide(servers: Mapping[str, Any], wanted: dict[str, dict], policy: SeatPolicy, path: Path,
+            pending: Mapping[str, str]) -> tuple[dict[str, dict], list[str], list[str]]:
+    """Pick the Helen entries to write. This install's own entries are refreshed. An entry another
+    Helen install wrote is taken over only with --replace-existing and only when no lifecycle rule
+    protects it. Any other entry is foreign and is always kept: an unknown entry is never
+    overwritten blindly. pending maps a key to the lifecycle replace rule that would free it with
+    --apply-lifecycle."""
+    root = policy.install_root
     to_write: dict[str, dict] = {}
     kept: list[str] = []
+    notes: list[str] = []
     for name, entry in wanted.items():
-        if name in servers:
-            existing = servers[name]
-            if existing == entry:
-                continue
-            if not replace_existing and not owned_by_install(existing, install_root, name):
-                kept.append(name)
-                continue
-        to_write[name] = entry
-    return to_write, kept
+        if name not in servers:
+            to_write[name] = entry
+            continue
+        existing = servers[name]
+        if existing == entry:
+            continue
+        if owned_by_install(existing, root, name):
+            to_write[name] = entry
+            continue
+        guard = policy.lifecycle.protection(name, existing) if policy.lifecycle else None
+        other_helen = helen_wired(existing)
+        if other_helen and policy.replace_existing and guard is None:
+            to_write[name] = entry
+            notes.append(f"took over the '{name}' entry in {path} that another Helen install wrote (--replace-existing)")
+            continue
+        kept.append(name)
+        if guard:
+            notes.append(f"kept the existing '{name}' entry in {path}: the MCP lifecycle rules protect it ({guard})")
+        elif name in pending:
+            notes.append(f"kept the existing '{name}' entry in {path} for now: lifecycle rule '{pending[name]}' would "
+                         "replace it; rerun with --apply-lifecycle to apply the rules")
+        elif other_helen:
+            notes.append(f"kept the existing '{name}' entry in {path}; another Helen install created it (rerun with "
+                         "--replace-existing to take it over)")
+        else:
+            notes.append(f"kept the existing '{name}' entry in {path}; Helen did not write it. Unknown foreign entries "
+                         "are never overwritten blindly, not even with --replace-existing. To retire or replace it, "
+                         f"add a rule to an Org Pack {LIFECYCLE_FILENAME} and rerun with --apply-lifecycle")
+    return to_write, kept, notes
+
+
+def _foldable(servers: Mapping[str, Any], wanted: Mapping[str, dict], to_write: Mapping[str, dict],
+              install_root: Path) -> list[str]:
+    """Alpha keys (mnemonic-vault, gut-layer) holding this install's own entry, whose new key holds
+    this install's entry after this run. A foreign entry under an alpha key, or an own one whose
+    new key a foreign entry keeps, stays where it is."""
+    folded = []
+    for legacy, canonical in LEGACY_SERVER_NAMES.items():
+        if legacy in servers and owned_by_install(servers[legacy], install_root, legacy) and (
+                canonical in to_write or servers.get(canonical) == wanted.get(canonical)):
+            folded.append(legacy)
+    return folded
+
+
+def _claude_projects(data: Mapping[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """(project path, its mcpServers map) for every Claude Code project that has one. Anything
+    else under projects is left exactly as it is."""
+    projects = data.get("projects")
+    if not isinstance(projects, dict):
+        return []
+    return [(key, value["mcpServers"]) for key, value in projects.items()
+            if isinstance(value, dict) and isinstance(value.get("mcpServers"), dict)]
 
 
 def _plan_json(provider: Provider, path: Path, original: bytes | None, wanted: dict[str, dict] | None,
-               install_root: Path, replace_existing: bool) -> tuple[bytes | None, list[str]]:
+               policy: SeatPolicy) -> _Outcome:
     label = f"{provider.name} config {path}"
     data = parse_json_object(original, label) if original is not None else {}
     bom = original is not None and original.startswith(codecs.BOM_UTF8)
     servers = _servers_table(data, provider.servers_key, label)
-    if wanted is None:  # unwire
-        doomed = [name for name in HELEN_SERVER_NAMES
-                  if name in servers and owned_by_install(servers[name], install_root, name)]
-        if not doomed:
-            return None, []
-        new_servers = {k: v for k, v in servers.items() if k not in doomed}
-        kept: list[str] = []
+    root = policy.install_root
+    outcome = _Outcome()
+    projects = _claude_projects(data) if provider.id == "claude" else []
+    new_servers = dict(servers)
+    new_projects: dict[str, dict[str, Any]] = {}
+    if wanted is None:  # unwire: the top level and every project map, alpha keys included
+        doomed = _owned_keys(servers, root)
+        for name in doomed:
+            del new_servers[name]
+        for project, project_servers in projects:
+            gone = _owned_keys(project_servers, root)
+            if gone:
+                new_projects[project] = {k: v for k, v in project_servers.items() if k not in gone}
+        if not doomed and not new_projects:
+            return outcome
     else:
-        to_write, kept = _decide(servers, wanted, install_root, replace_existing)
-        if not to_write and original is not None:
-            return None, kept
-        new_servers = dict(servers)
+        top_scope = "claude-top" if provider.id == "claude" else provider.id
+        items = _lifecycle_matches(policy, provider.id, path, top_scope, servers, None)
+        _check_successors(items, list(servers), list(wanted))
+        planned_top = {i.server_name for i in items if i.status == "planned"}
+        top_after = [k for k in servers if k not in planned_top]
+        for project, project_servers in projects:
+            project_items = _lifecycle_matches(policy, provider.id, path, "claude-project", project_servers, project)
+            _check_successors(project_items, list(project_servers), list(wanted), top_after)
+            items.extend(project_items)
+            gone = {i.server_name for i in project_items if i.status == "planned"}
+            if policy.apply_lifecycle and gone:
+                new_projects[project] = {k: v for k, v in project_servers.items() if k not in gone}
+        removed = planned_top if policy.apply_lifecycle else set()
+        for name in removed:
+            del new_servers[name]
+        pending = {} if policy.apply_lifecycle else {
+            i.server_name: i.rule.id for i in items if i.status == "planned" and i.scope != "claude-project"}
+        to_write, outcome.kept, outcome.notes = _decide(new_servers, wanted, policy, path, pending)
+        folded = _foldable(new_servers, wanted, to_write, root)
+        for name in folded:
+            del new_servers[name]
+            outcome.notes.append(f"folded this install's alpha '{name}' entry into '{LEGACY_SERVER_NAMES[name]}' "
+                                 f"in {path}")
         new_servers.update(to_write)
+        outcome.items = items
+        # Setup writes the top-level map only. A project map that defines a Helen key of its own
+        # shadows Helen in that project; it is reported, never overwritten.
+        for project, project_servers in projects:
+            for name, entry in new_projects.get(project, project_servers).items():
+                if name.casefold() in ALL_HELEN_KEYS and not owned_by_install(entry, root, name):
+                    outcome.notes.append(
+                        f"the Claude Code project '{project}' in {path} has its own '{name}' MCP entry, which Claude "
+                        "Code uses in that project instead of Helen's; it was left untouched")
+        if not (to_write or folded or removed or new_projects) and original is not None:
+            return outcome
     new_data = dict(data)
-    new_data[provider.servers_key] = new_servers
+    if provider.servers_key in data or wanted is not None:
+        new_data[provider.servers_key] = new_servers
+    if new_projects:
+        all_projects = dict(data["projects"])
+        for project, project_servers in new_projects.items():
+            all_projects[project] = {**all_projects[project], "mcpServers": project_servers}
+        new_data["projects"] = all_projects
     new_bytes = json_bytes(new_data, bom)
     if parse_json_object(new_bytes, label) != new_data:
         raise SeatConfigError(f"{label}: merged result did not round-trip; nothing was changed")
-    return new_bytes, kept
+    outcome.new_bytes = new_bytes
+    return outcome
 
 
 # --- TOML (Codex keeps its MCP servers in config.toml under [mcp_servers.<name>]) -----------------
@@ -1646,7 +2172,7 @@ def _toml_normalized(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _plan_toml(provider: Provider, path: Path, original: bytes | None, wanted: dict[str, dict] | None,
-               install_root: Path, replace_existing: bool) -> tuple[bytes | None, list[str]]:
+               policy: SeatPolicy) -> _Outcome:
     label = f"{provider.name} config {path}"
     bom = original is not None and original.startswith(codecs.BOM_UTF8)
     try:
@@ -1656,24 +2182,35 @@ def _plan_toml(provider: Provider, path: Path, original: bytes | None, wanted: d
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise SeatConfigError(f"{label} is not valid TOML ({exc}); nothing was changed") from exc
     servers = _servers_table(data, provider.servers_key, label)
+    root = policy.install_root
+    outcome = _Outcome()
     expected = copy.deepcopy(data)
     expected_servers = expected.setdefault("mcp_servers", {})
-    kept: list[str] = []
-    if wanted is None:  # unwire
-        doomed = {name for name in HELEN_SERVER_NAMES
-                  if name in servers and owned_by_install(servers[name], install_root, name)}
+    if wanted is None:  # unwire, alpha keys included
+        doomed = set(_owned_keys(servers, root))
         if not doomed:
-            return None, []
+            return outcome
         for name in doomed:
             del expected_servers[name]
         new_text = _toml_remove_servers(text, doomed)
     else:
-        to_write, kept = _decide(servers, wanted, install_root, replace_existing)
-        if not to_write and original is not None:
-            return None, kept
+        items = _lifecycle_matches(policy, provider.id, path, provider.id, servers, None)
+        _check_successors(items, list(servers), list(wanted))
+        outcome.items = items
+        removed = {i.server_name for i in items if i.status == "planned"} if policy.apply_lifecycle else set()
+        remaining = {k: v for k, v in servers.items() if k not in removed}
+        pending = {} if policy.apply_lifecycle else {i.server_name: i.rule.id for i in items if i.status == "planned"}
+        to_write, outcome.kept, outcome.notes = _decide(remaining, wanted, policy, path, pending)
+        folded = set(_foldable(remaining, wanted, to_write, root))
+        outcome.notes.extend(f"folded this install's alpha '{name}' entry into '{LEGACY_SERVER_NAMES[name]}' in {path}"
+                             for name in sorted(folded))
+        if not (to_write or removed or folded) and original is not None:
+            return outcome
+        for name in removed | folded:
+            del expected_servers[name]
         expected_servers.update(copy.deepcopy(to_write))
         newline = "\r\n" if "\r\n" in text else "\n"
-        body = _toml_remove_servers(text, set(to_write) & set(servers))
+        body = _toml_remove_servers(text, removed | folded | (set(to_write) & set(servers)))
         if body and not body.endswith("\n"):
             body += newline
         if body.strip():
@@ -1686,23 +2223,26 @@ def _plan_toml(provider: Provider, path: Path, original: bytes | None, wanted: d
                               "changed") from exc
     if _toml_normalized(reparsed) != _toml_normalized(expected):
         raise SeatConfigError(f"{label}: this TOML layout cannot be updated safely; nothing was changed")
-    return (codecs.BOM_UTF8 if bom else b"") + new_text.encode("utf-8"), kept
+    outcome.new_bytes = (codecs.BOM_UTF8 if bom else b"") + new_text.encode("utf-8")
+    return outcome
 
 
 def plan_seat(provider_id: str, env: Mapping[str, str], specs: dict[str, dict] | None, install_root: Path,
-              replace_existing: bool = False) -> SeatPlan:
-    """Plan the merge (specs given) or removal (specs None) for one seat. Never writes."""
+              replace_existing: bool = False, *, path: Path | None = None,
+              policy: SeatPolicy | None = None) -> SeatPlan:
+    """Plan the merge (specs given) or removal (specs None) for one seat config. Never writes."""
     provider = PROVIDERS[provider_id]
-    path = seat_config_path(provider_id, env)
+    path = path if path is not None else seat_config_path(provider_id, env)
+    policy = policy if policy is not None else SeatPolicy(install_root, replace_existing)
     original = read_bytes_or_none(path)
     wanted = None if specs is None else {name: seat_entry(provider, spec) for name, spec in specs.items()}
     planner = _plan_toml if provider.config_format == "toml" else _plan_json
-    new_bytes, kept = planner(provider, path, original, wanted, install_root, replace_existing)
-    if new_bytes is None:
-        return SeatPlan(provider, path, None, "unchanged", kept)
-    write = PlannedWrite(path, original, new_bytes, f"{provider.name} config")
+    outcome = planner(provider, path, original, wanted, policy)
+    if outcome.new_bytes is None:
+        return SeatPlan(provider, path, None, "unchanged", outcome.kept, outcome.notes, outcome.items)
+    write = PlannedWrite(path, original, outcome.new_bytes, f"{provider.name} config")
     status = "removed" if specs is None else write.status
-    return SeatPlan(provider, path, write, status, kept)
+    return SeatPlan(provider, path, write, status, outcome.kept, outcome.notes, outcome.items)
 
 
 # ---------------------------------------------------------------------------
@@ -1756,6 +2296,9 @@ class Options:
     providers: list[str] | None = None  # None means "the detected ones"
     replace_existing: bool = False
     dry_run: bool = False
+    claude_config_dirs: list[str] | None = None  # None means CLAUDE_CONFIG_DIR or the home folder
+    lifecycle_rules: str | None = None  # a local mcp-lifecycle.json when the Org Pack carries none
+    apply_lifecycle: bool = False
 
 
 def _detection_report(detected: dict[str, Path | None]) -> list[dict]:
@@ -1782,12 +2325,15 @@ def _seat_report(seats: Sequence[SeatPlan], txn: Transaction | None) -> list[dic
     return rows
 
 
-def _apply(writes: Sequence[PlannedWrite], txn: Transaction, before: Callable[[], None] | None = None) -> None:
+def _apply(writes: Sequence[PlannedWrite], txn: Transaction, before: Callable[[], None] | None = None,
+           after: Callable[[], None] | None = None) -> None:
     try:
         if before is not None:
             before()
         for planned in writes:
             txn.write(planned)
+        if after is not None:
+            after()
     except BaseException as exc:
         problems = txn.rollback()
         note = "every change from this run was rolled back"
@@ -1801,6 +2347,98 @@ def _apply(writes: Sequence[PlannedWrite], txn: Transaction, before: Callable[[]
     txn.commit()
 
 
+def resolve_providers(chosen: list[str] | None, claude_config_dirs: Sequence[str] | None,
+                      detected: Mapping[str, Path | None]) -> list[str]:
+    """The seats to wire: the ones chosen, or the detected ones. --claude-config-dir selects
+    Claude Code when no list was chosen; a chosen list without claude refuses it."""
+    providers = list(chosen) if chosen is not None else [p for p in PROVIDER_ORDER if detected[p]]
+    if claude_config_dirs and "claude" not in providers:
+        if chosen is not None:
+            raise UsageError("--claude-config-dir is for Claude Code; add claude to --providers")
+        providers = [p for p in PROVIDER_ORDER if p in providers or p == "claude"]
+    return providers
+
+
+def resolve_lifecycle(opts: Options, pack: OrgPack | None) -> LifecycleRules | None:
+    """The MCP lifecycle rules for this run: the Org Pack's mcp-lifecycle.json (verified with the
+    pack's SHA-256), or the file given with --lifecycle-rules, never both."""
+    in_pack = pack.lifecycle if pack is not None else None
+    rules = None
+    if opts.lifecycle_rules:
+        if in_pack is not None:
+            raise UsageError(f"the Org Pack already carries {LIFECYCLE_FILENAME}; pass --lifecycle-rules only with a "
+                             "pack that has none")
+        rules = load_lifecycle_file(opts.lifecycle_rules)
+    elif in_pack is not None:
+        rules = parse_lifecycle_rules(in_pack, "org-pack", f"Org Pack {pack.sha256} {LIFECYCLE_FILENAME}")
+    if opts.apply_lifecycle and rules is None:
+        raise UsageError(f"--apply-lifecycle needs MCP lifecycle rules: an Org Pack with {LIFECYCLE_FILENAME}, or "
+                         "--lifecycle-rules FILE")
+    return rules
+
+
+def _jsonable(value: Any) -> Any:
+    """A seat entry as JSON: TOML dates and times become their ISO text, numbers keep their digits."""
+    if isinstance(value, dict):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    if value is None or isinstance(value, (str, bool, int, float, JsonNumber)):
+        return value
+    if isinstance(value, (_dt.datetime, _dt.date, _dt.time)):
+        return value.isoformat()
+    return str(value)
+
+
+def quarantine_document(install_root: Path, rules: LifecycleRules, stamp: str, seats: Sequence[SeatPlan],
+                        txn: Transaction) -> dict:
+    """Every entry an applied run removed, with its exact payload, and every seat config it
+    changed, with the backup and the SHA-256 of what was written (--restore-lifecycle checks both)."""
+    files: list[dict] = []
+    entries: list[dict] = []
+    for seat in seats:
+        applied = [item for item in seat.lifecycle if item.status == "planned"]
+        if not applied or seat.write is None or seat.write.original is None:
+            continue
+        backup = txn.backups.get(seat.config_path)
+        backup_text = str(backup) if backup else None
+        post = hashlib.sha256(seat.write.new).hexdigest()
+        files.append({
+            "provider": seat.provider.id, "path": str(seat.config_path), "backup": backup_text,
+            "backupSha256": hashlib.sha256(seat.write.original).hexdigest(), "postWriteSha256": post,
+            "postWriteSize": len(seat.write.new),
+        })
+        for item in applied:
+            entries.append({
+                "provider": item.provider, "seatPath": str(seat.config_path), "scope": item.scope,
+                "project": item.project, "serverName": item.server_name, "ruleId": item.rule.id,
+                "action": item.rule.action, "reason": item.rule.reason, "backup": backup_text,
+                "postWriteSha256": post, "payload": _jsonable(item.payload),
+            })
+    return {
+        "schema": QUARANTINE_SCHEMA, "tool": TOOL, "version": VERSION, "createdUtc": stamp,
+        "installRoot": str(install_root),
+        "rules": {"source": rules.source, "location": rules.location, "sha256": rules.sha256},
+        "files": files, "entries": entries,
+    }
+
+
+def _lifecycle_report(rules: LifecycleRules | None, seats: Sequence[SeatPlan], applied: bool,
+                      quarantine: Path | None) -> dict | None:
+    if rules is None:
+        return None
+    rows = [item.report(applied) for seat in seats for item in seat.lifecycle]
+    return {
+        "schema": LIFECYCLE_SCHEMA, "source": rules.source, "location": rules.location, "sha256": rules.sha256,
+        "rules": len(rules.rules), "applied": applied,
+        "planned": [row for row in rows if row["status"] in ("planned", "applied")],
+        "protected": [row for row in rows if row["status"] == "protected"],
+        "skipped_missing_successor": [row for row in rows if row["status"] == "skipped_missing_successor"],
+        "skipped": [row for row in rows if row["status"] == "skipped_own_entry"],
+        "quarantine": str(quarantine) if quarantine else None,
+    }
+
+
 def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict:
     root = validate_install_root(opts.install_root)
     state_dir = root / STATE_DIRNAME
@@ -1811,18 +2449,27 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
     check_confined(root, state_dir)
     source, digest = resolve_org_pack(load_org_pack_policy(root), opts.org_pack, opts.org_pack_sha256)
     pack = load_org_pack(source, digest, opener) if source else None
+    lifecycle = resolve_lifecycle(opts, pack)
     server_url = None
     if opts.mode == "server":
         server_url = validate_server_url(opts.server_url or (pack.server_url if pack else None),
                                          opts.allow_insecure_local)
     detected = detect_all(env)
-    providers = opts.providers if opts.providers is not None else [p for p in PROVIDER_ORDER if detected[p]]
+    providers = resolve_providers(opts.providers, opts.claude_config_dirs, detected)
     specs = mcp_server_specs(root, state_dir, opts.mode, server_url)
-    seats = [plan_seat(pid, env, specs, root, opts.replace_existing) for pid in providers]
+    policy = SeatPolicy(root, opts.replace_existing, lifecycle, opts.apply_lifecycle)
+    seats = [plan_seat(pid, env, specs, root, path=path, policy=policy)
+             for pid in providers for path in seat_config_paths(pid, env, opts.claude_config_dirs)]
     state_writes = plan_state_files(root, state_dir, opts.mode, server_url, pack, seats)
+    stamp = utc_stamp()
+    quarantine = None
+    if opts.apply_lifecycle and any(item.status == "planned" for seat in seats for item in seat.lifecycle):
+        quarantine = state_dir / QUARANTINE_DIRNAME / f"{stamp}-{secrets.token_hex(4)}.json"
     targets = [w.path for w in state_writes]
     if pack is not None:
         targets.append(org_pack_dir(state_dir, pack))
+    if quarantine is not None:
+        targets.append(quarantine)
     for target in targets:
         check_confined(root, target)
 
@@ -1832,13 +2479,15 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
         if not entry.is_file():
             warnings.append(f"MCP entry point for '{name}' not found yet: {entry} (installed by Helen-Suite-Setup.exe)")
     for seat in seats:
-        for name in seat.kept:
-            warnings.append(f"kept the existing '{name}' entry in {seat.config_path}; another setup created it "
-                            "(rerun with --replace-existing to take it over)")
+        warnings.extend(seat.notes)
+    if lifecycle is not None and not opts.apply_lifecycle and any(
+            item.status == "planned" for seat in seats for item in seat.lifecycle):
+        warnings.append("MCP lifecycle rules were previewed only; nothing they match was changed. Rerun with "
+                        "--apply-lifecycle to apply them")
 
     txn = None
     if not opts.dry_run:
-        txn = Transaction(utc_stamp())
+        txn = Transaction(stamp)
 
         def prepare() -> None:
             # Checked again right before the first write: no link or junction may have appeared
@@ -1854,7 +2503,18 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
             for target in targets:
                 check_confined(root, target)
 
-        _apply([*state_writes, *(s.write for s in seats if s.write is not None)], txn, prepare)
+        def record_quarantine() -> None:
+            # Written last, inside the same transaction, so it names the backups just made; a
+            # failure here rolls back every seat config change as well.
+            if quarantine is None or lifecycle is None:
+                return
+            check_confined(root, quarantine)
+            txn.mkdirs(quarantine.parent)
+            check_confined(root, quarantine)
+            document = quarantine_document(root, lifecycle, stamp, seats, txn)
+            txn.write(PlannedWrite(quarantine, None, json_bytes(document), "MCP lifecycle quarantine"))
+
+        _apply([*state_writes, *(s.write for s in seats if s.write is not None)], txn, prepare, record_quarantine)
         warnings.extend(txn.warnings)
 
     return {
@@ -1869,22 +2529,84 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
         "stateFiles": [{"path": str(w.path), "status": w.status,
                         "backup": str(txn.backups[w.path]) if txn and w.path in txn.backups else None}
                        for w in state_writes],
+        "lifecycle": _lifecycle_report(lifecycle, seats, opts.apply_lifecycle and txn is not None,
+                                       quarantine if txn is not None else None),
         "warnings": warnings,
         "error": None,
     }
 
 
+def recorded_claude_dirs(install_root: Path) -> tuple[list[str], list[str]]:
+    """The Claude Code config folders the last setup recorded in State\\helen-config.json, so the
+    uninstaller (which passes no --claude-config-dir) also cleans the folders a user wired with
+    it. Returns (folders, warnings); an unreadable record is a warning, never a failure."""
+    path = install_root / STATE_DIRNAME / "helen-config.json"
+    try:
+        check_confined(install_root, path)
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return [], []
+    except (OSError, WizardError) as exc:
+        return [], [f"could not read the AI seats recorded in {path} ({exc}); only the default and given seats "
+                    "were cleaned"]
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MANIFEST_BYTES:
+        return [], [f"{path} is not a regular file of at most {MAX_MANIFEST_BYTES} bytes; the AI seats recorded "
+                    "there were not read"]
+    try:
+        doc = parse_json_object(read_bytes_or_none(path) or b"", f"Helen settings {path}")
+    except WizardError as exc:
+        return [], [f"could not read the AI seats recorded in {path} ({exc})"]
+    seats = doc.get("seats")
+    if not isinstance(seats, list):
+        return [], []
+    folders = []
+    for seat in seats:
+        config = seat.get("config") if isinstance(seat, dict) and seat.get("provider") == "claude" else None
+        if isinstance(config, str) and config and "\x00" not in config and Path(config).name == ".claude.json":
+            folders.append(str(Path(config).parent))
+    return folders, []
+
+
+def _unwire_targets(root: Path, providers: Sequence[str], env: Mapping[str, str],
+                    claude_config_dirs: Sequence[str] | None) -> tuple[list[tuple[str, Path]], list[str]]:
+    targets: list[tuple[str, Path]] = []
+    warnings: list[str] = []
+    for pid in providers:
+        paths = seat_config_paths(pid, env, claude_config_dirs)
+        if pid == "claude":
+            known = {os.path.normcase(str(p)) for p in paths}
+            folders, warnings = recorded_claude_dirs(root)
+            for folder in folders:
+                if not os.path.isdir(folder):
+                    continue  # gone since setup: nothing is left to clean there
+                try:
+                    config = validate_claude_config_dir(folder) / ".claude.json"
+                except WizardError as exc:
+                    warnings.append(f"skipped the recorded Claude Code config folder {folder}: {exc}")
+                    continue
+                if os.path.normcase(str(config)) not in known:
+                    known.add(os.path.normcase(str(config)))
+                    paths.append(config)
+        targets.extend((pid, path) for path in paths)
+    return targets, warnings
+
+
 def run_unwire(install_root: Path, providers: Sequence[str], env: Mapping[str, str],
-               dry_run: bool) -> tuple[dict, int]:
-    """Remove this install's entries seat by seat. A seat whose config cannot be read, parsed or
-    written is reported and rolled back on its own; the other seats are still cleaned."""
+               dry_run: bool, claude_config_dirs: Sequence[str] | None = None) -> tuple[dict, int]:
+    """Remove this install's entries (alpha keys included, and from Claude Code project maps too)
+    seat by seat: the default seat configs or the --claude-config-dir folders given, plus every
+    Claude Code config folder the last setup recorded. A seat whose config cannot be read, parsed
+    or written is reported and rolled back on its own; the other seats are still cleaned."""
     root = validate_install_root(install_root)
+    if claude_config_dirs and "claude" not in providers:
+        raise UsageError("--claude-config-dir is for Claude Code; add claude to --providers")
+    targets, warnings = _unwire_targets(root, providers, env, claude_config_dirs)
     rows: list[dict] = []
     failed: list[WizardError] = []
-    for pid in providers:
+    for pid, path in targets:
         provider = PROVIDERS[pid]
         try:
-            seat = plan_seat(pid, env, None, root)
+            seat = plan_seat(pid, env, None, root, path=path)
             txn = None
             if not dry_run and seat.write is not None:
                 txn = Transaction(utc_stamp())
@@ -1893,7 +2615,7 @@ def run_unwire(install_root: Path, providers: Sequence[str], env: Mapping[str, s
         except WizardError as exc:
             failed.append(exc)
             rows.append({
-                "provider": pid, "name": provider.name, "configPath": str(seat_config_path(pid, env)),
+                "provider": pid, "name": provider.name, "configPath": str(path),
                 "format": provider.config_format, "status": "failed", "backup": None, "kept": [],
                 "error": {"code": exc.code, "message": str(exc)},
             })
@@ -1904,9 +2626,152 @@ def run_unwire(install_root: Path, providers: Sequence[str], env: Mapping[str, s
                             "was handled"}
     report = {
         "tool": TOOL, "version": VERSION, "ok": not failed, "action": "unwire", "dryRun": dry_run,
-        "installRoot": str(root), "seats": rows, "warnings": [], "error": error,
+        "installRoot": str(root), "seats": rows, "warnings": warnings, "error": error,
     }
     return report, failed[0].exit_code if failed else EXIT_OK
+
+
+# --- Restore from a lifecycle quarantine file ------------------------------------------------
+
+@dataclass(frozen=True)
+class RestoreRecord:
+    provider: str
+    target: Path
+    backup: Path
+    backup_sha256: str
+    post_sha256: str
+
+
+def _restore_path(value: Any, where: str) -> Path:
+    if not isinstance(value, str) or not value or "\x00" in value or _is_remote_text(value):
+        raise LifecycleError(f"{where} must be an absolute path on a local disk; refused")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise LifecycleError(f"{where} must be an absolute path on a local disk; refused")
+    return Path(os.path.normpath(value))
+
+
+def load_quarantine(text: str) -> tuple[Path, list[RestoreRecord]]:
+    """Read and validate a quarantine file. Each record must name an AI seat config and a backup
+    of it in the same folder; a file that names anything else is refused as a whole."""
+    path, data = _read_small_local_file(text, "MCP lifecycle quarantine", MAX_RESTORE_BYTES)
+    label = f"MCP lifecycle quarantine {path}"
+    doc = parse_json_object(data, label, LifecycleError)
+    if doc.get("schema") != QUARANTINE_SCHEMA:
+        raise LifecycleError(f"{label}: schema must be \"{QUARANTINE_SCHEMA}\"; refused")
+    files = doc.get("files")
+    if not isinstance(files, list) or not files:
+        raise LifecycleError(f"{label}: files must be a non-empty list; refused")
+    records: list[RestoreRecord] = []
+    seen: set[str] = set()
+    for index, item in enumerate(files):
+        where = f"{label}: files[{index}]"
+        if not isinstance(item, dict):
+            raise LifecycleError(f"{where} must be an object; refused")
+        target = _restore_path(item.get("path"), f"{where}.path")
+        backup = _restore_path(item.get("backup"), f"{where}.backup")
+        digests = []
+        for key in ("backupSha256", "postWriteSha256"):
+            value = item.get(key)
+            if not isinstance(value, str) or not SHA256_RE.fullmatch(value):
+                raise LifecycleError(f"{where}.{key} must be 64 hexadecimal characters; refused")
+            digests.append(value.lower())
+        if target.name not in SEAT_CONFIG_NAMES:
+            raise LifecycleError(f"{where}.path {target} is not an AI seat config; refused")
+        if (os.path.normcase(str(backup.parent)) != os.path.normcase(str(target.parent))
+                or not backup.name.startswith(target.name + ".bak-")):
+            raise LifecycleError(f"{where}.backup must be a backup of {target.name} in the same folder; refused")
+        key = os.path.normcase(str(target))
+        if key in seen:
+            raise LifecycleError(f"{where}.path {target} is listed twice; refused")
+        seen.add(key)
+        provider = item.get("provider") if isinstance(item.get("provider"), str) else ""
+        records.append(RestoreRecord(provider, target, backup, digests[0], digests[1]))
+    return path, records
+
+
+def _read_for_restore(path: Path) -> tuple[str, bytes | None]:
+    """("ok", bytes) for a regular file of at most MAX_RESTORE_BYTES that is reached without a
+    link, or (skip status, None)."""
+    if _is_link(path.parent):
+        return "skipped_unsafe", None
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "skipped_missing", None
+    except OSError:
+        return "skipped_unreadable", None
+    if _is_link(path) or not stat.S_ISREG(info.st_mode):
+        return "skipped_unsafe", None
+    if info.st_size > MAX_RESTORE_BYTES:
+        return "skipped_oversized", None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return "skipped_unreadable", None
+    if len(data) > MAX_RESTORE_BYTES:
+        return "skipped_oversized", None
+    return "ok", data
+
+
+_RESTORE_DETAILS = {
+    "skipped_modified": "the file changed after the lifecycle run wrote it; it was left as it is",
+    "skipped_missing": "the file is gone; nothing was written",
+    "skipped_unsafe": "the file or its folder is a link, junction or not a regular file; it was left as it is",
+    "skipped_oversized": f"the file or its backup is larger than {MAX_RESTORE_BYTES} bytes; it was left as it is",
+    "skipped_unreadable": "the file or its backup cannot be read; it was left as it is",
+    "skipped_backup_missing": "the backup named in the quarantine file is gone; the file was left as it is",
+    "skipped_backup_modified": "the backup differs from the one the lifecycle run made; the file was left as it is",
+}
+
+
+def run_restore(text: str, dry_run: bool) -> tuple[dict, int]:
+    """Put back the seat configs an applied lifecycle run changed. Every file is checked before
+    any is written: it must still hold exactly what the run wrote, and its backup exactly what
+    the run saved. The files that pass are restored together in one transaction (each one backed
+    up first, its access rules kept); the others are skipped and named."""
+    path, records = load_quarantine(text)
+    rows: list[dict] = []
+    ready: list[tuple[RestoreRecord, dict, bytes, bytes]] = []
+    for record in records:
+        row = {"provider": record.provider, "configPath": str(record.target), "backup": str(record.backup),
+               "status": "", "detail": "", "safetyBackup": None}
+        status, current = _read_for_restore(record.target)
+        saved = None
+        if status == "ok" and hashlib.sha256(current).hexdigest() != record.post_sha256:
+            status = "skipped_modified"
+        if status == "ok":
+            status, saved = _read_for_restore(record.backup)
+            if status == "skipped_missing":
+                status = "skipped_backup_missing"
+            elif status == "ok" and hashlib.sha256(saved).hexdigest() != record.backup_sha256:
+                status = "skipped_backup_modified"
+        if status == "ok":
+            row["status"] = "would_restore" if dry_run else "restored"
+            ready.append((record, row, current, saved))
+        else:
+            row["status"], row["detail"] = status, _RESTORE_DETAILS[status]
+        rows.append(row)
+    if ready and not dry_run:
+        txn = Transaction(utc_stamp())
+        _apply([PlannedWrite(record.target, current, saved, "AI seat config restore")
+                for record, _row, current, saved in ready], txn)
+        for record, row, current, saved in ready:
+            if current == saved:
+                row["status"] = "unchanged"
+            backup = txn.backups.get(record.target)
+            row["safetyBackup"] = str(backup) if backup else None
+    skipped = [row for row in rows if row["status"].startswith("skipped")]
+    error = None
+    if skipped:
+        error = {"code": LifecycleError.code,
+                 "message": f"{len(skipped)} of {len(rows)} seat config(s) were skipped by the restore checks; every "
+                            f"other one was {'checked' if dry_run else 'restored'}"}
+    report = {
+        "tool": TOOL, "version": VERSION, "ok": not skipped, "action": "restore-lifecycle", "dryRun": dry_run,
+        "quarantine": str(path), "files": rows, "warnings": [], "error": error,
+    }
+    return report, EXIT_REFUSED if skipped else EXIT_OK
 
 
 def failure_report(exc: WizardError) -> dict:
@@ -2051,14 +2916,44 @@ def _interactive(args: argparse.Namespace, env: Mapping[str, str], ask: Callable
         raise CancelledError("cancelled; nothing was changed")
     return Options(install_root=root, mode=mode, server_url=server_url, allow_insecure_local=args.allow_insecure_local,
                    org_pack=org_pack, org_pack_sha256=sha, providers=providers,
-                   replace_existing=args.replace_existing, dry_run=args.dry_run)
+                   replace_existing=args.replace_existing, dry_run=args.dry_run,
+                   claude_config_dirs=args.claude_config_dir, lifecycle_rules=args.lifecycle_rules,
+                   apply_lifecycle=args.apply_lifecycle)
 
 
 # ---------------------------------------------------------------------------
 # Output and CLI
 # ---------------------------------------------------------------------------
 
+def _render_lifecycle(life: dict) -> list[str]:
+    state = "applied" if life["applied"] else "preview only; nothing they match was changed"
+    lines = [f"  MCP lifecycle  : {life['rules']} rule(s) from {life['location']} ({state})"]
+    for group in ("planned", "protected", "skipped_missing_successor", "skipped"):
+        for row in life[group]:
+            text = (f"    {row['status']:25} {row['action']} '{row['serverName']}' ({row['scope']}"
+                    + (f" {row['project']}" if row["project"] else "") + f") in {row['configPath']}, rule "
+                    f"'{row['ruleId']}'")
+            if row["detail"]:
+                text += f": {row['detail']}"
+            lines.append(text)
+    if life["quarantine"]:
+        lines.append(f"    Quarantine file: {life['quarantine']} (undo with --restore-lifecycle)")
+    return lines
+
+
 def render_text(report: dict) -> str:
+    if report.get("action") == "restore-lifecycle":
+        lines = ["Helen MCP lifecycle restore" + (" (dry run; nothing was written):" if report["dryRun"] else ":")]
+        if not report["ok"]:
+            lines.insert(0, f"Helen restore finished with problems: {report['error']['message']}.")
+        for row in report["files"]:
+            text = f"  {row['status']:24} {row['configPath']}"
+            if row["safetyBackup"]:
+                text += f"  (backup: {row['safetyBackup']})"
+            if row["detail"]:
+                text += f"\n      {row['detail']}"
+            lines.append(text)
+        return "\n".join(lines)
     if not report["ok"] and "seats" not in report:
         error = report["error"]
         tail = "" if error["code"] == "cancelled" else "\nNothing was left half-written."
@@ -2089,6 +2984,8 @@ def render_text(report: dict) -> str:
         lines.append(text)
     if not report["seats"]:
         lines.append("  No AI seats selected.")
+    if report.get("lifecycle"):
+        lines.extend(_render_lifecycle(report["lifecycle"]))
     lines.extend(f"  Note: {w}" for w in report["warnings"])
     if report["action"] == "setup" and report["seats"] and not report["dryRun"]:
         lines.append("Restart any open Claude Code, Codex or Gemini sessions to load the Helen MCP servers.")
@@ -2141,8 +3038,20 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Expected Org Pack SHA-256 (64 hexadecimal characters, either case).")
     parser.add_argument("--providers", type=_providers_arg, metavar="LIST",
                         help="AI seats to wire: claude,codex,gemini (comma list), all, none, or detected (default).")
+    parser.add_argument("--claude-config-dir", action="append", default=None, metavar="DIR",
+                        help="Claude Code config folder to wire or unwire; repeat it for several (default: "
+                             "CLAUDE_CONFIG_DIR, or your home folder).")
     parser.add_argument("--replace-existing", action="store_true",
-                        help="Take over helen, mnemonic-vault and gut-layer entries that another setup created.")
+                        help="Take over a helen, mnemonic or gut entry that another Helen install wrote. An entry "
+                             "Helen did not write is never overwritten; retire or replace it with an Org Pack "
+                             "mcp-lifecycle.json rule and --apply-lifecycle.")
+    parser.add_argument("--lifecycle-rules", metavar="FILE",
+                        help="Local mcp-lifecycle.json (schema helen.mcp-lifecycle/1), when the Org Pack has none.")
+    parser.add_argument("--apply-lifecycle", action="store_true",
+                        help="Apply the MCP lifecycle rules (default: preview them only). Every entry removed is kept "
+                             "in a quarantine file under State.")
+    parser.add_argument("--restore-lifecycle", metavar="QUARANTINE_JSON",
+                        help="Put back the seat configs an applied lifecycle run changed, from its quarantine file.")
     parser.add_argument("--unwire", action="store_true",
                         help="Remove this install's MCP entries from the seat configs (used by the uninstaller).")
     parser.add_argument("--dry-run", action="store_true", help="Validate and print the plan; write nothing.")
@@ -2163,10 +3072,17 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
 
     code = EXIT_OK
     try:
-        if args.unwire:
+        if args.restore_lifecycle is not None:
+            if args.unwire or args.apply_lifecycle or args.lifecycle_rules or args.org_pack or args.claude_config_dir:
+                raise UsageError("--restore-lifecycle runs on its own; pass only --dry-run and --json with it")
+            report, code = run_restore(args.restore_lifecycle, args.dry_run)
+        elif args.unwire:
+            if args.apply_lifecycle or args.lifecycle_rules:
+                raise UsageError("--unwire removes only this install's own entries; the MCP lifecycle options do not "
+                                 "apply to it")
             root = args.install_root if args.install_root is not None else default_install_root(environ)
             providers = list(PROVIDER_ORDER) if args.providers is None else args.providers
-            report, code = run_unwire(root, providers, environ, args.dry_run)
+            report, code = run_unwire(root, providers, environ, args.dry_run, args.claude_config_dir)
         else:
             if args.non_interactive:
                 opts = Options(
@@ -2175,7 +3091,9 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
                     mode=args.mode or "local-only", server_url=args.server_url,
                     allow_insecure_local=args.allow_insecure_local, org_pack=args.org_pack,
                     org_pack_sha256=args.org_pack_sha256, providers=args.providers,
-                    replace_existing=args.replace_existing, dry_run=args.dry_run)
+                    replace_existing=args.replace_existing, dry_run=args.dry_run,
+                    claude_config_dirs=args.claude_config_dir, lifecycle_rules=args.lifecycle_rules,
+                    apply_lifecycle=args.apply_lifecycle)
             else:
                 prompt = ask
                 if prompt is None:

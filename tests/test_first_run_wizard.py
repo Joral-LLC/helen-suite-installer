@@ -40,7 +40,7 @@ DRIVE = "".join(["C", ":"])
 HOST = "".join(["p", "o", "wer", "s", "hell"])  # the banned scripting host
 SHORT_HOST = "".join(["p", "w", "sh"])
 EXT = "".join([".", "p", "s1"])
-HELEN_NAMES = ("helen", "mnemonic-vault", "gut-layer")
+HELEN_NAMES = ("helen", "mnemonic", "gut")
 ALLOWED_ENTRY_ENV = {"HELEN_HOME", "HELEN_STATE_DIR", "HELEN_MODE", "HELEN_SERVER_URL", "HELEN_WIRED_BY"}
 UNC_PREFIX = BS + BS  # assembled so this file holds no literal network path
 
@@ -977,7 +977,7 @@ class SeatMergeTests(unittest.TestCase):
             servers = self.box.load(pid)["mcpServers" if pid != "codex" else "mcp_servers"]
             self.assertEqual(list(servers), list(HELEN_NAMES))
 
-    def test_entries_from_another_setup_are_kept_unless_replaced(self):
+    def test_unknown_foreign_entries_are_never_overwritten_not_even_with_replace_existing(self):
         foreign = {"command": "node", "args": ["other-helen.js"]}
         self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": foreign}}))
         code, report = self.box.setup("--providers", "gemini")
@@ -986,12 +986,56 @@ class SeatMergeTests(unittest.TestCase):
         self.assertEqual(servers["helen"], foreign)
         self.assertEqual(set(servers), set(HELEN_NAMES))
         self.assertEqual(report["seats"][0]["kept"], ["helen"])
-        self.assertTrue(any("--replace-existing" in w for w in report["warnings"]))
+        self.assertTrue(any("never overwritten blindly" in w for w in report["warnings"]), report["warnings"])
+
+        codex_text = '[mcp_servers.gut]\ncommand = "uvx"\nargs = ["example-cad-bridge"]\n'
+        self.box.write(self.box.config("codex"), codex_text)
+        code, report = self.box.setup("--providers", "codex,gemini", "--replace-existing")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], foreign)
+        self.assertEqual(self.box.load("codex")["mcp_servers"]["gut"], {"command": "uvx", "args": ["example-cad-bridge"]})
+        self.assertTrue(self.box.config("codex").read_text(encoding="utf-8").startswith(codex_text))
+        self.assertEqual([s["kept"] for s in report["seats"]], [["gut"], ["helen"]])
+        notes = [w for w in report["warnings"] if w.startswith("kept the existing")]
+        self.assertEqual(len(notes), 2, report["warnings"])
+        for note in notes:
+            self.assertIn("never overwritten blindly, not even with --replace-existing", note)
+            self.assertIn("mcp-lifecycle.json", note)
+            self.assertIn("--apply-lifecycle", note)
+
+    def test_replace_existing_takes_over_only_an_entry_another_helen_install_wrote(self):
+        other_root = self.box.base / "Other Helen"
+        other = WIZ.seat_entry(WIZ.PROVIDERS["gemini"],
+                               WIZ.mcp_server_specs(other_root, other_root / "State", "local-only", None)["helen"])
+        self.assertTrue(WIZ.helen_wired(other))
+        self.assertFalse(WIZ.owned_by_install(other, self.box.install_root, "helen"))
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": other}}))
+        code, report = self.box.setup("--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], other)
+        self.assertTrue(any("another Helen install created it (rerun with --replace-existing" in w
+                            for w in report["warnings"]), report["warnings"])
 
         code, report = self.box.setup("--providers", "gemini", "--replace-existing")
         self.assertEqual(code, 0, report)
         self.assert_helen_entry(self.box.load("gemini")["mcpServers"]["helen"])
         self.assertEqual(report["seats"][0]["kept"], [])
+        self.assertTrue(any(w.startswith("took over the 'helen' entry") for w in report["warnings"]))
+
+    def test_replace_existing_never_takes_over_a_protected_helen_entry(self):
+        other_root = self.box.base / "dev-sandbox-runtime"
+        other = WIZ.seat_entry(WIZ.PROVIDERS["gemini"],
+                               WIZ.mcp_server_specs(other_root, other_root / "State", "local-only", None)["helen"])
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": other}}))
+        rules = self.box.write(self.box.base / "rules" / "mcp-lifecycle.json", json.dumps(
+            {"schema": "helen.mcp-lifecycle/1", "protectedPathFragments": ["/dev-sandbox-runtime/"], "rules": []}))
+        self.assertTrue(rules)
+        code, report = self.box.setup("--providers", "gemini", "--replace-existing", "--lifecycle-rules",
+                                      self.box.base / "rules" / "mcp-lifecycle.json")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], other)
+        self.assertTrue(any("protect" in w and "dev-sandbox-runtime" in w for w in report["warnings"]),
+                        report["warnings"])
 
     def test_own_entries_follow_a_mode_change(self):
         self.assertEqual(self.box.setup("--providers", "claude,codex")[0], 0)
@@ -999,7 +1043,7 @@ class SeatMergeTests(unittest.TestCase):
                                       "--providers", "claude,codex")
         self.assertEqual(code, 0, report)
         self.assertEqual([s["status"] for s in report["seats"]], ["updated", "updated"])
-        self.assertEqual(self.box.load("claude")["mcpServers"]["gut-layer"]["env"]["HELEN_MODE"], "server")
+        self.assertEqual(self.box.load("claude")["mcpServers"]["gut"]["env"]["HELEN_MODE"], "server")
         codex = self.box.load("codex")["mcp_servers"]
         self.assertEqual(codex["helen"]["env"]["HELEN_SERVER_URL"], "https://helen.example.com")
         self.assertEqual(set(codex), set(HELEN_NAMES))
@@ -1110,6 +1154,708 @@ class SeatMergeTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Canonical server keys (helen, mnemonic, gut) and the alpha-key fold
+# ---------------------------------------------------------------------------
+
+def own_entry(provider: str, root: Path, canonical: str) -> dict:
+    """The entry this wizard writes for root under the given canonical key."""
+    spec = WIZ.mcp_server_specs(root, root / "State", "local-only", None)[canonical]
+    return WIZ.seat_entry(WIZ.PROVIDERS[provider], spec)
+
+
+class CanonicalNameTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox(self)
+        self.root = self.box.install_root
+
+    def test_server_keys_are_canonical_and_install_folders_are_unchanged(self):
+        self.assertEqual(WIZ.HELEN_SERVER_NAMES, ("helen", "mnemonic", "gut"))
+        self.assertEqual(WIZ.MCP_ENTRYPOINTS, {"helen": ("launcher", "mcp_server.py"),
+                                               "mnemonic": ("mnemonic-vault", "mcp_server.py"),
+                                               "gut": ("gut-layer", "mcp_server.py")})
+        self.assertEqual(WIZ.LEGACY_SERVER_NAMES, {"mnemonic-vault": "mnemonic", "gut-layer": "gut"})
+        specs = WIZ.mcp_server_specs(self.root, self.root / "State", "local-only", None)
+        self.assertEqual(specs["mnemonic"]["args"][-1], str(self.root / "mnemonic-vault" / "mcp_server.py"))
+        self.assertEqual(specs["gut"]["args"][-1], str(self.root / "gut-layer" / "mcp_server.py"))
+        code, report = self.box.setup("--providers", "none")
+        self.assertEqual(code, 0, report)
+        config = json.loads((self.box.state_dir / "helen-config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["mcpServers"], ["helen", "mnemonic", "gut"])
+        self.assertTrue((self.box.state_dir / "mnemonic-vault").is_dir())
+        self.assertTrue((self.box.state_dir / "gut-layer").is_dir())
+
+    def test_an_alpha_key_counts_as_own_only_with_its_own_entry_script(self):
+        mnemonic = own_entry("gemini", self.root, "mnemonic")
+        self.assertTrue(WIZ.owned_by_install(mnemonic, self.root, "mnemonic-vault"))
+        self.assertTrue(WIZ.owned_by_install(own_entry("gemini", self.root, "gut"), self.root, "gut-layer"))
+        self.assertFalse(WIZ.owned_by_install(mnemonic, self.root, "gut-layer"))
+        self.assertFalse(WIZ.owned_by_install(own_entry("gemini", self.root, "helen"), self.root, "mnemonic-vault"))
+        other = own_entry("gemini", self.box.base / "Other Helen", "mnemonic")
+        self.assertFalse(WIZ.owned_by_install(other, self.root, "mnemonic-vault"))
+
+    def test_owned_alpha_entries_fold_into_the_new_keys(self):
+        claude = {"mcpServers": {"other": {"command": "node"},
+                                 "mnemonic-vault": own_entry("claude", self.root, "mnemonic"),
+                                 "gut-layer": own_entry("claude", self.root, "gut")}}
+        self.box.write(self.box.config("claude"), json.dumps(claude))
+        codex = (WIZ._toml_table("mnemonic-vault", own_entry("codex", self.root, "mnemonic"), "\n") + "\n"
+                 + WIZ._toml_table("gut-layer", own_entry("codex", self.root, "gut"), "\n"))
+        self.box.write(self.box.config("codex"), codex)
+        code, report = self.box.setup("--providers", "claude,codex")
+        self.assertEqual(code, 0, report)
+        servers = self.box.load("claude")["mcpServers"]
+        self.assertEqual(list(servers), ["other", *HELEN_NAMES])
+        self.assertEqual(servers["mnemonic"], claude["mcpServers"]["mnemonic-vault"])
+        self.assertEqual(set(self.box.load("codex")["mcp_servers"]), set(HELEN_NAMES))
+        folded = [w for w in report["warnings"] if w.startswith("folded this install's alpha")]
+        self.assertEqual(len(folded), 4, report["warnings"])
+        code, report = self.box.setup("--providers", "claude,codex")
+        self.assertEqual([s["status"] for s in report["seats"]], ["unchanged", "unchanged"])
+
+    def test_foreign_alpha_entries_are_never_touched(self):
+        foreign = {"command": "node", "args": ["legacy-relay/vault.js"]}
+        other_helen = own_entry("gemini", self.box.base / "Other Helen", "gut")
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"mnemonic-vault": foreign,
+                                                                            "gut-layer": other_helen}}))
+        for argv in (("--providers", "gemini"), ("--providers", "gemini", "--replace-existing")):
+            with self.subTest(argv=argv):
+                code, report = self.box.setup(*argv)
+                self.assertEqual(code, 0, report)
+                servers = self.box.load("gemini")["mcpServers"]
+                self.assertEqual((servers["mnemonic-vault"], servers["gut-layer"]), (foreign, other_helen))
+                self.assertEqual(set(servers), {"mnemonic-vault", "gut-layer", *HELEN_NAMES})
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"], {"mnemonic-vault": foreign, "gut-layer": other_helen})
+
+    def test_an_own_alpha_entry_stays_while_a_foreign_entry_keeps_its_new_key(self):
+        foreign = {"command": "uvx", "args": ["example-cad-bridge"]}
+        legacy = own_entry("gemini", self.root, "mnemonic")
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"mnemonic": foreign,
+                                                                            "mnemonic-vault": legacy}}))
+        code, report = self.box.setup("--providers", "gemini")
+        self.assertEqual(code, 0, report)
+        servers = self.box.load("gemini")["mcpServers"]
+        self.assertEqual((servers["mnemonic"], servers["mnemonic-vault"]), (foreign, legacy))
+        self.assertEqual(report["seats"][0]["kept"], ["mnemonic"])
+
+    def test_unwire_removes_owned_alpha_entries_too(self):
+        legacy = {"mnemonic-vault": own_entry("gemini", self.root, "mnemonic"),
+                  "gut-layer": own_entry("gemini", self.root, "gut"), "other": {"command": "node"}}
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": legacy}))
+        self.box.write(self.box.config("codex"), WIZ._toml_table("gut-layer", own_entry("codex", self.root, "gut"), "\n"))
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "codex,gemini")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([s["status"] for s in report["seats"]], ["removed", "removed"])
+        self.assertEqual(self.box.load("gemini")["mcpServers"], {"other": {"command": "node"}})
+        self.assertEqual(self.box.load("codex").get("mcp_servers", {}), {})
+
+
+# ---------------------------------------------------------------------------
+# Claude Code: several config folders and per-project MCP maps
+# ---------------------------------------------------------------------------
+
+class ClaudeScopeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox(self)
+        self.root = self.box.install_root
+        self.seat_a = self.box.base / "seats" / "seat-a"
+        self.seat_b = self.box.base / "seats" / "seat-b"
+        for folder in (self.seat_a, self.seat_b):
+            folder.mkdir(parents=True)
+
+    def load(self, folder: Path) -> dict:
+        return json.loads((folder / ".claude.json").read_text(encoding="utf-8"))
+
+    def test_repeatable_claude_config_dir_wires_each_folder_once(self):
+        self.box.write(self.seat_b / ".claude.json", json.dumps({"theme": "dark"}))
+        twin = str(self.seat_a) + os.sep
+        if os.name == "nt":
+            twin = twin.upper()
+        code, report = self.box.setup("--providers", "claude", "--claude-config-dir", self.seat_a,
+                                      "--claude-config-dir", self.seat_b, "--claude-config-dir", twin)
+        self.assertEqual(code, 0, report)
+        self.assertEqual([(s["configPath"], s["status"]) for s in report["seats"]],
+                         [(str(self.seat_a / ".claude.json"), "created"), (str(self.seat_b / ".claude.json"), "updated")])
+        for folder in (self.seat_a, self.seat_b):
+            self.assertEqual(list(self.load(folder)["mcpServers"]), list(HELEN_NAMES))
+        self.assertEqual(self.load(self.seat_b)["theme"], "dark")
+        self.assertFalse(self.box.config("claude").exists())
+        config = json.loads((self.box.state_dir / "helen-config.json").read_text(encoding="utf-8"))
+        self.assertEqual([s["config"] for s in config["seats"]],
+                         [str(self.seat_a / ".claude.json"), str(self.seat_b / ".claude.json")])
+
+        code, report = self.box.run("--unwire", "--non-interactive", "--claude-config-dir", self.seat_a,
+                                    "--claude-config-dir", self.seat_b)
+        self.assertEqual(code, 0, report)
+        claude_rows = [s for s in report["seats"] if s["provider"] == "claude"]
+        self.assertEqual([s["status"] for s in claude_rows], ["removed", "removed"])
+        for folder in (self.seat_a, self.seat_b):
+            self.assertEqual(self.load(folder)["mcpServers"], {})
+
+    def test_the_uninstaller_unwire_also_cleans_the_recorded_claude_folders(self):
+        code, report = self.box.setup("--providers", "claude", "--claude-config-dir", self.seat_a,
+                                      "--claude-config-dir", self.seat_b)
+        self.assertEqual(code, 0, report)
+        foreign = {"command": "node", "args": ["legacy-relay/helen.js"]}
+        data = self.load(self.seat_b)
+        data["mcpServers"]["other-helen"] = foreign
+        self.box.write(self.seat_b / ".claude.json", json.dumps(data))
+        code, report = self.box.run("--unwire", "--non-interactive")  # exactly what helen-suite.iss runs
+        self.assertEqual(code, 0, report)
+        claude_rows = [(s["configPath"], s["status"]) for s in report["seats"] if s["provider"] == "claude"]
+        self.assertEqual(claude_rows, [(str(self.box.config("claude")), "unchanged"),
+                                       (str(self.seat_a / ".claude.json"), "removed"),
+                                       (str(self.seat_b / ".claude.json"), "removed")])
+        self.assertEqual(self.load(self.seat_a)["mcpServers"], {})
+        self.assertEqual(self.load(self.seat_b)["mcpServers"], {"other-helen": foreign})
+
+    def test_a_recorded_claude_folder_that_became_a_link_is_skipped_with_a_warning(self):
+        code, report = self.box.setup("--providers", "claude", "--claude-config-dir", self.seat_a)
+        self.assertEqual(code, 0, report)
+        moved = self.box.base / "moved-seat"
+        self.seat_a.rename(moved)
+        make_link(self.seat_a, moved)
+        before = (moved / ".claude.json").read_bytes()
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "claude")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([s["configPath"] for s in report["seats"]], [str(self.box.config("claude"))])
+        self.assertTrue(any("skipped the recorded Claude Code config folder" in w for w in report["warnings"]))
+        self.assertEqual((moved / ".claude.json").read_bytes(), before)
+
+    def test_claude_config_dir_selects_claude_unless_the_list_leaves_it_out(self):
+        code, report = self.box.setup("--claude-config-dir", self.seat_a, "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([s["provider"] for s in report["seats"]], ["claude"])
+        code, report = self.box.setup("--providers", "gemini", "--claude-config-dir", self.seat_a)
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
+        self.assertIn("add claude to --providers", report["error"]["message"])
+
+    def test_invalid_claude_config_dirs_are_refused_before_anything_is_written(self):
+        missing = self.box.base / "seats" / "missing"
+        cases = {"relative": ("seats", 1), "missing": (missing, 1), "dot-dot": (str(self.seat_a / ".." / "seat-b"), 1),
+                 "network": (UNC_PREFIX + "server" + BS + "share", 1), "empty": ("", 1)}
+        make_link(self.box.base / "seats" / "linked", self.seat_a)
+        cases["junction"] = (self.box.base / "seats" / "linked", 2)
+        make_link(self.box.base / "via", self.box.base / "seats")
+        cases["through a junction"] = (self.box.base / "via" / "seat-a", 2)
+        before = self.box.tree()
+        for label, (folder, expected) in cases.items():
+            with self.subTest(label):
+                code, report = self.box.setup("--providers", "claude", "--claude-config-dir", folder)
+                self.assertEqual(code, expected, report)
+                self.assertFalse(report["ok"])
+                self.assertEqual(self.box.tree(), before)
+                code, report = self.box.run("--unwire", "--non-interactive", "--claude-config-dir", folder)
+                self.assertEqual(code, expected, report)
+
+    def test_setup_never_wires_project_maps_and_reports_a_shadowing_entry(self):
+        project = str(self.box.base / "example-project")
+        quiet = str(self.box.base / "quiet-project")
+        shadow = {"command": "node", "args": ["legacy-relay/helen.js"]}
+        original = {"projects": {project: {"allowedTools": [], "mcpServers": {"helen": shadow}},
+                                 quiet: {"allowedTools": ["Read"]}}}
+        self.box.write(self.box.config("claude"), json.dumps(original))
+        code, report = self.box.setup("--providers", "claude")
+        self.assertEqual(code, 0, report)
+        data = self.box.load("claude")
+        self.assertEqual(data["projects"], original["projects"])
+        self.assertEqual(list(data["mcpServers"]), list(HELEN_NAMES))
+        notes = [w for w in report["warnings"] if "Claude Code project" in w]
+        self.assertEqual(len(notes), 1, report["warnings"])
+        self.assertIn(project, notes[0])
+        self.assertIn("left untouched", notes[0])
+
+    def test_unwire_removes_owned_entries_from_project_maps_and_keeps_numbers_exact(self):
+        project = str(self.box.base / "example-project")
+        foreign = {"command": "node", "args": ["legacy-relay/vault.js"]}
+        text = json.dumps({
+            "mcpServers": {"helen": own_entry("claude", self.root, "helen")},
+            "projects": {project: {"mcpServers": {"helen": own_entry("claude", self.root, "helen"),
+                                                  "gut-layer": own_entry("claude", self.root, "gut"),
+                                                  "mnemonic": foreign, "other": {"command": "uvx"}},
+                                   "lastCost": "COST"}},
+        }).replace('"COST"', "0.10000000000000000555")
+        self.box.write(self.box.config("claude"), text)
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "claude")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["seats"][0]["status"], "removed")
+        new_text = self.box.config("claude").read_text(encoding="utf-8")
+        self.assertIn("0.10000000000000000555", new_text)
+        data = json.loads(new_text)
+        self.assertEqual(data["mcpServers"], {})
+        self.assertEqual(data["projects"][project]["mcpServers"], {"mnemonic": foreign, "other": {"command": "uvx"}})
+
+    def test_unwire_cleans_a_project_map_even_without_top_level_entries(self):
+        project = str(self.box.base / "example-project")
+        self.box.write(self.box.config("claude"), json.dumps(
+            {"projects": {project: {"mcpServers": {"gut": own_entry("claude", self.root, "gut")}}}}))
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "claude")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("claude"), {"projects": {project: {"mcpServers": {}}}})
+
+
+# ---------------------------------------------------------------------------
+# Org Pack MCP lifecycle rules: schema, preview, apply, quarantine, restore
+# ---------------------------------------------------------------------------
+
+LEGACY_RELAY = {"command": "node", "args": ["legacy-relay/server.js"], "env": {"RELAY_MODE": "bridge"}}
+
+
+def lifecycle_doc(*rules: dict, **extra) -> dict:
+    return {"schema": "helen.mcp-lifecycle/1", **extra, "rules": list(rules)}
+
+
+def retire_rule(**changes) -> dict:
+    rule = {"id": "retire-legacy-relay", "action": "retire", "serverName": "legacy-relay",
+            "match": {"argsContains": "legacy-relay/server.js"}, "reason": "Helen replaces the legacy relay"}
+    rule.update(changes)
+    return rule
+
+
+class LifecycleSchemaTests(unittest.TestCase):
+    def parse(self, doc: object) -> object:
+        raw = doc if isinstance(doc, bytes) else json.dumps(doc).encode("utf-8")
+        return WIZ.parse_lifecycle_rules(raw, "file", "test")
+
+    def test_a_valid_document_is_parsed(self):
+        rules = self.parse(lifecycle_doc(
+            retire_rule(requiredSuccessor="helen", scopes=["codex", "claude-project"]),
+            {"id": "replace-shim", "action": "replace", "serverName": "Helen",
+             "match": {"urlPrefixes": ["https://relay.example.com/"], "envContains": {"RELAY_MODE": "shim"}},
+             "reason": "the shim becomes the Helen server"},
+            protectedNames=["Example-CAD-Bridge"], protectedPathFragments=[win("Tools", "dev-sandbox-runtime", "")]))
+        self.assertEqual([r.id for r in rules.rules], ["retire-legacy-relay", "replace-shim"])
+        self.assertEqual(rules.rules[0].scopes, ("codex", "claude-project"))
+        self.assertEqual(rules.rules[1].scopes, WIZ.LIFECYCLE_SCOPES)
+        self.assertEqual(rules.protected_names, frozenset({"example-cad-bridge"}))
+        self.assertEqual(rules.protected_fragments, ("tools/dev-sandbox-runtime/",))
+        self.assertEqual(len(rules.sha256), 64)
+
+    def test_invalid_documents_are_refused(self):
+        cases = {
+            "wrong schema": {"schema": "helen.mcp-lifecycle/2", "rules": []},
+            "unknown top key": lifecycle_doc(extra=True),
+            "rules missing": {"schema": "helen.mcp-lifecycle/1"},
+            "rules not a list": {"schema": "helen.mcp-lifecycle/1", "rules": {}},
+            "protected name empty": lifecycle_doc(protectedNames=[""]),
+            "protected fragment not a string": lifecycle_doc(protectedPathFragments=[3]),
+            "rule not an object": lifecycle_doc("retire"),
+            "unknown rule key": lifecycle_doc(retire_rule(note="x")),
+            "id missing": lifecycle_doc(retire_rule(id="")),
+            "duplicate id": lifecycle_doc(retire_rule(), retire_rule(serverName="other-relay")),
+            "bad action": lifecycle_doc(retire_rule(action="delete")),
+            "server name missing": lifecycle_doc(retire_rule(serverName=" ")),
+            "replace of a foreign name": lifecycle_doc(retire_rule(action="replace")),
+            "match missing": lifecycle_doc({k: v for k, v in retire_rule().items() if k != "match"}),
+            "match empty (name only)": lifecycle_doc(retire_rule(match={})),
+            "unsupported matcher": lifecycle_doc(retire_rule(match={"nameEquals": "legacy-relay"})),
+            "matcher empty": lifecycle_doc(retire_rule(match={"commandContains": ""})),
+            "url prefixes empty": lifecycle_doc(retire_rule(match={"urlPrefixes": []})),
+            "env matcher empty": lifecycle_doc(retire_rule(match={"envContains": {}})),
+            "env matcher value empty": lifecycle_doc(retire_rule(match={"envContains": {"RELAY_MODE": ""}})),
+            "scopes empty": lifecycle_doc(retire_rule(scopes=[])),
+            "scope unknown": lifecycle_doc(retire_rule(scopes=["vscode"])),
+            "scope repeated": lifecycle_doc(retire_rule(scopes=["codex", "codex"])),
+            "reason missing": lifecycle_doc(retire_rule(reason="")),
+            "successor is itself": lifecycle_doc(retire_rule(requiredSuccessor="Legacy-Relay")),
+            "successor empty": lifecycle_doc(retire_rule(requiredSuccessor="")),
+            "not json": b"{ nope",
+            "not an object": b"[]",
+            "duplicate key": b'{"schema": "helen.mcp-lifecycle/1", "rules": [], "rules": []}',
+        }
+        for label, doc in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(WIZ.LifecycleError):
+                    self.parse(doc)
+
+    def test_rules_file_gets_the_local_pack_path_checks(self):
+        box = Sandbox(self)
+        good = box.base / "rules" / "mcp-lifecycle.json"
+        box.write(good, json.dumps(lifecycle_doc(retire_rule())))
+        self.assertEqual(WIZ.load_lifecycle_file(str(good)).source, "file")
+        box.write(box.base / "rules" / "rules.txt", json.dumps(lifecycle_doc()))
+        box.write(box.base / "rules" / "big.json", b" " * (WIZ.MAX_LIFECYCLE_BYTES + 1))
+        cases = {"not .json": (box.base / "rules" / "rules.txt", 2),
+                 "too large": (box.base / "rules" / "big.json", 2),
+                 "network": (UNC_PREFIX + "server" + BS + "share" + BS + "mcp-lifecycle.json", 2),
+                 "missing": (box.base / "rules" / "absent.json", 1)}
+        before = box.tree()
+        for label, (path, expected) in cases.items():
+            with self.subTest(label):
+                code, report = box.setup("--providers", "none", "--lifecycle-rules", path)
+                self.assertEqual(code, expected, report)
+                self.assertEqual(box.tree(), before)
+        with mock.patch.object(WIZ, "_drive_is_remote", return_value=True):
+            code, report = box.setup("--providers", "none", "--lifecycle-rules", good)
+        self.assertEqual((code, report["error"]["code"]), (2, "lifecycle"), report)
+        self.assertIn("mapped network drive", report["error"]["message"])
+
+    def test_matching_needs_every_named_signature(self):
+        def rule(match: dict) -> object:
+            return self.parse(lifecycle_doc(retire_rule(match=match))).rules[0]
+
+        entry = {"command": win(DRIVE, "Tools", "Node", "node.exe"), "args": ["--port", win("LEGACY-RELAY", "server.js")],
+                 "url": "https://relay.example.com/mcp", "env": {"RELAY_MODE": "Bridge"}}
+        matching = ({"commandContains": "tools/node"}, {"argsContains": "legacy-relay/server.js"},
+                    {"urlEquals": "https://relay.example.com/mcp"}, {"urlPrefixes": ["https://relay.example.com/"]},
+                    {"envContains": {"RELAY_MODE": "bridge"}},
+                    {"commandContains": "node", "envContains": {"RELAY_MODE": "bridge"}})
+        for match in matching:
+            with self.subTest(match=match):
+                self.assertTrue(WIZ.rule_matches(rule(match), entry))
+        failing = ({"commandContains": "python"}, {"argsContains": "other.js"}, {"urlEquals": "https://relay.example.com"},
+                   {"urlPrefixes": ["http://"]}, {"envContains": {"RELAY_MODE": "shim"}},
+                   {"envContains": {"OTHER": "x"}}, {"commandContains": "node", "argsContains": "other.js"})
+        for match in failing:
+            with self.subTest(match=match):
+                self.assertFalse(WIZ.rule_matches(rule(match), entry))
+        self.assertFalse(WIZ.rule_matches(rule({"commandContains": "node"}), "node"))
+
+    def test_protection_reads_cwd_command_args_and_relative_paths_joined_with_cwd(self):
+        rules = self.parse(lifecycle_doc(protectedNames=["Example-CAD-Bridge"],
+                                         protectedPathFragments=["dev-sandbox-runtime/legacy-relay"]))
+        self.assertIsNotNone(rules.protection("example-cad-bridge", {}))
+        joined = {"command": "node", "args": [win("legacy-relay", "server.js")],
+                  "cwd": win(DRIVE, "work", "Dev-Sandbox-Runtime")}
+        self.assertIsNotNone(rules.protection("legacy-relay", joined))
+        dotted = {"command": "node", "args": ["../dev-sandbox-runtime/legacy-relay/server.js"], "cwd": "/srv/tools"}
+        self.assertIsNotNone(rules.protection("legacy-relay", dotted))
+        direct = {"command": "/opt/dev-sandbox-runtime/legacy-relay/run"}
+        self.assertIsNotNone(rules.protection("legacy-relay", direct))
+        absolute = {"command": "node", "args": ["/other/legacy-relay/server.js"], "cwd": "/opt/dev-sandbox-runtime"}
+        self.assertIsNone(rules.protection("legacy-relay", absolute))
+        self.assertIsNone(rules.protection("legacy-relay", LEGACY_RELAY))
+
+
+class LifecycleFixture:
+    """Seat configs holding a legacy-relay entry in every lifecycle scope, plus a rules file."""
+
+    def __init__(self, box: Sandbox) -> None:
+        self.box = box
+        self.root = box.install_root
+        self.project = str(box.base / "example-project")
+        self.rules_path = box.base / "rules" / "mcp-lifecycle.json"
+
+    def write_rules(self, *rules: dict, **extra) -> Path:
+        self.box.write(self.rules_path, json.dumps(lifecycle_doc(*rules, **extra)))
+        return self.rules_path
+
+    def seed_all_scopes(self) -> dict[str, bytes]:
+        claude = {"mcpServers": {"legacy-relay": LEGACY_RELAY, "other": {"command": "uvx"}},
+                  "projects": {self.project: {"mcpServers": {"legacy-relay": LEGACY_RELAY}, "allowedTools": []}},
+                  "tipsCount": "TIPS"}
+        raw = {
+            "claude": self.box.write(self.box.config("claude"),
+                                     json.dumps(claude).replace('"TIPS"', "1.50")),
+            "codex": self.box.write(self.box.config("codex"),
+                                    'model = "o4-mini"\n\n[mcp_servers.legacy-relay]\ncommand = "node"\n'
+                                    'args = ["legacy-relay/server.js"]\nenv = { RELAY_MODE = "bridge" }\n'),
+            "gemini": self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"legacy-relay": LEGACY_RELAY}})),
+        }
+        return raw
+
+
+
+class LifecycleEngineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox(self)
+        self.fx = LifecycleFixture(self.box)
+        self.root = self.box.install_root
+        self.project = self.fx.project
+        self.write_rules = self.fx.write_rules
+        self.seed_all_scopes = self.fx.seed_all_scopes
+
+    def quarantine_dir(self) -> Path:
+        return self.box.state_dir / "lifecycle-quarantine"
+
+    def test_rules_are_previewed_by_default_and_nothing_they_match_changes(self):
+        self.seed_all_scopes()
+        rules = self.write_rules(retire_rule(requiredSuccessor="helen"))
+        code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules)
+        self.assertEqual(code, 0, report)
+        life = report["lifecycle"]
+        self.assertEqual((life["applied"], life["source"], life["rules"], life["quarantine"]), (False, "file", 1, None))
+        self.assertEqual(sorted(row["scope"] for row in life["planned"]),
+                         ["claude-project", "claude-top", "codex", "gemini"])
+        self.assertTrue(all(row["status"] == "planned" for row in life["planned"]))
+        self.assertEqual((life["protected"], life["skipped_missing_successor"]), ([], []))
+        self.assertEqual(self.box.load("claude")["mcpServers"]["legacy-relay"], LEGACY_RELAY)
+        self.assertEqual(self.box.load("claude")["projects"][self.project]["mcpServers"], {"legacy-relay": LEGACY_RELAY})
+        self.assertIn("legacy-relay", self.box.load("codex")["mcp_servers"])
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["legacy-relay"], LEGACY_RELAY)
+        self.assertFalse(self.quarantine_dir().exists())
+        self.assertTrue(any("previewed only" in w for w in report["warnings"]))
+        self.assertNotIn("bridge", json.dumps(life))  # entry payloads stay out of the report
+        text = WIZ.render_text(report)
+        self.assertIn("preview only", text)
+        self.assertIn("retire-legacy-relay", text)
+
+    def test_apply_retires_every_scope_and_quarantines_the_exact_payloads(self):
+        raw = self.seed_all_scopes()
+        rules = self.write_rules(retire_rule(requiredSuccessor="helen"))
+        code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        life = report["lifecycle"]
+        self.assertTrue(life["applied"])
+        self.assertEqual([row["status"] for row in life["planned"]], ["applied"] * 4)
+        claude_text = self.box.config("claude").read_text(encoding="utf-8")
+        self.assertIn('"tipsCount": 1.50', claude_text)
+        claude = json.loads(claude_text)
+        self.assertEqual(list(claude["mcpServers"]), ["other", *HELEN_NAMES])
+        self.assertEqual(claude["projects"][self.project], {"mcpServers": {}, "allowedTools": []})
+        self.assertEqual(set(self.box.load("codex")["mcp_servers"]), set(HELEN_NAMES))
+        self.assertEqual(self.box.load("codex")["model"], "o4-mini")
+        self.assertEqual(set(self.box.load("gemini")["mcpServers"]), set(HELEN_NAMES))
+
+        quarantine = Path(life["quarantine"])
+        self.assertEqual(quarantine.parent, self.quarantine_dir())
+        self.assertRegex(quarantine.name, r"^\d{8}T\d{6}Z-[0-9a-f]{8}\.json$")
+        doc = json.loads(quarantine.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], "helen.mcp-lifecycle-quarantine/1")
+        self.assertEqual(doc["rules"]["sha256"], sha256(rules.read_bytes()))
+        self.assertEqual(len(doc["entries"]), 4)
+        for entry in doc["entries"]:
+            self.assertEqual(entry["payload"], LEGACY_RELAY)
+            self.assertEqual(entry["ruleId"], "retire-legacy-relay")
+        self.assertEqual({e["scope"] for e in doc["entries"]}, {"claude-top", "claude-project", "codex", "gemini"})
+        self.assertEqual(len(doc["files"]), 3)
+        for record in doc["files"]:
+            path = Path(record["path"])
+            self.assertEqual(record["postWriteSha256"], sha256(path.read_bytes()))
+            self.assertEqual(Path(record["backup"]).read_bytes(), raw[record["provider"]])
+            self.assertEqual(record["backupSha256"], sha256(raw[record["provider"]]))
+        if os.name == "nt":
+            self.assertIn("D:P", get_sddl_dacl(quarantine))
+
+    def test_apply_in_a_dry_run_writes_nothing(self):
+        self.seed_all_scopes()
+        rules = self.write_rules(retire_rule())
+        before = self.box.snapshot()
+        code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules, "--apply-lifecycle", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.snapshot(), before)
+        self.assertFalse(report["lifecycle"]["applied"])
+        self.assertEqual(len(report["lifecycle"]["planned"]), 4)
+
+    def test_protected_entries_and_own_entries_are_never_retired(self):
+        sandbox = self.box.base / "dev-sandbox-runtime"
+        guarded = dict(LEGACY_RELAY, cwd=str(sandbox))
+        cad = {"command": "uvx", "args": ["example-cad-bridge"]}
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {
+            "legacy-relay": guarded, "example-cad-bridge": cad, "helen": own_entry("gemini", self.root, "helen")}}))
+        rules = self.write_rules(
+            retire_rule(),
+            {"id": "retire-cad", "action": "retire", "serverName": "Example-CAD-Bridge",
+             "match": {"commandContains": "uvx"}, "reason": "moved into Helen"},
+            {"id": "retire-own", "action": "retire", "serverName": "helen",
+             "match": {"commandContains": "python"}, "reason": "never applies to this install's own entry"},
+            protectedNames=["example-cad-bridge"], protectedPathFragments=["dev-sandbox-runtime/legacy-relay"])
+        code, report = self.box.setup("--providers", "gemini", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        life = report["lifecycle"]
+        self.assertEqual(life["planned"], [])
+        self.assertEqual(sorted(row["serverName"] for row in life["protected"]), ["example-cad-bridge", "legacy-relay"])
+        self.assertEqual([row["status"] for row in life["skipped"]], ["skipped_own_entry"])
+        servers = self.box.load("gemini")["mcpServers"]
+        self.assertEqual((servers["legacy-relay"], servers["example-cad-bridge"]), (guarded, cad))
+        self.assertIsNone(life["quarantine"])
+        self.assertFalse(self.quarantine_dir().exists())
+
+    def test_a_missing_successor_skips_the_rule(self):
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"legacy-relay": LEGACY_RELAY}}))
+        self.box.write(self.box.config("claude"), json.dumps({"mcpServers": {"legacy-relay": LEGACY_RELAY,
+                                                                             "legacy-successor": {"command": "uvx"}}}))
+        rules = self.write_rules(retire_rule(requiredSuccessor="Legacy-Successor"))
+        code, report = self.box.setup("--providers", "claude,gemini", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        life = report["lifecycle"]
+        self.assertEqual([(r["provider"], r["status"]) for r in life["planned"]], [("claude", "applied")])
+        self.assertEqual([(r["provider"], r["status"]) for r in life["skipped_missing_successor"]],
+                         [("gemini", "skipped_missing_successor")])
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["legacy-relay"], LEGACY_RELAY)
+        self.assertNotIn("legacy-relay", self.box.load("claude")["mcpServers"])
+
+    def test_a_successor_another_rule_removes_counts_as_missing(self):
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {
+            "legacy-relay": LEGACY_RELAY, "legacy-successor": {"command": "uvx", "args": ["old"]}}}))
+        rules = self.write_rules(retire_rule(requiredSuccessor="legacy-successor"),
+                                 {"id": "retire-successor", "action": "retire", "serverName": "legacy-successor",
+                                  "match": {"argsContains": "old"}, "reason": "also old"})
+        code, report = self.box.setup("--providers", "gemini", "--lifecycle-rules", rules)
+        self.assertEqual(code, 0, report)
+        life = report["lifecycle"]
+        self.assertEqual([r["ruleId"] for r in life["planned"]], ["retire-successor"])
+        self.assertEqual([r["ruleId"] for r in life["skipped_missing_successor"]], ["retire-legacy-relay"])
+
+    def test_scopes_limit_where_a_rule_applies(self):
+        self.seed_all_scopes()
+        rules = self.write_rules(retire_rule(scopes=["claude-project", "codex"]))
+        code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(sorted(r["scope"] for r in report["lifecycle"]["planned"]), ["claude-project", "codex"])
+        self.assertEqual(self.box.load("claude")["mcpServers"]["legacy-relay"], LEGACY_RELAY)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["legacy-relay"], LEGACY_RELAY)
+        self.assertNotIn("legacy-relay", self.box.load("codex")["mcp_servers"])
+
+    def test_a_replace_rule_takes_over_a_matched_foreign_helen_entry_only_when_applied(self):
+        shim = {"command": "node", "args": ["legacy-relay/helen-shim.js"]}
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": shim}}))
+        self.box.write(self.box.config("claude"), json.dumps(
+            {"projects": {self.project: {"mcpServers": {"helen": shim}}}}))
+        rules = self.write_rules({"id": "replace-shim", "action": "replace", "serverName": "helen",
+                                  "match": {"argsContains": "helen-shim.js"}, "reason": "the shim became Helen"})
+        code, report = self.box.setup("--providers", "claude,gemini", "--replace-existing", "--lifecycle-rules", rules)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], shim)
+        self.assertTrue(any("lifecycle rule 'replace-shim' would replace it" in w for w in report["warnings"]),
+                        report["warnings"])
+
+        code, report = self.box.setup("--providers", "claude,gemini", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], own_entry("gemini", self.root, "helen"))
+        self.assertEqual(self.box.load("claude")["projects"][self.project]["mcpServers"], {})
+        doc = json.loads(Path(report["lifecycle"]["quarantine"]).read_text(encoding="utf-8"))
+        self.assertEqual([(e["scope"], e["action"], e["payload"]) for e in doc["entries"]],
+                         [("claude-project", "replace", shim), ("gemini", "replace", shim)])
+
+    def test_org_pack_rules_are_used_and_never_mixed_with_a_rules_file(self):
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"legacy-relay": LEGACY_RELAY}}))
+        rules = json.dumps(lifecycle_doc(retire_rule())).encode("utf-8")
+        data = make_zip({"org-pack.json": b'{"name": "Example Org"}', "mcp-lifecycle.json": rules})
+        path = self.box.base / "packs" / "org.zip"
+        self.box.write(path, data)
+        code, report = self.box.setup("--providers", "gemini", "--org-pack", path, "--org-pack-sha256", sha256(data))
+        self.assertEqual(code, 0, report)
+        life = report["lifecycle"]
+        self.assertEqual((life["source"], life["sha256"], len(life["planned"])), ("org-pack", sha256(rules), 1))
+        code, report = self.box.setup("--providers", "gemini", "--org-pack", path, "--org-pack-sha256", sha256(data),
+                                      "--lifecycle-rules", self.write_rules(retire_rule()))
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
+        broken = make_zip({"org-pack.json": b"{}", "mcp-lifecycle.json": json.dumps(lifecycle_doc(
+            retire_rule(match={}))).encode("utf-8")})
+        self.box.write(self.box.base / "packs" / "broken.zip", broken)
+        before = self.box.snapshot()
+        code, report = self.box.setup("--providers", "gemini", "--org-pack", self.box.base / "packs" / "broken.zip",
+                                      "--org-pack-sha256", sha256(broken), "--apply-lifecycle")
+        self.assertEqual((code, report["error"]["code"]), (2, "lifecycle"), report)
+        self.assertIn("server name alone", report["error"]["message"])
+        self.assertEqual(self.box.snapshot(), before)
+
+    def test_apply_needs_rules_and_unwire_refuses_lifecycle_options(self):
+        code, report = self.box.setup("--providers", "none", "--apply-lifecycle")
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
+        code, report = self.box.run("--unwire", "--non-interactive", "--apply-lifecycle")
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
+
+    def test_a_failed_quarantine_write_rolls_back_every_seat_change(self):
+        self.seed_all_scopes()
+        rules = self.write_rules(retire_rule())
+        before = self.box.snapshot()
+        with mock.patch.object(WIZ, "quarantine_document", side_effect=WIZ.SeatConfigError("quarantine refused")):
+            code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual((code, report["error"]["code"]), (2, "seat-config"), report)
+        self.assertIn("rolled back", report["error"]["message"])
+        after = {k: v for k, v in self.box.snapshot().items() if ".bak-" not in k}
+        self.assertEqual(after, before)
+        self.assertFalse(self.quarantine_dir().exists())
+
+
+class LifecycleRestoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.box = Sandbox(self)
+        fixture = LifecycleFixture(self.box)
+        self.raw = fixture.seed_all_scopes()
+        rules = fixture.write_rules(retire_rule())
+        code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        self.quarantine = Path(report["lifecycle"]["quarantine"])
+
+    def restore(self, *extra: object) -> tuple[int, dict]:
+        return self.box.run("--restore-lifecycle", self.quarantine, *extra)
+
+    def test_dry_run_checks_every_file_and_writes_nothing(self):
+        before = self.box.snapshot()
+        code, report = self.restore("--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([row["status"] for row in report["files"]], ["would_restore"] * 3)
+        self.assertEqual(self.box.snapshot(), before)
+
+    def test_restore_puts_back_every_seat_config(self):
+        code, report = self.restore()
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["action"], "restore-lifecycle")
+        self.assertEqual([row["status"] for row in report["files"]], ["restored"] * 3)
+        for pid, raw in self.raw.items():
+            self.assertEqual(self.box.config(pid).read_bytes(), raw, pid)
+        for row in report["files"]:
+            self.assertTrue(Path(row["safetyBackup"]).is_file())
+        code, report = self.restore()  # a second restore finds the files changed since the run
+        self.assertEqual(code, 2, report)
+        self.assertEqual([row["status"] for row in report["files"]], ["skipped_modified"] * 3)
+        self.assertIn("Helen restore finished with problems", WIZ.render_text(report))
+
+    def test_a_modified_or_oversized_file_is_skipped_and_the_others_are_restored(self):
+        gemini = self.box.config("gemini")
+        gemini.write_bytes(gemini.read_bytes() + b" ")
+        codex = self.box.config("codex")
+        codex.write_bytes(codex.read_bytes() + b"#" * (WIZ.MAX_RESTORE_BYTES + 1))
+        edited = (gemini.read_bytes(), codex.read_bytes())
+        code, report = self.restore()
+        self.assertEqual(code, 2, report)
+        self.assertEqual({row["provider"]: row["status"] for row in report["files"]},
+                         {"claude": "restored", "codex": "skipped_oversized", "gemini": "skipped_modified"})
+        self.assertIn("2 of 3", report["error"]["message"])
+        self.assertEqual(self.box.config("claude").read_bytes(), self.raw["claude"])
+        self.assertEqual((gemini.read_bytes(), codex.read_bytes()), edited)
+
+    def test_a_changed_backup_is_never_restored(self):
+        doc = json.loads(self.quarantine.read_text(encoding="utf-8"))
+        backup = Path(doc["files"][0]["backup"])
+        backup.write_bytes(b"{}\n")
+        code, report = self.restore()
+        self.assertEqual(code, 2, report)
+        self.assertEqual(report["files"][0]["status"], "skipped_backup_modified")
+        backup.unlink()
+        code, report = self.restore("--dry-run")
+        self.assertEqual(report["files"][0]["status"], "skipped_backup_missing")
+
+    def test_a_tampered_quarantine_file_is_refused_before_anything_is_written(self):
+        doc = json.loads(self.quarantine.read_text(encoding="utf-8"))
+        cases = {
+            "not a seat config": {"path": str(self.box.base / "notes.txt")},
+            "backup elsewhere": {"backup": str(self.box.base / ".claude.json.bak-20260101T000000Z")},
+            "backup of another file": {"backup": doc["files"][0]["path"] + ".old"},
+            "relative path": {"path": ".claude.json"},
+            "network path": {"path": UNC_PREFIX + "server" + BS + "share" + BS + ".claude.json"},
+            "bad digest": {"postWriteSha256": "x" * 64},
+        }
+        before = self.box.snapshot()
+        for label, change in cases.items():
+            with self.subTest(label):
+                bad = json.loads(json.dumps(doc))
+                bad["files"][0].update(change)
+                path = self.box.base / "tampered.json"
+                self.box.write(path, json.dumps(bad))
+                before[path.relative_to(self.box.base).as_posix()] = path.read_bytes()
+                code, report = self.box.run("--restore-lifecycle", path)
+                self.assertEqual((code, report["error"]["code"]), (2, "lifecycle"), report)
+                self.assertEqual(self.box.snapshot(), before)
+        for label, raw in {"wrong schema": json.dumps({"schema": "other", "files": []}),
+                           "no files": json.dumps({"schema": "helen.mcp-lifecycle-quarantine/1", "files": []})}.items():
+            with self.subTest(label):
+                self.box.write(self.box.base / "tampered.json", raw)
+                code, report = self.box.run("--restore-lifecycle", self.box.base / "tampered.json")
+                self.assertEqual(code, 2, report)
+
+    def test_restore_runs_on_its_own(self):
+        code, report = self.restore("--unwire")
+        self.assertEqual((code, report["error"]["code"]), (1, "usage"), report)
+        code, report = self.box.run("--restore-lifecycle", self.box.base / "absent.json")
+        self.assertEqual((code, report["error"]["code"]), (1, "io"), report)
+
+
+# ---------------------------------------------------------------------------
 # Fail closed: malformed configs, partial writes, rollback
 # ---------------------------------------------------------------------------
 
@@ -1148,14 +1894,26 @@ class FailClosedTests(unittest.TestCase):
 
     def test_toml_layout_that_cannot_be_merged_safely_is_left_alone(self):
         box = Sandbox(self)
-        text = '[mcp_servers]\nhelen.command = "node"\n'
+        text = 'mcp_servers = { other = { command = "node" } }\n'
         box.write(box.config("codex"), text)
         before = box.tree()
-        code, report = box.setup("--providers", "codex", "--replace-existing")
+        code, report = box.setup("--providers", "codex")
         self.assertEqual((code, report["error"]["code"]), (2, "seat-config"), report)
         self.assertIn("cannot be updated safely", report["error"]["message"])
         self.assertEqual(box.config("codex").read_text(encoding="utf-8"), text)
         self.assertEqual(box.tree(), before)
+
+    def test_a_foreign_dotted_key_entry_is_kept_even_with_replace_existing(self):
+        box = Sandbox(self)
+        text = '[mcp_servers]\nhelen.command = "node"\n'
+        box.write(box.config("codex"), text)
+        code, report = box.setup("--providers", "codex", "--replace-existing")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["seats"][0]["kept"], ["helen"])
+        new_text = box.config("codex").read_text(encoding="utf-8")
+        self.assertTrue(new_text.startswith(text))
+        self.assertEqual(box.load("codex")["mcp_servers"]["helen"], {"command": "node"})
+        self.assertEqual(set(box.load("codex")["mcp_servers"]), set(HELEN_NAMES))
 
     def test_write_failure_rolls_back_every_change_and_keeps_backups(self):
         box = Sandbox(self)
