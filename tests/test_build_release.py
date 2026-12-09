@@ -1097,6 +1097,136 @@ class ManifestAndReleaseTests(TempCase):
 
 
 # ---------------------------------------------------------------------------
+# --vendor-baseline: hash-bound exemptions for the stock embedded runtime
+# ---------------------------------------------------------------------------
+
+STOCK_DRIVE = "D" + ":" + "\\" + "a" + "\\" + "1" + "\\" + "b" + "\\" + "bin"
+STOCK_UUID = "-".join(["11111111", "2222", "4333", "8444", "555555555555"])
+STOCK_DLL = b"MZ\x00\x01" + STOCK_DRIVE.encode("ascii") + b"\x00\x00" + STOCK_UUID.encode("ascii") + b"\x00\x02"
+
+
+class VendorBaselineBuildTests(TempCase):
+    def stock_payload(self) -> tuple[Path, str]:
+        payload = self.payload()
+        put(payload, "runtime/python/stock.dll", STOCK_DLL)
+        return payload, BR.runtime_tree_digest(payload / "runtime" / "python")
+
+    def baseline(self, allowed: list[str] | None = None, name: str = "baseline.json") -> Path:
+        doc = {"schema": SCAN.VENDOR_BASELINE_SCHEMA, "vendor": "Example Vendor", "version": "3.14.6",
+               "sourceUrl": "https://downloads.example.org/python-3.14.6-embed-amd64.zip",
+               "sourceSha256": hashlib.sha256(b"source archive").hexdigest(), "root": "runtime/python",
+               "files": {"stock.dll": {"sha256": hashlib.sha256(STOCK_DLL).hexdigest(),
+                                       "allowedRules": allowed if allowed is not None
+                                       else ["dev-drive-path", "private-uuid"]}}}
+        return write_json(self.tmp / name, doc)
+
+    def manifest(self, runtime: str, baseline_sha256: str | None, name: str = "manifest.json") -> Path:
+        doc = pinned_manifest()
+        doc["runtime"]["embeddedPython"] = {"version": "3.14.6", "sha256": runtime}
+        if baseline_sha256 is not None:
+            doc["runtime"]["embeddedPython"]["baselineSha256"] = baseline_sha256
+        return write_json(self.tmp / name, doc)
+
+    def test_stock_runtime_without_a_baseline_is_refused(self):
+        payload, runtime = self.stock_payload()
+        code, report = self.build(payload, self.tmp / "out", manifest=self.manifest(runtime, None))
+        self.assert_refused(code, report, "privacy-leak")
+
+    def test_pinned_matching_baseline_builds_with_audited_downgrades(self):
+        payload, runtime = self.stock_payload()
+        baseline = self.baseline()
+        manifest = self.manifest(runtime, sha256(baseline))
+        code, report = self.build(payload, self.tmp / "out", "--vendor-baseline", baseline, manifest=manifest)
+        self.assertEqual(code, 0, report)
+        vendor = report["privacyScan"]["vendorBaseline"]
+        self.assertTrue(vendor["pinned"])
+        self.assertEqual(vendor["baselineSha256"], sha256(baseline))
+        self.assertEqual((vendor["files_matched"], vendor["files_mismatched"]), (1, 0))
+        self.assertEqual(set(vendor["downgraded"]), {"dev-drive-path", "private-uuid"})
+        self.assertEqual(vendor["downgraded_total"], sum(vendor["downgraded"].values()))
+        built = json.loads((Path(report["distDir"]) / BR.MANIFEST_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(built["runtime"]["embeddedPython"]["baselineSha256"], sha256(baseline))
+        code, stdout, _ = run_main("build", "--input", payload, "--out", self.tmp / "out-text", "--vendor-baseline",
+                                   baseline, "--manifest", manifest)
+        self.assertEqual(code, 0, stdout)
+        self.assertIn("vendor_baseline_downgraded", stdout)
+
+    def test_baseline_pin_mismatch_fails_closed(self):
+        payload, runtime = self.stock_payload()
+        baseline = self.baseline()
+        wrong = hashlib.sha256(b"another baseline").hexdigest()
+        out = self.tmp / "out"
+        code, report = self.build(payload, out, "--vendor-baseline", baseline, manifest=self.manifest(runtime, wrong))
+        self.assert_refused(code, report, "pins")
+        self.assertIn("baselineSha256", report["error"]["message"])
+        self.assert_out_clean(out)
+
+    def test_baseline_is_used_only_after_the_runtime_pin_matches(self):
+        payload, _ = self.stock_payload()
+        baseline = self.baseline()
+        # The runtime digest is still a placeholder: the baseline is never applied.
+        code, report = self.build(payload, self.tmp / "out-placeholder", "--vendor-baseline", baseline,
+                                  manifest=self.manifest("REPLACE_IN_CI", sha256(baseline)))
+        self.assert_refused(code, report, "pins")
+        self.assertIn("embeddedPython.sha256", report["error"]["message"])
+        # A runtime pin that does not match the staged runtime is refused before any scan.
+        other = hashlib.sha256(b"other runtime").hexdigest()
+        code, report = self.build(payload, self.tmp / "out-other", "--vendor-baseline", baseline,
+                                  manifest=self.manifest(other, sha256(baseline), "m2.json"))
+        self.assert_refused(code, report, "pins")
+        self.assertIn("tree hashes", report["error"]["message"])
+
+    def test_baseline_cannot_exempt_rules_it_does_not_list(self):
+        payload, runtime = self.stock_payload()
+        baseline = self.baseline(["dev-drive-path"])
+        code, report = self.build(payload, self.tmp / "out", "--vendor-baseline", baseline,
+                                  manifest=self.manifest(runtime, sha256(baseline)))
+        self.assert_refused(code, report, "privacy-leak")
+        self.assertIn("private-uuid", report["error"]["message"])
+
+    def test_invalid_baseline_is_refused(self):
+        payload, runtime = self.stock_payload()
+        for label, allowed in (("denylist", ["denylist"]), ("unscannable", ["unscannable"]),
+                               ("banned-shell-file", ["banned-shell-file"])):
+            with self.subTest(label):
+                baseline = self.baseline(allowed, f"{label}.json")
+                code, report = self.build(payload, self.tmp / f"out-{label}", "--vendor-baseline", baseline,
+                                          manifest=self.manifest(runtime, sha256(baseline), f"{label}-m.json"))
+                self.assert_refused(code, report, "vendor-baseline")
+        code, report = self.build(payload, self.tmp / "out-missing", "--vendor-baseline", self.tmp / "none.json",
+                                  manifest=self.manifest(runtime, None, "none-m.json"))
+        self.assertEqual(code, BR.EXIT_ERROR, report)
+
+    def test_release_refuses_an_unpinned_baseline(self):
+        payload, runtime = self.stock_payload()
+        code, report = self.build(payload, self.tmp / "out", "--release", "--vendor-baseline", self.baseline(),
+                                  manifest=self.manifest(runtime, None))
+        self.assert_refused(code, report, "pins")
+
+    def test_pins_file_carries_the_baseline_pin(self):
+        payload, runtime = self.stock_payload()
+        baseline = self.baseline()
+        python = {"version": "3.14.6", "sha256": runtime, "baselineSha256": sha256(baseline)}
+        pins = write_json(self.tmp / "pins.json", release_pins(embeddedPython=python))
+        code, report = self.build(payload, self.tmp / "out", "--pins-file", pins, "--vendor-baseline", baseline,
+                                  manifest=EXAMPLE)
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["privacyScan"]["vendorBaseline"]["pinned"])
+        wrong = dict(python, baselineSha256=hashlib.sha256(b"x").hexdigest())
+        pins = write_json(self.tmp / "pins-wrong.json", release_pins(embeddedPython=wrong))
+        code, report = self.build(payload, self.tmp / "out-wrong", "--pins-file", pins, "--vendor-baseline", baseline,
+                                  manifest=EXAMPLE)
+        self.assert_refused(code, report, "pins")
+        bad = write_json(self.tmp / "pins-bad.json", release_pins(embeddedPython=dict(python, baselineSha256="xyz")))
+        code, report = self.build(payload, self.tmp / "out-bad", "--pins-file", bad, manifest=EXAMPLE)
+        self.assert_refused(code, report, "pins")
+
+    def test_vendor_baseline_is_a_build_option_only(self):
+        code, _, err = run_main("layout", "--vendor-baseline", self.baseline())
+        self.assertEqual(code, BR.EXIT_ERROR, err)
+
+
+# ---------------------------------------------------------------------------
 # --pins-file: the authoritative values a v* tag build writes into dist/manifest.json
 # ---------------------------------------------------------------------------
 
@@ -2288,6 +2418,24 @@ class ReleaseWorkflowTests(unittest.TestCase):
                  self.step_index("--strict-release")]
         self.assertEqual(order, sorted(order))
         self.assertIn("vars.HELEN_RELEASE_PINS", self.text.split("\nname: release")[0])
+
+    def test_optional_vendor_baseline_reaches_the_tag_build_and_the_payload_scan(self):
+        step = self.step_named("build", "Write vendor baseline")
+        self.assertEqual(step["if"], "env.RELEASE_BUILD == 'true'")
+        self.assertEqual(step["shell"], "bash")
+        self.assertEqual(step["env"], "VENDOR_BASELINE: ${{ vars.HELEN_VENDOR_BASELINE }}")
+        self.assertIn('rm -f "$baseline"', step["run"])
+        self.assertIn('if [ -n "$VENDOR_BASELINE" ]; then', step["run"])
+        build = self.step_index("build_release.py build")
+        self.assertLess(self.build_steps.index(step), build)
+        tag, other = self.branches(self.build_steps[build]["run"])
+        self.assertIn('--require-denylist "${vendor[@]}"', tag)
+        self.assertNotIn("vendor", other)
+        scan = self.build_steps[self.step_index("tools/privacy_leak_scan.py --payload build/ci/out/stage")]["run"]
+        self.assertIn('vendor=(--vendor-baseline "$(cygpath -w "$baseline")")', scan)
+        self.assertIn("--payload build/ci/out/stage $require \"${vendor[@]}\"", scan)
+        self.assertNotIn("vendor", scan.split("--payload build/ci/out/dist", 1)[1])
+        self.assertIn("vars.HELEN_VENDOR_BASELINE", self.text.split("\nname: release")[0])
 
     def test_signing_password_reaches_signtool_only_through_env(self):
         holders = [s.get("name") for s in self.build_steps if "HELEN_SIGNING_PFX_PASSWORD }}" in s.get("env", "")]

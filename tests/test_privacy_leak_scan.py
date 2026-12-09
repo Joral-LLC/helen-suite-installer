@@ -6,6 +6,7 @@ banned literal and the repository-wide clean scan covers it too.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import lzma
@@ -1377,6 +1378,304 @@ class ArchiveHeaderTests(unittest.TestCase):
         for bad in (b"8x a=bcd\n", b"+8 a=bc\n", b"0000000000000000000000008 a=b\n", b"8 abcdef\n"):
             with self.subTest(bad=bad), self.assertRaises(SCAN._ArchiveRefused):
                 SCAN._pax_size(bad)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _stock_zip(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+    return buffer.getvalue()
+
+
+# Stock-runtime stand-ins: the kinds of strings an official Windows Python build carries (a build
+# drive path, GUIDs, a maintainer address, sample private addresses), assembled from fragments.
+STOCK_DRIVE = "D" + ":" + BS + "a" + BS + "1" + BS + "b" + BS + "bin" + BS + "amd64"
+STOCK_UUID = "-".join(["11111111", "2222", "4333", "8444", "555555555555"])
+STOCK_MAIL = "@".join(["maintainer", ".".join(["widgets-inc", "com"])])
+STOCK_IP = ".".join(["192", "168", "0", "1"])
+STOCK_DLL = (b"MZ\x00\x01" + STOCK_DRIVE.encode("ascii") + b"\x00\x00" + STOCK_UUID.encode("ascii")
+             + b"\x00\x00" + STOCK_MAIL.encode("ascii") + b"\x00\x02")
+STOCK_LIB = _stock_zip({"lib/site.py": ("HOST = '" + STOCK_IP + "'\nROOT = r'" + STOCK_DRIVE + "'\n").encode("ascii")})
+ROOT = "runtime/python"
+
+
+class VendorBaselineTests(unittest.TestCase):
+    """--vendor-baseline: hash-bound, per-file, per-rule exemptions for stock vendor files."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (SCAN.DENYLIST_ENV, SCAN.DENYLIST_FILE_ENV):
+            os.environ.pop(name, None)
+        self.payload = self.tmp / "payload"
+        self.put(f"{ROOT}/stock.dll", STOCK_DLL)
+        self.put(f"{ROOT}/python314.zip", STOCK_LIB)
+        self.put(f"{ROOT}/python314._pth", b"python314.zip\n.\n")
+        self.put("app/readme.txt", b"Helen app\n")
+
+    def put(self, rel: str, data: bytes) -> Path:
+        target = self.payload.joinpath(*rel.split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return target
+
+    def baseline_doc(self, **overrides: object) -> dict:
+        doc = {
+            "schema": SCAN.VENDOR_BASELINE_SCHEMA, "vendor": "Example Vendor", "version": "3.14.6",
+            "sourceUrl": "https://downloads.example.org/python-3.14.6-embed-amd64.zip",
+            "sourceSha256": _sha256(b"source archive"), "root": ROOT,
+            "files": {
+                "stock.dll": {"sha256": _sha256(STOCK_DLL),
+                              "allowedRules": ["dev-drive-path", "email-address", "private-uuid"]},
+                "python314.zip": {"sha256": _sha256(STOCK_LIB), "allowedRules": ["dev-drive-path", "private-ip"]},
+            },
+        }
+        doc.update(overrides)
+        return doc
+
+    def write_baseline(self, doc: dict | None = None, name: str = "baseline.json") -> Path:
+        path = self.tmp / name
+        path.write_text(json.dumps(doc if doc is not None else self.baseline_doc()), encoding="utf-8")
+        return path
+
+    def scan(self, *extra: object) -> tuple[int, dict]:
+        code, out, err = run_main("--payload", self.payload, "--no-default-denylist", "--json", *extra)
+        return code, (json.loads(out) if out.strip() else {"stderr": err})
+
+    def test_stock_runtime_without_a_baseline_fails(self):
+        code, report = self.scan()
+        self.assertEqual(code, 2)
+        self.assertTrue({"dev-drive-path", "private-uuid", "email-address", "private-ip"}
+                        <= {f["rule"] for f in report["findings"]})
+        self.assertIsNone(report["vendor_baseline"])
+
+    def test_hash_matched_stock_files_exit_zero_with_audited_counts(self):
+        baseline = self.write_baseline()
+        code, report = self.scan("--vendor-baseline", baseline)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["findings"], [])
+        summary = report["vendor_baseline"]
+        self.assertEqual((summary["files_listed"], summary["files_matched"], summary["files_mismatched"]), (2, 2, 0))
+        self.assertEqual(summary["baselineSha256"], _sha256(baseline.read_bytes()))
+        downgraded = report["vendor_baseline_downgraded"]
+        self.assertEqual(set(downgraded), {"dev-drive-path", "private-uuid", "email-address", "private-ip"})
+        self.assertEqual(summary["downgraded_total"], sum(downgraded.values()))
+        # Nested members of the hash-matched python314.zip are downgraded too.
+        self.assertGreaterEqual(downgraded["private-ip"], 1)
+        code, text, _ = run_main("--payload", self.payload, "--no-default-denylist", "--vendor-baseline", baseline)
+        self.assertEqual(code, 0, text)
+        self.assertIn("vendor_baseline_downgraded", text)
+        self.assertIn("2 of 2 listed file(s) hash-matched", text)
+
+    def test_one_byte_edit_refuses_with_zero_downgrades_for_that_file(self):
+        baseline = self.write_baseline()
+        self.put(f"{ROOT}/stock.dll", STOCK_DLL[:-1] + b"\x03")
+        code, report = self.scan("--vendor-baseline", baseline)
+        self.assertEqual(code, 2)
+        stock = [f for f in report["findings"] if f["path"] == f"{ROOT}/stock.dll"]
+        self.assertIn("vendor-baseline-mismatch", {f["rule"] for f in stock})
+        self.assertTrue({"dev-drive-path", "private-uuid", "email-address"} <= {f["rule"] for f in stock})
+        self.assertEqual(report["vendor_baseline"]["files_mismatched"], 1)
+
+    def test_edited_nested_stock_archive_refuses(self):
+        baseline = self.write_baseline()
+        self.put(f"{ROOT}/python314.zip", _stock_zip({"lib/site.py": ("HOST = '" + STOCK_IP + "'\n").encode("ascii"),
+                                                      "lib/extra.py": b"X = 1\n"}))
+        code, report = self.scan("--vendor-baseline", baseline)
+        self.assertEqual(code, 2)
+        rules = {f["rule"] for f in report["findings"]}
+        self.assertTrue({"vendor-baseline-mismatch", "private-ip"} <= rules, rules)
+
+    def test_unlisted_extra_file_under_root_is_scanned_in_full(self):
+        baseline = self.write_baseline()
+        self.put(f"{ROOT}/Lib/site-packages/injected.py", ("SHARE = r'" + STOCK_DRIVE + "'\n").encode("ascii"))
+        self.put(f"{ROOT}/python314._pth", ("python314.zip\n" + STOCK_DRIVE + "\n").encode("ascii"))
+        code, report = self.scan("--vendor-baseline", baseline)
+        self.assertEqual(code, 2)
+        paths = {f["path"] for f in report["findings"]}
+        self.assertEqual(paths, {f"{ROOT}/Lib/site-packages/injected.py", f"{ROOT}/python314._pth"})
+
+    def test_a_listed_name_outside_root_gets_no_exemption(self):
+        baseline = self.write_baseline()
+        self.put("other/stock.dll", STOCK_DLL)
+        code, report = self.scan("--vendor-baseline", baseline)
+        self.assertEqual(code, 2)
+        self.assertEqual({f["path"] for f in report["findings"]}, {"other/stock.dll"})
+
+    def test_denylist_term_in_hash_matched_stock_file_still_refuses(self):
+        stock = STOCK_DLL + b"\x00built by Zebra Finch Labs\x00"
+        self.put(f"{ROOT}/stock.dll", stock)
+        doc = self.baseline_doc()
+        doc["files"]["stock.dll"]["sha256"] = _sha256(stock)
+        baseline = self.write_baseline(doc)
+        denylist = self.tmp / "deny.txt"
+        denylist.write_text(TERM + "\n", encoding="utf-8")
+        code, report = self.scan("--vendor-baseline", baseline, "--denylist", denylist)
+        self.assertEqual(code, 2)
+        self.assertEqual({f["rule"] for f in report["findings"]}, {"denylist"})
+        self.assertEqual(report["vendor_baseline"]["files_matched"], 2)
+
+    def test_invalid_baselines_exit_one(self):
+        good = self.baseline_doc()
+
+        def with_rules(rules: object) -> dict:
+            doc = json.loads(json.dumps(good))
+            doc["files"]["stock.dll"]["allowedRules"] = rules
+            return doc
+
+        def with_files(files: dict) -> dict:
+            return dict(good, files=files)
+
+        entry = good["files"]["stock.dll"]
+        cases = {
+            "denylist allowed": with_rules(["denylist"]),
+            "unscannable allowed": with_rules(["unscannable"]),
+            "banned-shell-file allowed": with_rules(["banned-shell-file"]),
+            "mismatch rule allowed": with_rules(["vendor-baseline-mismatch"]),
+            "unknown rule": with_rules(["no-such-rule"]),
+            "rules not a list": with_rules(["dev-drive-path"][0]),
+            "root traversal": dict(good, root="../runtime"),
+            "root absolute": dict(good, root="/runtime/python"),
+            "root drive": dict(good, root=DRIVE + "/runtime"),
+            "root backslash": dict(good, root="runtime" + BS + "python"),
+            "root empty": dict(good, root=""),
+            "root dot segment": dict(good, root="runtime/./python"),
+            "files traversal": with_files({"../../app/readme.txt": entry}),
+            "files absolute": with_files({"/stock.dll": entry}),
+            "files wildcard": with_files({"*": entry}),
+            "files case clash": with_files({"stock.dll": entry, "STOCK.DLL": entry}),
+            "bad file hash": with_files({"stock.dll": dict(entry, sha256="ab" * 31)}),
+            "upper-case file hash": with_files({"stock.dll": dict(entry, sha256=entry["sha256"].upper())}),
+            "bad source hash": dict(good, sourceSha256="0" * 64),
+            "http source": dict(good, sourceUrl="http://downloads.example.org/python.zip"),
+            "credentialed source": dict(good, sourceUrl="https://u:p@downloads.example.org/python.zip"),
+            "wrong schema": dict(good, schema="helen.vendor-baseline/0"),
+            "unknown key": dict(good, skip=["runtime/python"]),
+            "extra file key": with_files({"stock.dll": dict(entry, skip=True)}),
+        }
+        for field_name in SCAN.VENDOR_BASELINE_KEYS:
+            cases[f"missing {field_name}"] = {k: v for k, v in good.items() if k != field_name}
+        for label, doc in cases.items():
+            with self.subTest(label):
+                code, out, err = run_main("--payload", self.payload, "--no-default-denylist", "--vendor-baseline",
+                                          self.write_baseline(doc, "bad.json"))
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("vendor baseline", err)
+        raw = {"not json": b"{", "duplicate key": b'{"schema": "a", "schema": "b"}', "nan": b'{"x": NaN}',
+               "not utf-8": b"\xff\xfe{"}
+        for label, data in raw.items():
+            with self.subTest(label):
+                path = self.tmp / "raw.json"
+                path.write_bytes(data)
+                code, _, err = run_main("--payload", self.payload, "--no-default-denylist", "--vendor-baseline", path)
+                self.assertEqual(code, 1, err)
+        code, _, err = run_main("--payload", self.payload, "--no-default-denylist", "--vendor-baseline",
+                                self.tmp / "missing.json")
+        self.assertEqual(code, 1, err)
+
+    def test_vendor_baseline_needs_a_payload_scan(self):
+        code, _, err = run_main("--root", self.payload, "--no-git", "--no-default-denylist", "--vendor-baseline",
+                                self.write_baseline())
+        self.assertEqual(code, 1, err)
+        with self.assertRaises(SCAN.ConfigError):
+            SCAN.scan_tree(self.payload, use_git=False, vendor_baseline=SCAN.load_vendor_baseline(self.write_baseline()))
+
+
+class GenerateVendorBaselineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in (SCAN.DENYLIST_ENV, SCAN.DENYLIST_FILE_ENV):
+            os.environ.pop(name, None)
+        self.members = {"stock.dll": STOCK_DLL, "python314.zip": STOCK_LIB, "python314._pth": b"python314.zip\n.\n"}
+        self.source = self.tmp / "python-embed.zip"
+        self.source.write_bytes(_stock_zip(self.members))
+        self.out = self.tmp / "baseline.json"
+
+    def generate(self, sha: str, source: Path | None = None) -> tuple[int, str, str]:
+        return run_main("--generate-vendor-baseline", self.out, "--source-archive", source or self.source,
+                        "--source-sha256", sha, "--source-url", "https://downloads.example.org/python-embed.zip",
+                        "--vendor", "Example Vendor", "--vendor-version", "3.14.6", "--root", ROOT,
+                        "--no-default-denylist")
+
+    def test_wrong_source_sha256_is_refused_before_unpacking(self):
+        with mock.patch.object(SCAN, "_zip_members", side_effect=AssertionError("unpacked")):
+            code, out, err = self.generate(_sha256(b"something else"))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("refusing to unpack", err)
+        self.assertFalse(self.out.exists())
+
+    def test_generated_baseline_makes_the_unpacked_runtime_scan_clean(self):
+        code, out, err = self.generate(_sha256(self.source.read_bytes()).upper())
+        self.assertEqual(code, 0, out + err)
+        doc = json.loads(self.out.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], SCAN.VENDOR_BASELINE_SCHEMA)
+        self.assertEqual(doc["sourceSha256"], _sha256(self.source.read_bytes()))
+        self.assertEqual(set(doc["files"]), {"stock.dll", "python314.zip"})  # the clean _pth is left out
+        self.assertNotIn("denylist", {r for entry in doc["files"].values() for r in entry["allowedRules"]})
+        payload = self.tmp / "payload"
+        for name, data in self.members.items():
+            target = payload.joinpath(*ROOT.split("/"), name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        code, out, err = run_main("--payload", payload, "--no-default-denylist", "--json")
+        self.assertEqual(code, 2, err)
+        code, out, err = run_main("--payload", payload, "--no-default-denylist", "--json", "--vendor-baseline", self.out)
+        self.assertEqual(code, 0, out + err)
+        self.assertGreater(json.loads(out)["vendor_baseline"]["downgraded_total"], 0)
+
+    def test_hard_fail_rules_in_the_source_refuse_generation(self):
+        cases = {
+            "banned script file": {"tools/setup" + EXT: b"echo 1\n"},
+            "denylist term": {"stock.dll": b"built by Zebra Finch Labs\n"},
+            "unscannable nested archive": {"python314.zip": b"PK\x03\x04 not really a zip"},
+        }
+        denylist = self.tmp / "deny.txt"
+        denylist.write_text(TERM + "\n", encoding="utf-8")
+        for label, members in cases.items():
+            with self.subTest(label):
+                source = self.tmp / "bad.zip"
+                source.write_bytes(_stock_zip(members))
+                code, out, err = run_main(
+                    "--generate-vendor-baseline", self.out, "--source-archive", source,
+                    "--source-sha256", _sha256(source.read_bytes()), "--source-url", "https://downloads.example.org/x.zip",
+                    "--vendor", "Example Vendor", "--vendor-version", "3.14.6", "--root", ROOT,
+                    "--no-default-denylist", "--denylist", denylist)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("no baseline written", out)
+                self.assertFalse(self.out.exists())
+
+    def test_generator_input_checks(self):
+        sha = _sha256(self.source.read_bytes())
+        base = ["--generate-vendor-baseline", self.out, "--source-archive", self.source, "--source-sha256", sha,
+                "--vendor", "Example Vendor", "--vendor-version", "3.14.6", "--no-default-denylist"]
+        bad = {
+            "http url": [*base, "--source-url", "http://downloads.example.org/x.zip", "--root", ROOT],
+            "traversal root": [*base, "--source-url", "https://downloads.example.org/x.zip", "--root", "../python"],
+            "missing root": [*base, "--source-url", "https://downloads.example.org/x.zip"],
+            "with payload": [*base, "--source-url", "https://downloads.example.org/x.zip", "--root", ROOT,
+                             "--payload", self.tmp],
+        }
+        for label, argv in bad.items():
+            with self.subTest(label):
+                code, out, err = run_main(*argv)
+                self.assertEqual(code, 1, out + err)
+                self.assertFalse(self.out.exists())
+        code, _, err = run_main("--payload", self.tmp, "--source-url", "https://downloads.example.org/x.zip")
+        self.assertEqual(code, 1, err)
 
 
 class RepositoryCleanTests(unittest.TestCase):

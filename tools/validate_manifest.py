@@ -15,7 +15,9 @@ Default mode accepts the documented placeholders: ``REPLACE_WITH_COMMIT_SHA`` fo
 ``REPLACE_IN_CI`` for SHA-256 digests and a ``3.N.x`` embedded Python version. ``--strict-release``
 rejects every placeholder: pinned commits must be full 40-character SHA-1 ids, every SHA-256 field
 must hold a real digest, every Wave 2 module archive must carry one, and the embedded Python version
-must be exact.
+must be exact. ``runtime.embeddedPython.baselineSha256`` is optional: the SHA-256 of the
+``helen.vendor-baseline/1`` file the release scan may use for the stock runtime (a real digest, or
+``REPLACE_IN_CI``, which ``--strict-release`` rejects).
 
 Exit codes: 0 valid, 2 validation errors (including malformed JSON), 1 usage or I/O error.
 """
@@ -57,6 +59,8 @@ DEFAULT_INSTALL_ROOT = "%LOCALAPPDATA%\\Helen"
 TOP_KEYS = ("schema", "version", "channel", "runtime", "wave1Core", "wave2OptionalModules", "wave3Server", "orgPack")
 RUNTIME_KEYS = ("windowsInstallRoot", "embeddedPython")
 PYTHON_KEYS = ("version", "sha256")
+# SHA-256 of the helen.vendor-baseline/1 file the release scan may use for the stock runtime.
+PYTHON_OPTIONAL_KEYS = ("baselineSha256",)
 CORE_KEYS = ("required", "components", "aiSeatWizard")
 COMPONENT_KEYS = ("id", "name", "pinnedCommit")
 WIZARD_KEYS = ("providers", "bundleVendorBinaries")
@@ -379,7 +383,7 @@ class _Checker:
     def embedded_python(self, value: Any, path: str) -> None:
         if not self.expect(value, "object", path):
             return
-        self.keys(value, path, PYTHON_KEYS)
+        self.keys(value, path, PYTHON_KEYS, PYTHON_OPTIONAL_KEYS)
         if "version" in value:
             version = self.text(value["version"], path + ".version")
             if version is not None:
@@ -390,6 +394,8 @@ class _Checker:
                     self.placeholder(path + ".version", "the exact embedded Python version (3.N.P)")
         if "sha256" in value:
             self.digest(value["sha256"], path + ".sha256")
+        if "baselineSha256" in value:
+            self.digest(value["baselineSha256"], path + ".baselineSha256")
 
     def wave1(self, value: Any, path: str) -> set[str]:
         if not self.expect(value, "object", path):

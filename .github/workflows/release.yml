@@ -25,6 +25,11 @@
 #                                               every scan with --require-denylist, so a missing or
 #                                               empty secret fails the release
 # Optional:
+#   vars.HELEN_VENDOR_BASELINE                  vendor baseline JSON (schema helen.vendor-baseline/1) for
+#                                               the stock embedded Python, made by privacy_leak_scan.py
+#                                               --generate-vendor-baseline; tag builds pass it to the build
+#                                               and the staged-payload scan, and the pins file must pin
+#                                               its SHA-256 as embeddedPython.baselineSha256
 #   vars.INNO_SETUP_URL, vars.INNO_SETUP_SHA256  pinned Inno Setup installer (https) and its SHA-256;
 #                                               without them the runner's own Inno Setup is used
 #   vars.HELEN_TIMESTAMP_URL                    RFC 3161 timestamp server for signing
@@ -163,6 +168,19 @@ jobs:
           printf '%s\n' "$RELEASE_PINS" > "$pins"
           sha256sum "$pins"
 
+      - name: Write vendor baseline
+        if: env.RELEASE_BUILD == 'true'
+        shell: bash
+        env:
+          VENDOR_BASELINE: ${{ vars.HELEN_VENDOR_BASELINE }}
+        run: |
+          baseline="$(cygpath -u "$RUNNER_TEMP")/helen-vendor-baseline.json"
+          rm -f "$baseline"
+          if [ -n "$VENDOR_BASELINE" ]; then
+            printf '%s\n' "$VENDOR_BASELINE" > "$baseline"
+            sha256sum "$baseline"
+          fi
+
       - name: Write smoke-test payload
         if: env.RELEASE_BUILD != 'true'
         shell: bash
@@ -179,10 +197,12 @@ jobs:
             temp="$(cygpath -u "$RUNNER_TEMP")"
             payload="$(cygpath -w "$temp/helen-payload/payload.zip")"
             pins="$(cygpath -w "$temp/helen-release-pins.json")"
+            vendor=()
+            [ -f "$temp/helen-vendor-baseline.json" ] && vendor=(--vendor-baseline "$(cygpath -w "$temp/helen-vendor-baseline.json")")
             python -I -B installer/windows/build_release.py build \
               --input-archive "$payload" --input-sha256 "$PAYLOAD_SHA256" \
               --out build/ci/out --release --expect-version "${GITHUB_REF_NAME#v}" \
-              --pins-file "$pins" --require-denylist
+              --pins-file "$pins" --require-denylist "${vendor[@]}"
           else
             python -I -B installer/windows/build_release.py build --input build/ci/input --out build/ci/out
           fi
@@ -198,7 +218,10 @@ jobs:
           if [ "$RELEASE_BUILD" = "true" ]; then
             require="--require-denylist"
           fi
-          python -I -B tools/privacy_leak_scan.py --payload build/ci/out/stage $require
+          vendor=()
+          baseline="$(cygpath -u "$RUNNER_TEMP")/helen-vendor-baseline.json"
+          [ -f "$baseline" ] && vendor=(--vendor-baseline "$(cygpath -w "$baseline")")
+          python -I -B tools/privacy_leak_scan.py --payload build/ci/out/stage $require "${vendor[@]}"
           python -I -B tools/privacy_leak_scan.py --payload build/ci/out/dist manifest.json $require
 
       - name: Validate release manifest

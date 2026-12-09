@@ -40,6 +40,11 @@ and a second build aimed at the same --out is refused while the lock is held:
   5. Runs tools/privacy_leak_scan.py over every staged byte (payload and server bundle, text and
      binary, UTF-16 strings included) with the denylist from HELEN_LEAKSCAN_DENYLIST and
      --denylist. Any finding refuses the build; --require-denylist refuses an empty denylist.
+     --vendor-baseline FILE (schema helen.vendor-baseline/1) is checked before the build starts;
+     when manifest.json or the pins file pins runtime.embeddedPython.baselineSha256, the file must
+     hash to it (--release requires that pin). It is handed to the payload scan only after the
+     staged runtime has matched its pinned tree digest, and then exempts only hash-matched stock
+     files, rule by rule, with every downgrade counted in the build report.
   6. Writes dist/helen-module-<id>-<version>.zip for each Wave 2 module and
      dist/helen-server-<version>.tar.gz, and checks each archive against the staged file and folder
      counts and the module manager's own limits (installer/windows/module_manager.py).
@@ -115,6 +120,7 @@ WORK_INFIX = ".helen-build-"
 PINS_SCHEMA = "helen.installer.release-pins/1"
 PINS_KEYS = ("schema", "version", "embeddedPython", "pinnedCommits")
 PINS_PYTHON_KEYS = ("version", "sha256")
+PINS_PYTHON_OPTIONAL_KEYS = ("baselineSha256",)
 MAX_PINS_BYTES = 64 * 1024
 # The server bundle is useless without these; build and verify both require them. .env.example is
 # the documented template install-helen-server.sh copies to .env on first install.
@@ -266,6 +272,10 @@ class SmokePayloadError(RefusedError):
 
 class PinsError(RefusedError):
     code = "pins"
+
+
+class VendorBaselineError(RefusedError):
+    code = "vendor-baseline"
 
 
 class PrivacyLeakError(RefusedError):
@@ -599,13 +609,14 @@ class ReleasePins:
     python_sha256: str
     commits: dict[str, str]
     sha256: str  # of the pins file itself, for the build report
+    python_baseline_sha256: str | None = None  # of the helen.vendor-baseline/1 file, when pinned
 
 
-def _pins_keys(obj: Any, where: str, keys: Sequence[str]) -> dict[str, Any]:
+def _pins_keys(obj: Any, where: str, keys: Sequence[str], optional: Sequence[str] = ()) -> dict[str, Any]:
     if not isinstance(obj, dict):
         raise PinsError(f"pins file: {where} must be a JSON object")
     missing = [k for k in keys if k not in obj]
-    unknown = sorted(k for k in obj if k not in keys)
+    unknown = sorted(k for k in obj if k not in keys and k not in optional)
     if missing or unknown:
         raise PinsError(f"pins file: {where} needs exactly the keys {', '.join(keys)}"
                         + (f"; missing {', '.join(missing)}" if missing else "")
@@ -635,11 +646,13 @@ def load_pins(path: Path) -> ReleasePins:
         raise PinsError(f"pins file: schema must be {PINS_SCHEMA!r}")
     if not isinstance(doc["version"], str) or not doc["version"]:
         raise PinsError("pins file: version must be the release version string")
-    python = _pins_keys(doc["embeddedPython"], "embeddedPython", PINS_PYTHON_KEYS)
+    python = _pins_keys(doc["embeddedPython"], "embeddedPython", PINS_PYTHON_KEYS, PINS_PYTHON_OPTIONAL_KEYS)
     if not isinstance(python["version"], str) or not _EXACT_PYTHON_RE.fullmatch(python["version"]):
         raise PinsError("pins file: embeddedPython.version must be an exact Python 3 version such as 3.14.2")
     try:
         python_sha = check_digest(python["sha256"], "pins file embeddedPython.sha256")
+        baseline_sha = (check_digest(python["baselineSha256"], "pins file embeddedPython.baselineSha256")
+                        if "baselineSha256" in python else None)
     except ChecksumError as exc:
         raise PinsError(str(exc)) from exc
     commits = doc["pinnedCommits"]
@@ -650,7 +663,7 @@ def load_pins(path: Path) -> ReleasePins:
             raise PinsError(f"pins file: pinnedCommits[{component_id!r}] must be a full 40-character lower-case "
                             "commit SHA")
     return ReleasePins(doc["version"], python["version"], python_sha, dict(commits),
-                       hashlib.sha256(data).hexdigest())
+                       hashlib.sha256(data).hexdigest(), baseline_sha)
 
 
 def apply_pins(doc: Mapping[str, Any], pins: ReleasePins) -> dict[str, Any]:
@@ -686,7 +699,51 @@ def apply_pins(doc: Mapping[str, Any], pins: ReleasePins) -> dict[str, Any]:
     if python["sha256"] != v.DIGEST_PLACEHOLDER and not hmac.compare_digest(python["sha256"], pins.python_sha256):
         raise PinsError("manifest.json embeddedPython.sha256 differs from the pins file; refused")
     python["version"], python["sha256"] = pins.python_version, pins.python_sha256
+    if pins.python_baseline_sha256 is not None:
+        current_baseline = python.get("baselineSha256", v.DIGEST_PLACEHOLDER)
+        if current_baseline != v.DIGEST_PLACEHOLDER and not hmac.compare_digest(str(current_baseline),
+                                                                                pins.python_baseline_sha256):
+            raise PinsError("manifest.json embeddedPython.baselineSha256 differs from the pins file; refused")
+        python["baselineSha256"] = pins.python_baseline_sha256
     return new
+
+
+# ---------------------------------------------------------------------------
+# Vendor baseline (--vendor-baseline): hash-bound exemptions for the stock embedded runtime
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class LoadedBaseline:
+    baseline: Any  # privacy_leak_scan.VendorBaseline
+    sha256: str
+    pinned: bool  # True when its digest matched a pinned baselineSha256
+
+
+def load_vendor_baseline(path: Path, doc: Mapping[str, Any], release: bool) -> LoadedBaseline:
+    """Read and check a helen.vendor-baseline/1 file with the scanner's own rules, then hold it to
+    runtime.embeddedPython.baselineSha256 (pins applied) when that is pinned. A release build
+    refuses a baseline nobody pinned."""
+    sc = scanner()
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(sc.MAX_VENDOR_BASELINE_BYTES + 1)
+    except OSError as exc:
+        raise IOFailure(f"cannot read --vendor-baseline {shown_path(path)}: {os_reason(exc)}") from exc
+    try:
+        baseline = sc.parse_vendor_baseline(data)
+    except sc.ConfigError as exc:
+        raise VendorBaselineError(f"--vendor-baseline is not a valid {sc.VENDOR_BASELINE_SCHEMA} file: {exc}") from exc
+    actual = hashlib.sha256(data).hexdigest()
+    pinned = doc["runtime"]["embeddedPython"].get("baselineSha256", validator().DIGEST_PLACEHOLDER)
+    if pinned == validator().DIGEST_PLACEHOLDER:
+        if release:
+            raise PinsError("--release with --vendor-baseline needs runtime.embeddedPython.baselineSha256 pinned in "
+                            "manifest.json or the pins file; refused")
+        return LoadedBaseline(baseline, actual, False)
+    if not hmac.compare_digest(actual, str(pinned)):
+        raise PinsError(f"embeddedPython.baselineSha256 is {pinned}, but --vendor-baseline hashes to {actual}; the "
+                        "pinned vendor baseline is not the one supplied; refused")
+    return LoadedBaseline(baseline, actual, True)
 
 
 # ---------------------------------------------------------------------------
@@ -1445,6 +1502,7 @@ class Options:
     expect_version: str | None = None
     release: bool = False
     pins_file: Path | None = None
+    vendor_baseline: Path | None = None
     denylist: tuple[str, ...] = ()
     require_denylist: bool = False
     environ: Mapping[str, str] = field(default_factory=dict)  # source of HELEN_LEAKSCAN_DENYLIST
@@ -1574,18 +1632,28 @@ def _privacy_config(opts: Options) -> Any:
     return sc.ScanConfig(tuple(entry for _, parsed in sources for entry in parsed))
 
 
-def privacy_scan(parts: Sequence[tuple[str, Path]], config: Any) -> dict[str, Any]:
+def privacy_scan(parts: Sequence[tuple[str, Path]], config: Any,
+                 vendor: LoadedBaseline | None = None) -> dict[str, Any]:
     """Run the public leak scanner over every byte of each staged folder (no skipped folders, text
     and binary, UTF-16 strings included). Any finding refuses the build; the message shows rule
-    ids and redacted paths only, never the matched text."""
+    ids and redacted paths only, never the matched text. A vendor baseline applies to the
+    "payload" part only, and its downgrades are counted in the result."""
     sc = scanner()
     findings: list[tuple[str, Any]] = []
     files = binary = 0
+    vendor_summary: dict[str, Any] | None = None
     for label, folder in parts:
-        report = sc.scan_tree(folder, config=config, payload=True)
+        baseline = vendor.baseline if vendor is not None and label == "payload" else None
+        try:
+            report = sc.scan_tree(folder, config=config, payload=True, vendor_baseline=baseline)
+        except sc.ConfigError as exc:
+            raise PrivacyLeakError(f"privacy leak scan cannot run: {exc}") from exc
         files += report.files_scanned
         binary += report.binary_files
         findings.extend((label, finding) for finding in report.findings)
+        if report.vendor is not None and vendor is not None:
+            vendor_summary = dict(report.vendor.as_dict(), pinned=vendor.pinned,
+                                  downgraded=dict(sorted(report.vendor.downgraded.items())))
     if findings:
         shown = sc.path_display_names([f.path for _, f in findings], config)
         listed = [f"{label}/{f.render(False, shown.get(f.path))}" for label, f in findings[:8]]
@@ -1593,7 +1661,8 @@ def privacy_scan(parts: Sequence[tuple[str, Path]], config: Any) -> dict[str, An
         raise PrivacyLeakError(f"privacy leak scan of the staged release found {len(findings)} finding(s); run "
                                "tools/privacy_leak_scan.py --payload on the payload with --show-matches on a private "
                                "machine to see them: " + "; ".join(listed) + more)
-    return {"files": files, "binaryFiles": binary, "denylistEntries": len(config.denylist)}
+    return {"files": files, "binaryFiles": binary, "denylistEntries": len(config.denylist),
+            "vendorBaseline": vendor_summary}
 
 
 def run_build(opts: Options) -> dict[str, Any]:
@@ -1611,6 +1680,8 @@ def run_build(opts: Options) -> dict[str, Any]:
     pins = load_pins(opts.pins_file) if opts.pins_file is not None else None
     if pins is not None:
         doc = apply_pins(doc, pins)
+    vendor = (load_vendor_baseline(opts.vendor_baseline.absolute(), doc, opts.release)
+              if opts.vendor_baseline is not None else None)
     privacy = _privacy_config(opts)
     out = opts.out.absolute()
     if not out.name:
@@ -1630,7 +1701,7 @@ def run_build(opts: Options) -> dict[str, Any]:
     try:
         _empty_target(out, "--out")
         work = Path(tempfile.mkdtemp(prefix=f".{out.name}{WORK_INFIX}", dir=out.parent))
-        report = _build_in(work, out, opts, doc, layout, pins, privacy, server_dir)
+        report = _build_in(work, out, opts, doc, layout, pins, privacy, server_dir, vendor)
         try:
             _publish(work, out, (STAGE_DIRNAME, DIST_DIRNAME, REPORT_NAME))
         except RecoveryError:
@@ -1655,7 +1726,8 @@ def run_build(opts: Options) -> dict[str, Any]:
 
 
 def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout: Layout,
-              pins: ReleasePins | None, privacy: Any, server_dir: Path) -> dict[str, Any]:
+              pins: ReleasePins | None, privacy: Any, server_dir: Path,
+              vendor: LoadedBaseline | None = None) -> dict[str, Any]:
     """Every build step, inside the private work folder. Returns the report (paths name --out)."""
     release = doc["version"]
     warnings: list[str] = []
@@ -1691,6 +1763,9 @@ def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout:
         payload_kind = "smoke"
         warnings.append("smoke-test payload: the installer and archives are for pipeline tests only")
     runtime_sha256 = check_runtime_pin(stage, doc)
+    if vendor is not None and runtime_sha256 is None:
+        raise PinsError("--vendor-baseline needs a pinned embeddedPython.sha256, so the baseline only ever applies "
+                        "to the verified stock runtime; refused")
 
     server_source = collect_tree(server_dir, "server bundle")
     server_stage = work / SERVER_STAGE_DIRNAME
@@ -1702,7 +1777,7 @@ def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout:
         raise LayoutError(f"server bundle folder {server_dir} is missing {', '.join(missing)}; the Wave 3 bundle "
                           f"needs {', '.join(SERVER_REQUIRED_FILES)}")
 
-    scanned = privacy_scan([("payload", stage), ("server", server_stage)], privacy)
+    scanned = privacy_scan([("payload", stage), ("server", server_stage)], privacy, vendor)
 
     dist = work / DIST_DIRNAME
     dist.mkdir()
@@ -1831,6 +1906,12 @@ def render_text(report: dict[str, Any]) -> str:
         if scan:
             lines.append(f"  privacy  {scan['files']} staged file(s) scanned, no findings "
                          f"({scan['denylistEntries']} denylist rule(s))")
+            vendor = scan.get("vendorBaseline")
+            if vendor:
+                rules = ", ".join(f"{rule}={count}" for rule, count in vendor["downgraded"].items()) or "none"
+                lines.append(f"  vendor   {vendor['vendor']} {vendor['version']} baseline sha256 "
+                             f"{vendor['baselineSha256']}: {vendor['files_matched']} stock file(s) hash-matched; "
+                             f"vendor_baseline_downgraded {vendor['downgraded_total']} ({rules})")
         lines.append(f"  manifest {report['manifest']['path']}")
         if report["manifest"].get("pins"):
             lines.append(f"  pins     sha256 {report['manifest']['pins']['sha256']}")
@@ -1886,6 +1967,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pins-file", type=Path, metavar="JSON",
                         help=f"build: release pins ({PINS_SCHEMA}) with the embedded Python SHA-256 and the "
                              "pinned commits, written into dist/manifest.json.")
+    parser.add_argument("--vendor-baseline", type=Path, metavar="JSON",
+                        help="build: helen.vendor-baseline/1 file for the stock embedded runtime; must match "
+                             "runtime.embeddedPython.baselineSha256 when pinned (required with --release).")
     parser.add_argument("--denylist", action="append", metavar="FILE",
                         help="build: extra privacy denylist file for the staged-payload scan (repeatable). "
                              "HELEN_LEAKSCAN_DENYLIST and HELEN_LEAKSCAN_DENYLIST_FILE are read too.")
@@ -1914,12 +1998,12 @@ def _check_command_options(args: argparse.Namespace) -> None:
         "layout": set(),
         "smoke-payload": {"dest"},
         "build": {"input_dir", "input_archive", "input_sha256", "out", "source_date_epoch", "expect_version",
-                  "release", "pins_file", "denylist", "require_denylist"},
+                  "release", "pins_file", "vendor_baseline", "denylist", "require_denylist"},
         "checksums": {"dist"},
         "verify": {"dist"},
     }[args.command]
     for name in ("input_dir", "input_archive", "input_sha256", "out", "dest", "dist", "source_date_epoch",
-                 "expect_version", "release", "pins_file", "denylist", "require_denylist"):
+                 "expect_version", "release", "pins_file", "vendor_baseline", "denylist", "require_denylist"):
         if getattr(args, name) not in (None, False) and name not in allowed:
             raise UsageError(f"{args.command} does not take --{name.replace('_', '-').replace('input-dir', 'input')}")
     if args.command == "smoke-payload" and args.dest is None:
@@ -1941,6 +2025,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
                        epoch=(_epoch(args.source_date_epoch, environ) if args.command == "build"
                               else DEFAULT_SOURCE_DATE_EPOCH),
                        expect_version=args.expect_version, release=args.release, pins_file=args.pins_file,
+                       vendor_baseline=args.vendor_baseline,
                        denylist=tuple(args.denylist or ()), require_denylist=args.require_denylist,
                        environ=dict(environ))
         report = run(opts)

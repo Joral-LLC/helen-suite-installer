@@ -8,6 +8,17 @@ Standard library only. Run it in isolated mode from anywhere:
     python -I -B tools/privacy_leak_scan.py --staged        # scan the git index (what the next commit holds)
     python -I -B tools/privacy_leak_scan.py --payload DIR   # scan every file under DIR (release payloads)
     python -I -B tools/privacy_leak_scan.py --self-test     # adversarial self-test
+    python -I -B tools/privacy_leak_scan.py --payload DIR --vendor-baseline FILE   # hash-bound stock exemptions
+    python -I -B tools/privacy_leak_scan.py --generate-vendor-baseline OUT --source-archive ZIP \
+        --source-sha256 HEX --source-url URL --vendor NAME --vendor-version VER --root runtime/python
+
+``--vendor-baseline`` (schema ``helen.vendor-baseline/1``) exempts stock vendor files, never a
+folder: a file under the baseline root is exempted only when it is listed and its bytes hash to the
+pinned SHA-256, and then only from the rules listed for it (members of a matched archive included).
+Each downgrade is counted in the report. An unlisted file is scanned in full; a listed file whose
+digest differs is a ``vendor-baseline-mismatch`` finding; ``denylist``, ``banned-shell-file`` and
+``unscannable`` are never exempted. ``--generate-vendor-baseline`` checks the source zip's SHA-256
+before it opens the zip, then scans every member the same way.
 
 Every tracked file and every untracked file that git does not ignore is scanned, and so is each
 file path. Outside a git work tree the scanner walks the directory instead. ``--staged`` (alias
@@ -83,6 +94,7 @@ import subprocess
 import sys
 import tarfile
 import unicodedata
+import urllib.parse
 import zipfile
 import zlib
 from dataclasses import dataclass, field
@@ -136,6 +148,7 @@ RULES: dict[str, str] = {
     "banned-shell-file": "script/module file of the scripting host banned by CONSTRAINTS.md section 1",
     "ci-default-shell": "Windows CI step without an explicit allowed shell",
     "unscannable": "file could not be scanned",
+    "vendor-baseline-mismatch": "file listed in the vendor baseline does not match its pinned SHA-256",
 }
 
 DOC_SUFFIXES = frozenset({".md", ".markdown", ".txt", ".rst", ".adoc"})
@@ -227,6 +240,10 @@ class ScanReport:
     archive_members: int = 0
     findings: list[Finding] = field(default_factory=list)
     source: str = "worktree"  # worktree | walk | index | payload
+    # SHA-256 of the exact bytes scanned for each regular file of a --payload walk (links and
+    # unreadable files are absent, so they can never match a vendor baseline).
+    file_digests: dict[str, str] = field(default_factory=dict)
+    vendor: "VendorBaselineResult | None" = None
 
 
 # ---------------------------------------------------------------------------
@@ -1435,9 +1452,14 @@ def _finish(report: ScanReport) -> ScanReport:
 
 
 def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
-              config: ScanConfig | None = None, payload: bool = False) -> ScanReport:
+              config: ScanConfig | None = None, payload: bool = False,
+              vendor_baseline: "VendorBaseline | None" = None) -> ScanReport:
     """Scan work-tree bytes. payload=True walks every file under root (no git, no skipped folders)
-    and opens nested archives (scan_archive). A folder walk scans every folder name too."""
+    and opens nested archives (scan_archive). A folder walk scans every folder name too.
+    vendor_baseline (payload walks only) downgrades the allowed findings of hash-matched stock
+    files; see apply_vendor_baseline."""
+    if vendor_baseline is not None and not payload:
+        raise ConfigError("a vendor baseline applies only to a --payload scan")
     config = config or ScanConfig()
     report = ScanReport(root=str(root), source="payload" if payload else "worktree")
     problems: list[tuple[str, str]] = []
@@ -1472,6 +1494,8 @@ def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
                         rel, f"file is {info.st_size} bytes, above the {MAX_SCAN_BYTES}-byte limit", config))
                     continue
                 data = full.read_bytes()
+                if payload:
+                    report.file_digests[rel] = hashlib.sha256(data).hexdigest()
                 findings, is_binary = scan_bytes(rel, data, config)
                 if payload and is_archive_name(rel):
                     findings.extend(scan_archive(rel, data, config, report))
@@ -1480,6 +1504,8 @@ def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
             continue
         report.binary_files += int(is_binary)
         report.findings.extend(findings)
+    if vendor_baseline is not None:
+        apply_vendor_baseline(report, vendor_baseline)
     return _finish(report)
 
 
@@ -1715,6 +1741,304 @@ def require_active_sources(sources: Sequence[tuple[str, Sequence[DenyEntry]]]) -
 
 
 # ---------------------------------------------------------------------------
+# Vendor baseline (helen.vendor-baseline/1): hash-bound exemptions for stock vendor files
+# ---------------------------------------------------------------------------
+#
+# A stock vendor runtime (the official embeddable Python, for example) carries build paths,
+# GUIDs, CRT symbol names and sample addresses that the structural rules report. A baseline lists
+# each stock file by its path under one root folder and its SHA-256, with the rules its findings
+# may be downgraded from. A payload file is exempted only when it sits under that root, is listed,
+# and its scanned bytes hash to the pinned digest; then only the listed rules are downgraded, and
+# each downgrade is counted in the report. There is no folder-wide skip: an unlisted file under
+# the root is scanned in full, a listed file whose digest differs is a finding of its own
+# (vendor-baseline-mismatch) with nothing exempted, and the rules in VENDOR_HARD_FAIL_RULES are
+# never exempted, so a private denylist term inside a hash-matched stock file still fails.
+
+VENDOR_BASELINE_SCHEMA = "helen.vendor-baseline/1"
+VENDOR_BASELINE_KEYS = ("schema", "vendor", "version", "sourceUrl", "sourceSha256", "root", "files")
+VENDOR_BASELINE_OPTIONAL_KEYS = ("generator",)
+VENDOR_FILE_KEYS = ("sha256", "allowedRules")
+VENDOR_HARD_FAIL_RULES = frozenset({"denylist", "banned-shell-file", "unscannable", "vendor-baseline-mismatch"})
+MAX_VENDOR_BASELINE_BYTES = 4 * 1024 * 1024
+MAX_SOURCE_ARCHIVE_BYTES = 256 * 1024 * 1024
+_HEX64_RE = re.compile(r"[0-9a-f]{64}")
+_BASELINE_PATH_BAD_CHARS = frozenset("\\:*?[]\x00")
+
+
+@dataclass(frozen=True)
+class VendorFile:
+    sha256: str
+    allowed_rules: frozenset[str]
+
+
+@dataclass(frozen=True)
+class VendorBaseline:
+    vendor: str
+    version: str
+    source_url: str
+    source_sha256: str
+    root: str
+    files: Mapping[str, VendorFile]
+    sha256: str  # of the baseline file bytes, for the report
+
+
+@dataclass
+class VendorBaselineResult:
+    baseline: VendorBaseline
+    matched: list[str] = field(default_factory=list)
+    mismatched: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    downgraded: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def downgraded_total(self) -> int:
+        return sum(self.downgraded.values())
+
+    def as_dict(self) -> dict:
+        b = self.baseline
+        return {"schema": VENDOR_BASELINE_SCHEMA, "vendor": b.vendor, "version": b.version, "root": b.root,
+                "sourceSha256": b.source_sha256, "baselineSha256": b.sha256, "files_listed": len(b.files),
+                "files_matched": len(self.matched), "files_mismatched": len(self.mismatched),
+                "files_missing": len(self.missing), "downgraded_total": self.downgraded_total}
+
+
+def _baseline_error(message: str) -> ConfigError:
+    return ConfigError(f"vendor baseline: {message}")
+
+
+def _baseline_relpath(value: object, where: str) -> str:
+    """A relative, normalized POSIX path: no drive, no leading slash, no backslash or wildcard, no
+    empty, '.' or '..' segment. The message names where, never the value (it may leak)."""
+    if not isinstance(value, str) or not value:
+        raise _baseline_error(f"{where} must be a non-empty relative path")
+    if value.startswith("/") or _BASELINE_PATH_BAD_CHARS.intersection(value):
+        raise _baseline_error(f"{where} must be a relative POSIX path (no drive, leading slash, backslash "
+                              "or wildcard)")
+    if any(part in ("", ".", "..") for part in value.split("/")):
+        raise _baseline_error(f"{where} must be a normalized path (no empty, '.' or '..' segments)")
+    return value
+
+
+def _baseline_hex64(value: object, where: str) -> str:
+    if not isinstance(value, str) or not _HEX64_RE.fullmatch(value) or len(set(value)) == 1:
+        raise _baseline_error(f"{where} must be a 64-character lower-case hex SHA-256 digest")
+    return value
+
+
+def _baseline_text(value: object, where: str) -> str:
+    if not isinstance(value, str) or not value.strip() or any(ord(ch) < 0x20 for ch in value):
+        raise _baseline_error(f"{where} must be a non-empty single-line string")
+    return value
+
+
+def _baseline_https_url(value: object, where: str) -> str:
+    text = _baseline_text(value, where)
+    parts = urllib.parse.urlsplit(text)
+    if not text.startswith("https://") or not parts.hostname or "@" in parts.netloc or any(ch.isspace() for ch in text):
+        raise _baseline_error(f"{where} must be an https:// URL with a host and no credentials")
+    return text
+
+
+def _baseline_keys(obj: object, where: str, required: Sequence[str], optional: Sequence[str] = ()) -> dict:
+    if not isinstance(obj, dict):
+        raise _baseline_error(f"{where} must be a JSON object")
+    missing = [k for k in required if k not in obj]
+    unknown = sorted(k for k in obj if k not in required and k not in optional)
+    if missing or unknown:
+        raise _baseline_error(f"{where} needs the keys {', '.join(required)}"
+                              + (f"; missing {', '.join(missing)}" if missing else "")
+                              + (f"; {len(unknown)} unknown key(s)" if unknown else ""))
+    return obj
+
+
+def _strict_json(data: bytes, what: str) -> object:
+    def pairs(items: list[tuple[str, object]]) -> dict:
+        out: dict = {}
+        for key, value in items:
+            if key in out:
+                raise _baseline_error(f"{what} repeats a JSON key")
+            out[key] = value
+        return out
+
+    def constant(name: str) -> object:
+        raise _baseline_error(f"{what} holds the non-standard JSON constant {name}")
+
+    try:
+        return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except UnicodeDecodeError as exc:
+        raise _baseline_error(f"{what} is not UTF-8") from exc
+    except ValueError as exc:
+        raise _baseline_error(f"{what} is not valid JSON ({exc.__class__.__name__})") from exc
+
+
+def parse_vendor_baseline(data: bytes) -> VendorBaseline:
+    """Check a helen.vendor-baseline/1 document. Anything but a fully valid baseline is a
+    ConfigError (exit 1): the scan never runs with a baseline it could not check."""
+    if len(data) > MAX_VENDOR_BASELINE_BYTES:
+        raise _baseline_error(f"file is {len(data)} bytes, above the {MAX_VENDOR_BASELINE_BYTES}-byte limit")
+    doc = _baseline_keys(_strict_json(data, "file"), "the top level", VENDOR_BASELINE_KEYS,
+                         VENDOR_BASELINE_OPTIONAL_KEYS)
+    if doc["schema"] != VENDOR_BASELINE_SCHEMA:
+        raise _baseline_error(f"schema must be {VENDOR_BASELINE_SCHEMA!r}")
+    vendor = _baseline_text(doc["vendor"], "vendor")
+    version = _baseline_text(doc["version"], "version")
+    source_url = _baseline_https_url(doc["sourceUrl"], "sourceUrl")
+    source_sha256 = _baseline_hex64(doc["sourceSha256"], "sourceSha256")
+    root = _baseline_relpath(doc["root"], "root")
+    if "generator" in doc:
+        _baseline_text(doc["generator"], "generator")
+    raw_files = doc["files"]
+    if not isinstance(raw_files, dict):
+        raise _baseline_error("files must map each relative path under root to its sha256 and allowedRules")
+    files: dict[str, VendorFile] = {}
+    folded: set[str] = set()
+    for number, (rel, entry) in enumerate(sorted(raw_files.items()), 1):
+        where = f"files entry #{number}"
+        _baseline_relpath(rel, f"{where} path")
+        key = unicodedata.normalize("NFC", rel).casefold()
+        if key in folded:
+            raise _baseline_error(f"{where} path differs from another entry only by case")
+        folded.add(key)
+        entry = _baseline_keys(entry, where, VENDOR_FILE_KEYS)
+        digest = _baseline_hex64(entry["sha256"], f"{where} sha256")
+        rules = entry["allowedRules"]
+        if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+            raise _baseline_error(f"{where} allowedRules must be a list of rule ids")
+        for rule in rules:
+            if rule in VENDOR_HARD_FAIL_RULES:
+                raise _baseline_error(f"{where} allowedRules names {rule!r}, which a baseline can never exempt "
+                                      f"({', '.join(sorted(VENDOR_HARD_FAIL_RULES))} always fail)")
+            if rule not in RULES:
+                raise _baseline_error(f"{where} allowedRules names an unknown rule")
+        if len(set(rules)) != len(rules):
+            raise _baseline_error(f"{where} allowedRules lists a rule twice")
+        files[rel] = VendorFile(digest, frozenset(rules))
+    return VendorBaseline(vendor, version, source_url, source_sha256, root, files,
+                          hashlib.sha256(data).hexdigest())
+
+
+def load_vendor_baseline(path: Path | str) -> VendorBaseline:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_VENDOR_BASELINE_BYTES + 1)
+    except OSError as exc:
+        raise _baseline_error(f"cannot read the file: {_os_reason(exc)}") from exc
+    return parse_vendor_baseline(data)
+
+
+def apply_vendor_baseline(report: ScanReport, baseline: VendorBaseline) -> VendorBaselineResult:
+    """Downgrade the allowed findings of hash-matched stock files (nested archive members of a
+    matched archive included) and add a vendor-baseline-mismatch finding for every listed file
+    whose scanned bytes do not hash to the pinned digest. Needs the digests a payload walk records."""
+    result = VendorBaselineResult(baseline)
+    exempt: dict[str, VendorFile] = {}
+    root = Path(report.root)
+    for sub, entry in sorted(baseline.files.items()):
+        rel = f"{baseline.root}/{sub}"
+        digest = report.file_digests.get(rel)
+        if digest is not None and digest == entry.sha256:
+            exempt[rel] = entry
+            result.matched.append(rel)
+        elif digest is not None or os.path.lexists(root.joinpath(*rel.split("/"))):
+            # Edited, replaced, a link, or not read: nothing in it is exempted.
+            result.mismatched.append(rel)
+            report.findings.append(Finding(rel, 0, 0, "vendor-baseline-mismatch",
+                                           "listed in the vendor baseline, but its SHA-256 differs from the pinned "
+                                           "digest; nothing in it is exempted", rel))
+        else:
+            result.missing.append(rel)
+    kept: list[Finding] = []
+    for finding in report.findings:
+        entry = exempt.get(finding.path.split(ARCHIVE_SEPARATOR, 1)[0])
+        if entry is not None and finding.rule in entry.allowed_rules and finding.rule not in VENDOR_HARD_FAIL_RULES:
+            result.downgraded[finding.rule] = result.downgraded.get(finding.rule, 0) + 1
+        else:
+            kept.append(finding)
+    report.findings = kept
+    report.vendor = result
+    return result
+
+
+def _check_source_inputs(source_sha256: str, source_url: str, vendor: str, version: str, root: str) -> str:
+    expected = source_sha256.strip().lower()
+    _baseline_hex64(expected, "--source-sha256")
+    _baseline_https_url(source_url, "--source-url")
+    _baseline_text(vendor, "--vendor")
+    _baseline_text(version, "--vendor-version")
+    _baseline_relpath(root, "--root")
+    return expected
+
+
+def generate_vendor_baseline(archive: Path, *, source_sha256: str, source_url: str, vendor: str, version: str,
+                             root: str, config: ScanConfig) -> tuple[dict | None, list[Finding]]:
+    """Build a baseline from the official source zip. The zip's SHA-256 is checked against
+    source_sha256 before anything in it is opened; members are unpacked in memory within the
+    nested-archive bounds and scanned exactly as a --payload walk scans them under root. Returns
+    (baseline document, []) or (None, hard-fail findings) when a member hits a rule a baseline can
+    never exempt. Members with no finding are left out, so they and any later edit to them get a
+    full scan."""
+    expected = _check_source_inputs(source_sha256, source_url, vendor, version, root)
+    try:
+        size = os.stat(archive).st_size
+        if size > MAX_SOURCE_ARCHIVE_BYTES:
+            raise ConfigError(f"source archive is {size} bytes, above the {MAX_SOURCE_ARCHIVE_BYTES}-byte limit")
+        data = Path(archive).read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"cannot read the source archive: {_os_reason(exc)}") from exc
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
+        raise ConfigError(f"source archive SHA-256 is {actual}, not the expected --source-sha256 {expected}; "
+                          "refusing to unpack it")
+    report = ScanReport(root=root, source="payload")
+    files: dict[str, dict] = {}
+    hard: list[Finding] = []
+    seen: set[str] = set()
+    try:
+        for name, is_dir, body, _ in _zip_members(data, _ArchiveBudget()):
+            if is_dir:
+                continue
+            key = unicodedata.normalize("NFC", name).casefold()
+            if key in seen:
+                raise _ArchiveRefused("two members share one name")
+            seen.add(key)
+            label = f"{root}/{name}"
+            findings, _ = scan_bytes(label, body, config)
+            if is_archive_name(name):
+                findings.extend(scan_archive(label, body, config, report))
+            hard.extend(f for f in findings if f.rule in VENDOR_HARD_FAIL_RULES)
+            rules = sorted({f.rule for f in findings} - VENDOR_HARD_FAIL_RULES)
+            if rules:
+                files[name] = {"sha256": hashlib.sha256(body).hexdigest(), "allowedRules": rules}
+    except _ArchiveRefused as exc:
+        raise ConfigError(f"source archive cannot be unpacked safely: {exc}") from exc
+    if hard:
+        return None, hard
+    doc = {"schema": VENDOR_BASELINE_SCHEMA, "vendor": vendor, "version": version, "sourceUrl": source_url,
+           "sourceSha256": expected, "root": root, "generator": f"{TOOL} {VERSION}", "files": files}
+    parse_vendor_baseline(vendor_baseline_bytes(doc))  # the written file must load back
+    return doc, []
+
+
+def vendor_baseline_bytes(doc: Mapping[str, object]) -> bytes:
+    return (json.dumps(doc, indent=2, sort_keys=False, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _write_new_file(path: Path, data: bytes) -> None:
+    """Write through a temporary file beside path, then replace path, so a half-written baseline
+    never exists under the final name."""
+    folder = path.parent if str(path.parent) else Path(".")
+    temp = folder / f".{path.name}.{os.getpid()}.tmp"
+    try:
+        with open(temp, "xb") as handle:
+            handle.write(data)
+        os.replace(temp, path)
+    except OSError as exc:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+        raise ConfigError(f"cannot write the vendor baseline: {_os_reason(exc)}") from exc
+
+
+# ---------------------------------------------------------------------------
 # Self-test: adversarial fixtures assembled at runtime (no banned literal in this file).
 # ---------------------------------------------------------------------------
 
@@ -1889,11 +2213,72 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--show-matches", action="store_true",
                         help="Print matched text. Never use this in public CI logs.")
     parser.add_argument("--json", action="store_true", help="Print a JSON report.")
+    parser.add_argument("--vendor-baseline", metavar="FILE",
+                        help=f"With --payload: a {VENDOR_BASELINE_SCHEMA} file. Findings of the allowed rules in "
+                             "stock files whose SHA-256 matches the pinned digest are downgraded and counted; "
+                             "any other file is scanned in full.")
+    parser.add_argument("--generate-vendor-baseline", metavar="OUT_FILE",
+                        help=f"Write a {VENDOR_BASELINE_SCHEMA} file for --source-archive (needs --source-sha256, "
+                             "--source-url, --vendor, --vendor-version and --root, which here names the payload "
+                             "folder the archive unpacks into, such as runtime/python).")
+    parser.add_argument("--source-archive", metavar="ZIP", help="With --generate-vendor-baseline: the official zip.")
+    parser.add_argument("--source-sha256", metavar="HEX", help="Expected SHA-256 of --source-archive.")
+    parser.add_argument("--source-url", metavar="URL", help="https URL the source archive was downloaded from.")
+    parser.add_argument("--vendor", metavar="NAME", help="Vendor name recorded in the baseline.")
+    parser.add_argument("--vendor-version", metavar="VER", help="Vendor version recorded in the baseline.")
     parser.add_argument("--self-test", action="store_true", help="Run the built-in adversarial self-test.")
     parser.add_argument("--hash-term", metavar="TERM", help="Print the sha256: denylist entry for TERM and exit.")
     parser.add_argument("--list-rules", action="store_true", help="Print rule ids and exit.")
     parser.add_argument("--version", action="version", version=f"{TOOL} {VERSION}")
     return parser
+
+
+_GENERATOR_OPTIONS = ("source_archive", "source_sha256", "source_url", "vendor", "vendor_version")
+
+
+def _vendor_summary(result: VendorBaselineResult) -> str:
+    b = result.baseline
+    rules = ", ".join(f"{rule}={count}" for rule, count in sorted(result.downgraded.items())) or "none"
+    return (f"{TOOL}: vendor baseline {b.vendor} {b.version} (baseline sha256 {b.sha256}): "
+            f"{len(result.matched)} of {len(b.files)} listed file(s) hash-matched, {len(result.mismatched)} "
+            f"mismatched, {len(result.missing)} absent; vendor_baseline_downgraded {result.downgraded_total} "
+            f"finding(s): {rules}")
+
+
+def _generate_main(args: argparse.Namespace) -> int:
+    """--generate-vendor-baseline: exit 0 written, 2 a member hits a rule no baseline may exempt
+    (nothing written), 1 usage, checksum or I/O error."""
+    try:
+        missing = [f"--{name.replace('_', '-')}" for name in (*_GENERATOR_OPTIONS, "root")
+                   if getattr(args, name) is None]
+        if missing:
+            raise ConfigError(f"--generate-vendor-baseline needs {', '.join(missing)}")
+        if args.paths or args.payload is not None or args.staged or args.no_git or args.vendor_baseline is not None:
+            raise ConfigError("--generate-vendor-baseline cannot be combined with paths, --payload, --staged, "
+                              "--no-git or --vendor-baseline")
+        sources = load_denylist_sources(args.denylist, use_default=not args.no_default_denylist)
+        if args.require_denylist:
+            require_active_sources(sources)
+        config = ScanConfig(tuple(entry for _, parsed in sources for entry in parsed), text_only=args.text_only)
+        doc, hard = generate_vendor_baseline(Path(args.source_archive), source_sha256=args.source_sha256,
+                                             source_url=args.source_url, vendor=args.vendor,
+                                             version=args.vendor_version, root=args.root, config=config)
+        if doc is None:
+            shown = {} if args.show_matches else path_display_names((f.path for f in hard), config)
+            for finding in hard:
+                print(finding.render(args.show_matches, shown.get(finding.path)))
+            print(f"{TOOL}: refused: {len(hard)} finding(s) in the source archive hit rules a vendor baseline can "
+                  f"never exempt ({', '.join(sorted(VENDOR_HARD_FAIL_RULES))}); no baseline written")
+            return EXIT_FINDINGS
+        data = vendor_baseline_bytes(doc)
+        _write_new_file(Path(args.generate_vendor_baseline), data)
+    except ConfigError as exc:
+        print(f"{TOOL}: error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    listed = doc["files"]
+    print(f"{TOOL}: wrote {VENDOR_BASELINE_SCHEMA} baseline (sha256 {hashlib.sha256(data).hexdigest()}) listing "
+          f"{len(listed)} stock file(s) under {doc['root']}")
+    return EXIT_CLEAN
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1912,11 +2297,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CLEAN
     if args.self_test:
         return run_self_test()
+    if args.generate_vendor_baseline is not None:
+        return _generate_main(args)
     try:
+        generator_only = [name for name in _GENERATOR_OPTIONS if getattr(args, name) is not None]
+        if generator_only:
+            raise ConfigError(f"--{generator_only[0].replace('_', '-')} goes with --generate-vendor-baseline")
         if args.payload is not None and (args.root is not None or args.staged or args.no_git):
             raise ConfigError("--payload cannot be combined with --root, --staged or --no-git")
         if args.staged and args.no_git:
             raise ConfigError("--staged reads the git index; it cannot be combined with --no-git")
+        if args.vendor_baseline is not None and args.payload is None:
+            raise ConfigError("--vendor-baseline applies only to a --payload scan")
+        baseline = load_vendor_baseline(args.vendor_baseline) if args.vendor_baseline is not None else None
         sources = load_denylist_sources(args.denylist, use_default=not args.no_default_denylist)
         if args.require_denylist:
             require_active_sources(sources)
@@ -1930,7 +2323,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = scan_index(root, args.paths, config=config)
         else:
             report = scan_tree(root, args.paths, use_git=not args.no_git, config=config,
-                               payload=args.payload is not None)
+                               payload=args.payload is not None, vendor_baseline=baseline)
         if report.files_scanned == 0 and not report.findings:
             raise ConfigError("no files were scanned; refusing to report a clean result for an empty listing "
                               "(for an ignored build folder use --payload DIR)")
@@ -1945,12 +2338,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "binary_files": report.binary_files, "dirs_scanned": report.dirs_scanned,
             "archive_members": report.archive_members,
             "denylist_entries": len(entries), "denylist_sources": len(sources),
+            "vendor_baseline": report.vendor.as_dict() if report.vendor is not None else None,
+            "vendor_baseline_downgraded": dict(sorted(report.vendor.downgraded.items())) if report.vendor else {},
             "findings": [f.as_dict(args.show_matches, shown.get(f.path)) for f in report.findings],
             "exit_code": code,
         }, indent=2, ensure_ascii=False))
         return code
     for finding in report.findings:
         print(finding.render(args.show_matches, shown.get(finding.path)))
+    if report.vendor is not None:
+        print(_vendor_summary(report.vendor))
     deny = f"denylist entries: {len(entries)}" if entries else "denylist entries: 0 (structural rules only)"
     files = {f.path for f in report.findings}
     what = f"scanned {report.files_scanned} {'index blob' if report.source == 'index' else 'file'}(s)"

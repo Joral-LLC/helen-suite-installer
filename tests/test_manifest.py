@@ -514,6 +514,28 @@ class SchemaStructureTests(unittest.TestCase):
                 data["runtime"]["embeddedPython"]["version"] = value
                 self.assertEqual(issue_paths(data), {"$.runtime.embeddedPython.version"})
 
+    def test_embedded_python_baseline_sha256_is_optional_and_checked(self):
+        data = load(MANIFEST)
+        self.assertNotIn("baselineSha256", data["runtime"]["embeddedPython"])
+        self.assertEqual(result_of(data).issues, [])
+        ready = release_ready()
+        self.assertEqual(result_of(ready, strict=True).issues, [])
+        ready["runtime"]["embeddedPython"]["baselineSha256"] = fake_digest("vendor-baseline")
+        self.assertEqual(result_of(ready, strict=True).issues, [])
+        path = "$.runtime.embeddedPython.baselineSha256"
+        ready["runtime"]["embeddedPython"]["baselineSha256"] = "REPLACE_IN_CI"
+        self.assertEqual(result_of(ready).issues, [])
+        self.assertEqual(result_of(ready).placeholders, [path])
+        self.assertEqual(issue_paths(ready, strict=True), {path})
+        for bad in ("ab" * 31, fake_digest("x").upper(), "0" * 64, hashlib.sha256(b"").hexdigest(), 64, None):
+            with self.subTest(bad=bad):
+                ready["runtime"]["embeddedPython"]["baselineSha256"] = bad
+                self.assertEqual(issue_paths(ready), {path})
+                self.assertEqual(issue_paths(ready, strict=True), {path})
+        ready["runtime"]["embeddedPython"]["baselineSha256"] = fake_digest("vendor-baseline")
+        ready["runtime"]["embeddedPython"]["baselineSha"] = fake_digest("typo")
+        self.assertEqual(issue_paths(ready), {"$.runtime.embeddedPython.baselineSha"})
+
     def test_invisible_characters_are_rejected(self):
         data = load(MANIFEST)
         data["wave2OptionalModules"][0]["name"] = "3D Render" + chr(0x200B) + " Client Adapter"
