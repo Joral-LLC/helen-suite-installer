@@ -77,6 +77,8 @@ ENV_BIN = "/usr/bin/env"
 UNIT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 STAGE_PREFIX = ".helen-stage."
 OTHER_UID = "4242"
+COMPOSE_PROJECT = "helen-server"
+PROJECT_FLAG = f"--project-name {COMPOSE_PROJECT}"
 
 
 # ---------------------------------------------------------------------------
@@ -431,10 +433,13 @@ def installer_temp_base() -> str | None:
 # to $FAKE_DOCKER_LOG.env. "compose ... config --images" lists the profile's images from the env
 # file's HELEN_IMAGE_PREFIX and HELEN_IMAGE_TAG; "image inspect" finds the names in FAKE_IMAGES
 # ("all" by default, "none", or a space-separated list). FAKE_CREATE_ON_CONFIG names a file that the
-# first compose project call creates, to play another program racing the installer.
+# first compose project call creates, to play another program racing the installer, and every
+# compose project call copies FAKE_SWAP_SRC over FAKE_SWAP_DEST when both are set. The DOCKER_CONFIG
+# each call sees is logged to $FAKE_DOCKER_LOG.config ("<unset>" when it has none).
 FAKE_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE_DOCKER_LOG"
 env | grep -E '^(HELEN|COMPOSE)_' >>"$FAKE_DOCKER_LOG.env" || true
+printf '%s\\n' "${DOCKER_CONFIG-<unset>}" >>"$FAKE_DOCKER_LOG.config"
 case "${1:-}" in
   version)
     if [ "${FAKE_DOCKER_DAEMON:-up}" != up ]; then
@@ -461,6 +466,9 @@ case "${1:-}" in
     fi
     if [ -n "${FAKE_CREATE_ON_CONFIG:-}" ] && [ ! -e "$FAKE_CREATE_ON_CONFIG" ]; then
       printf 'INTRUDER=1\\n' >"$FAKE_CREATE_ON_CONFIG"
+    fi
+    if [ -n "${FAKE_SWAP_SRC:-}" ] && [ -n "${FAKE_SWAP_DEST:-}" ]; then
+      cp -- "$FAKE_SWAP_SRC" "$FAKE_SWAP_DEST"
     fi
     if [ "${FAKE_COMPOSE_CONFIG:-ok}" != ok ]; then
       echo "invalid compose project" >&2
@@ -563,6 +571,10 @@ done
 """
 
 FAKE_HOOK = "#!/usr/bin/env bash\nexit 0\n"
+
+# Stands in for the Docker Compose plugin file that the installer checks (HELEN_DOCKER_COMPOSE_PLUGIN).
+# The fake docker answers "compose" itself, so this file is checked but never run.
+FAKE_COMPOSE_PLUGIN = "#!/usr/bin/env bash\nexit 0\n"
 
 
 def write_program(path: Path, text: str) -> None:
@@ -947,6 +959,13 @@ class EnvExampleTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(pattern.fullmatch(bad))
 
+    def test_sets_only_helen_keys_so_the_installer_allowlist_has_no_compose_setting(self):
+        """R4b: .env.example is the list of keys an env file may set; Compose reads COMPOSE_* itself."""
+        for key in env_example():
+            with self.subTest(key=key):
+                self.assertTrue(key.startswith("HELEN_"))
+        self.assertIn('[[ "$key" == HELEN_* ]] || refuse ".env.example sets $key', script_text())
+
     def test_image_tag_matches_the_release_version(self):
         self.assertEqual(env_example()["HELEN_IMAGE_TAG"], RELEASE)
 
@@ -1013,7 +1032,9 @@ class InstallScriptStaticTests(unittest.TestCase):
         self.assertEqual(text.count('ln -- "$tmp" "$dest"'), 1, "one publish step, a hard link that never replaces")
         self.assertIn('mv -n -- "$tmp" "$dest"', text)
         self.assertIn('publish_new_file "$settings_file" "$env_file" 600', text)
-        self.assertIn('publish_new_file "$staged" "$unit_file" 644', text)
+        self.assertIn('publish_new_file "$unit_staged" "$unit_file" 644', text)
+        self.assertIn('mv -f -T -- "$tmp" "$dest"', text, "a replaced file is renamed over the old one, never followed")
+        self.assertNotRegex(text, r"mv -f -- ", "every replacing rename uses -T")
         self.assertNotRegex(text, r'>>?\s*"\$(?:env_file|unit_file)"', "final files are only published, never written")
         self.assertNotRegex(text, r"\$\(\s*ensure_private_dir", "the private folder must be created in the main shell")
         self.assertNotRegex(text, r"(?m)^[^#]*\bsource\b|^\s*\.\s", "the env file is parsed, never sourced")
@@ -1027,7 +1048,9 @@ class InstallScriptStaticTests(unittest.TestCase):
         self.assertIn(f'readonly root_ssh_dir="{ROOT_SSH_DIR}"', text)
         self.assertIn(f'readonly env_bin="{ENV_BIN}"', text)
         self.assertIn(f'readonly unit_path="{UNIT_PATH}"', text)
-        self.assertIn('start="$env_bin -i PATH=$unit_path $(compose_cmd)"', text)
+        self.assertIn('start="$env_bin -i PATH=$unit_path DOCKER_CONFIG=$unit_docker_config $(compose_cmd)"', text)
+        self.assertIn(f'readonly compose_project="{COMPOSE_PROJECT}"', text)
+        self.assertIn("compose --project-name %s --env-file", text)
         self.assertNotIn("UnsetEnvironment", text, "a fixed name list cannot clear every inherited variable")
         self.assertIn("done < <(compgen -e)", text)
         self.assertIn("HELEN_* | COMPOSE_*)", text)
@@ -1059,6 +1082,8 @@ class InstallScriptRunTests(unittest.TestCase):
         write_program(self.bin / "fake-docker", FAKE_DOCKER)
         write_program(self.bin / "fake-nvidia-smi", FAKE_NVIDIA_SMI)
         write_program(self.bin / "fake-nvidia-hook", FAKE_HOOK)
+        self.plugin = self.bin / "fake-docker-compose"
+        write_program(self.plugin, FAKE_COMPOSE_PLUGIN)
         self.shim_dirs: dict[str, Path] = {}
         for name, text in SHIMS.items():
             self.shim_dirs[name] = self.tmp / "shims" / name
@@ -1067,6 +1092,7 @@ class InstallScriptRunTests(unittest.TestCase):
         self.private.mkdir()
         self.log = self.tmp / "docker.log"
         self.env_log = self.tmp / "docker.log.env"
+        self.config_log = self.tmp / "docker.log.config"
         self.env_file = self.tmp / "conf" / "helen.env"
         self.data = self.tmp / "data"
         self.ssh = self.tmp / "etc" / "ssh"
@@ -1086,7 +1112,9 @@ class InstallScriptRunTests(unittest.TestCase):
     def run_script(self, *args: str, shims: Sequence[str] = (), script: Path | None = None,
                    **env_overrides: str) -> subprocess.CompletedProcess[str]:
         env = {k: v for k, v in support.clean_env().items() if not k.startswith(("HELEN_", "FAKE_", "COMPOSE_"))}
+        env = {k: v for k, v in env.items() if k != "DOCKER_CONFIG"}
         env.update(HELEN_DOCKER_BIN=self.b(self.bin / "fake-docker"),
+                   HELEN_DOCKER_COMPOSE_PLUGIN=self.b(self.plugin),
                    HELEN_NVIDIA_SMI_BIN=self.b(self.bin / "fake-nvidia-smi"),
                    HELEN_NVIDIA_HOOK_BIN=self.b(self.bin / "no-such-hook"),
                    FAKE_DOCKER_LOG=self.b(self.log), TMPDIR=self.b(self.private),
@@ -1292,11 +1320,12 @@ class InstallScriptRunTests(unittest.TestCase):
 
     def test_dry_run_validates_privately_and_writes_nothing(self):
         self.units.mkdir()
-        before = tree_snapshot(self.tmp, {"docker.log", "docker.log.env"})
+        logs = {"docker.log", "docker.log.env", "docker.log.config"}
+        before = tree_snapshot(self.tmp, logs)
         proc = self.run_script(*self.base_args(), "--profile", "gpu", *self.systemd_args(), "--dry-run",
                                FAKE_DOCKER_NVIDIA="1")
         self.assert_exit(proc, 0)
-        self.assertEqual(tree_snapshot(self.tmp, {"docker.log", "docker.log.env"}), before)
+        self.assertEqual(tree_snapshot(self.tmp, logs), before)
         self.assertIn("dry run: nothing was written", proc.stdout)
         self.assertIn(f"would create {self.b(self.env_file)} (mode 600)", proc.stdout)
         self.assertIn("with 6 fresh random secret(s)", proc.stdout)
@@ -1304,9 +1333,10 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertIn(f"would install {self.b(self.install)}/docker-compose.yml", proc.stdout)
         self.assertIn(f"would create {self.b(self.ssh)} (mode 755)", proc.stdout)
         self.assertIn(f"would create {self.b(self.ssh)}/authorized_keys (mode 644, empty)", proc.stdout)
-        self.assertIn(f"ExecStart={ENV_BIN} -i PATH={UNIT_PATH} ", proc.stdout)
+        self.assertIn(f"ExecStart={ENV_BIN} -i PATH={UNIT_PATH} DOCKER_CONFIG={self.b(self.install)}/docker-config ",
+                      proc.stdout)
         self.assertNotIn("UnsetEnvironment=", proc.stdout)
-        config = re.compile(rf"compose --env-file {re.escape(self.b(self.private))}/[^/ ]+/new-settings\.env "
+        config = re.compile(rf"compose {PROJECT_FLAG} --env-file {re.escape(self.b(self.private))}/[^/ ]+/new-settings\.env "
                             rf"-f {re.escape(self.b(self.bundle))}/docker-compose\.yml --profile core --profile gpu "
                             r"config --(?:quiet|images)")
         calls = [call for call in self.project_calls()]
@@ -1386,7 +1416,8 @@ class InstallScriptRunTests(unittest.TestCase):
                     for folder in self.data.iterdir():
                         self.assertEqual(folder.stat().st_mode & 0o777, 0o750)
                 profile_flags = "--profile core --profile gpu" if profile == "gpu" else "--profile core"
-                config = re.compile(rf"compose --env-file \S+/new-settings\.env -f {re.escape(self.b(self.bundle))}"
+                config = re.compile(rf"compose {PROJECT_FLAG} --env-file \S+/new-settings\.env "
+                                    rf"-f {re.escape(self.b(self.bundle))}"
                                     rf"/docker-compose\.yml {profile_flags} config --quiet")
                 self.assertTrue(any(config.fullmatch(call) for call in self.docker_calls()), self.docker_calls())
                 for call in self.project_calls():
@@ -1510,6 +1541,77 @@ class InstallScriptRunTests(unittest.TestCase):
         self.write_env()
         self.env_file.write_bytes(self.env_file.read_bytes().replace(b"\n", b"\r\n"))
         self.assert_refused(self.run_script(*self.base_args()), "Windows line endings")
+
+    def test_nul_byte_in_env_file_or_template_is_refused_untouched(self):
+        """R4b (Elder 2 P1 #6): bash "read" drops NUL bytes that Docker Compose keeps."""
+        text = self.write_env()
+        self.assertIn(b"\nHELEN_TZ=UTC\n", text)
+        self.env_file.write_bytes(text.replace(b"\nHELEN_TZ=UTC\n", b"\nHELEN_TZ=UT\x00C\n"))
+        original = self.env_file.read_bytes()
+        proc = self.run_script(*self.base_args())
+        self.assert_refused(proc, f"{self.b(self.env_file)} contains a NUL byte")
+        self.assertEqual(self.env_file.read_bytes(), original)
+        self.assertEqual(self.project_calls(), [], "refused before docker compose reads the file")
+        self.assertFalse(self.data.exists())
+        self.assertFalse(self.ssh.exists())
+        with self.subTest(".env.example"):
+            self.env_file.unlink()
+            self.log.unlink(missing_ok=True)
+            example = self.bundle / ".env.example"
+            example.write_bytes(example.read_bytes().replace(b"\nHELEN_TZ=UTC\n", b"\nHELEN_TZ=UTC\x00\n"))
+            proc = self.run_script(*self.base_args())
+            self.assert_refused(proc, ".env.example contains a NUL byte")
+            self.assertFalse(self.env_file.exists())
+            self.assertFalse(self.data.exists())
+            self.assertFalse(self.ssh.exists())
+            self.assertEqual(self.docker_calls(), [], "refused before docker runs")
+
+    def test_env_keys_outside_the_template_are_refused_untouched(self):
+        """R4b (Elder 2 P1): only the keys .env.example lists; Compose reads COMPOSE_* as its own settings."""
+        for extra in ("COMPOSE_PROJECT_NAME=other", "COMPOSE_PROFILES=gpu", "COMPOSE_FILE=/srv/other/compose.yml",
+                      "DOCKER_HOST=unix:///run/other.sock", "HELEN_NOT_A_SETTING=1"):
+            key = extra.split("=", 1)[0]
+            with self.subTest(key):
+                self.log.unlink(missing_ok=True)
+                text = self.write_env()
+                self.env_file.write_bytes(text + extra.encode("utf-8") + b"\n")
+                original = self.env_file.read_bytes()
+                proc = self.run_script(*self.base_args())
+                self.assert_refused(proc, f"sets keys that .env.example does not list: {key}.")
+                self.assertEqual(self.env_file.read_bytes(), original)
+                self.assertEqual(self.project_calls(), [], "refused before docker compose reads the file")
+                self.assertFalse(self.data.exists())
+                self.assertFalse(self.ssh.exists())
+
+    def test_root_folder_is_refused_for_every_path_setting(self):
+        """R4b (Elder 2 P0 #6): "/" + "/" is "//", which slipped past the data dir overlap check."""
+        self.units.mkdir()
+        plain = ["--env-file", self.b(self.env_file), "--data-dir", self.b(self.data)]
+        cases = {
+            "--ssh-auth-dir /": ([*plain, "--ssh-auth-dir", "/"], EXIT_REFUSED, "the SSH key folder must not be /"),
+            "--data-dir /": (["--env-file", self.b(self.env_file), "--data-dir", "/", *self.ssh_args()], EXIT_REFUSED,
+                             "the data dir must not be /"),
+            "--install-dir /": ([*self.base_args(), "--install-systemd", "--systemd-dir", self.b(self.units),
+                                 "--install-dir", "/"], EXIT_USAGE, "--install-dir must not be /"),
+            "--systemd-dir /": ([*self.base_args(), "--install-systemd", "--install-dir", self.b(self.install),
+                                 "--systemd-dir", "/"], EXIT_USAGE, "--systemd-dir must not be /"),
+        }
+        for label, (args, code, message) in cases.items():
+            modes = ([], ["--dry-run"]) if label == "--ssh-auth-dir /" else ([],)
+            for mode in modes:
+                with self.subTest(label, mode=mode):
+                    proc = self.run_script(*args, *mode)
+                    self.assert_exit(proc, code)
+                    self.assertIn(message, proc.stderr)
+                    self.assert_nothing_written()
+                    self.assertEqual(self.project_calls(), [])
+        with self.subTest("HELEN_SSH_AUTH_DIR=/ in an existing env file"):
+            original = self.write_env(HELEN_SSH_AUTH_DIR="/")
+            proc = self.run_script("--env-file", self.b(self.env_file))
+            self.assert_refused(proc, "the SSH key folder must not be /")
+            self.assertEqual(self.env_file.read_bytes(), original)
+            self.assertFalse(self.data.exists())
+            self.assertEqual(self.project_calls(), [])
 
     def test_data_dir_that_disagrees_with_existing_env_is_refused(self):
         original = self.write_env()
@@ -1756,7 +1858,8 @@ class InstallScriptRunTests(unittest.TestCase):
     # --- systemd -------------------------------------------------------------------------------
 
     def unit_lines(self, install: Path, env_file: Path, profile_flags: str) -> list[str]:
-        command = (f"{ENV_BIN} -i PATH={UNIT_PATH} {self.b(self.bin / 'fake-docker')} compose "
+        command = (f"{ENV_BIN} -i PATH={UNIT_PATH} DOCKER_CONFIG={self.b(install)}/docker-config "
+                   f"{self.b(self.bin / 'fake-docker')} compose {PROJECT_FLAG} "
                    f"--env-file {self.b(env_file)} -f {self.b(install)}/docker-compose.yml {profile_flags}")
         return ["Requires=docker.service", "Type=oneshot", "RemainAfterExit=yes",
                 f"WorkingDirectory={self.b(install)}", f"ExecStart={command} up -d --remove-orphans",
@@ -1910,33 +2013,71 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertFalse(self.data.exists())
 
     def test_kept_unit_and_bundle_files_must_be_trusted(self):
-        """R3b #1: a file kept because its bytes match is still used by root, so it is checked too."""
+        """R3b #1, R4b: a matching file root would keep is only kept when it is trusted at that moment;
+        a matching file that root cannot trust is replaced by a staged copy, never kept."""
         self.units.mkdir()
         self.assert_exit(self.run_script(*self.base_args(), *self.systemd_args()), 0)
         unit = self.units / "helen-server.service"
         compose = self.install / "docker-compose.yml"
-        before = {path: path.read_bytes() for path in (unit, compose, self.env_file)}
+        unit_bytes = unit.read_bytes()
+        env_before = self.env_file.read_bytes()
         cases = {
-            "kept unit of another user": ({unit: f"{OTHER_UID} {OTHER_UID} 644"},
-                                          f"unit file: {self.b(unit)} belongs to uid {OTHER_UID}"),
-            "group-writable kept unit": ({unit: self.own("664")}, f"unit file: {self.b(unit)} can be changed"),
-            "kept compose file of another user": ({compose: f"{OTHER_UID} {OTHER_UID} 644"},
-                                                  f"install dir: {self.b(compose)} belongs to uid {OTHER_UID}"),
-            "world-writable kept compose file": ({compose: self.own("646")},
-                                                 f"install dir: {self.b(compose)} can be changed"),
+            "kept unit of another user": ({unit: f"{OTHER_UID} {OTHER_UID} 644"}, unit,
+                                          f"replaced {self.b(unit)}: it matched"),
+            "group-writable kept unit": ({unit: self.own("664")}, unit, f"replaced {self.b(unit)}: it matched"),
+            "kept compose file of another user": ({compose: f"{OTHER_UID} {OTHER_UID} 644"}, compose,
+                                                  f"installed {self.b(compose)}"),
+            "world-writable kept compose file": ({compose: self.own("646")}, compose, f"installed {self.b(compose)}"),
         }
-        for label, (entries, message) in cases.items():
+        for label, (entries, path, message) in cases.items():
             with self.subTest(label):
+                if "of another user" in label:  # the dry run reports the same decision; one run per file
+                    dry = self.run_script(*self.base_args(), *self.systemd_args(), "--dry-run", shims=("stat",),
+                                          FAKE_STAT=self.fake_stat(entries))
+                    self.assert_exit(dry, 0)
+                    self.assertNotIn(f"would keep {self.b(path)}", dry.stdout)
                 proc = self.run_script(*self.base_args(), *self.systemd_args(), shims=("stat",),
                                        FAKE_STAT=self.fake_stat(entries))
-                self.assert_refused(proc, message)
-                self.assertEqual({path: path.read_bytes() for path in before}, before)
+                self.assert_exit(proc, 0)
+                self.assertIn(message, proc.stdout)
+                self.assertNotIn(f"kept {self.b(path)}", proc.stdout)
+                self.assertEqual(unit.read_bytes(), unit_bytes)
+                self.assertEqual(compose.read_bytes(), COMPOSE_PATH.read_bytes())
+                self.assertEqual(self.env_file.read_bytes(), env_before)
+                self.assert_no_stage_files(self.install)
+                self.assert_no_stage_files(self.units)
         # A compose file that differs is replaced by a new file, so the old file's owner does not matter.
         compose.write_bytes(b"name: older-release\n")
         proc = self.run_script(*self.base_args(), *self.systemd_args(), shims=("stat",),
                                FAKE_STAT=self.fake_stat({compose: f"{OTHER_UID} {OTHER_UID} 644"}))
         self.assert_exit(proc, 0)
         self.assertEqual(compose.read_bytes(), COMPOSE_PATH.read_bytes())
+
+    def test_bundle_file_swapped_during_the_run_is_replaced_not_kept(self):
+        """R4b (Elder 2 P0 #1): a compose file that differs at preflight and is swapped for a matching
+        copy owned by another user while the installer runs must not be kept unchecked."""
+        self.units.mkdir()
+        self.assert_exit(self.run_script(*self.base_args(), *self.systemd_args()), 0)
+        compose = self.install / "docker-compose.yml"
+        compose.write_bytes(b"name: older-release\n")
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), shims=("stat",),
+                               FAKE_STAT=self.fake_stat({compose: f"{OTHER_UID} {OTHER_UID} 644"}),
+                               FAKE_SWAP_SRC=self.b(self.bundle / "docker-compose.yml"),
+                               FAKE_SWAP_DEST=self.b(compose))
+        self.assert_exit(proc, 0)
+        self.assertIn(f"installed {self.b(compose)}", proc.stdout)
+        self.assertNotIn(f"kept {self.b(compose)}", proc.stdout)
+        self.assertEqual(compose.read_bytes(), COMPOSE_PATH.read_bytes())
+        self.assert_no_stage_files(self.install)
+
+    def test_running_from_an_untrusted_install_dir_copy_is_refused(self):
+        """A bundle that already runs from the install dir is used in place, so its files must be trusted."""
+        self.units.mkdir()
+        self.assert_exit(self.run_script(*self.base_args(), *self.systemd_args()), 0)
+        compose = self.install / "docker-compose.yml"
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), script=self.install / "install-helen-server.sh",
+                               shims=("stat",), FAKE_STAT=self.fake_stat({compose: f"{OTHER_UID} {OTHER_UID} 644"}))
+        self.assert_refused(proc, f"install dir: {self.b(compose)} belongs to uid {OTHER_UID}")
 
     def test_docker_cli_and_every_link_to_it_must_be_trusted_for_systemd(self):
         """R3b #1: root runs the docker path written into ExecStart, so the file, every folder above it
@@ -1958,19 +2099,138 @@ class InstallScriptRunTests(unittest.TestCase):
                                                     f"Docker CLI: {self.b(self.bin)} can be changed"),
         }
         for label, (entries, env, message) in cases.items():
-            with self.subTest(label):
-                proc = self.run_script(*self.base_args(), *self.systemd_args(), shims=("stat",),
-                                       FAKE_STAT=self.fake_stat(entries), **env)
-                self.assert_refused(proc, message)
-                self.assert_nothing_written()
+            # R4b: --dry-run runs the same checks first; one case proves it.
+            modes = ([], ["--dry-run"]) if label == "docker of another user" else ([],)
+            for mode in modes:
+                with self.subTest(label, mode=mode):
+                    proc = self.run_script(*self.base_args(), *self.systemd_args(), *mode, shims=("stat",),
+                                           FAKE_STAT=self.fake_stat(entries), **env)
+                    self.assert_refused(proc, message)
+                    self.assert_nothing_written()
+                    self.assertEqual(self.docker_calls(), [], "R4b: refused before docker runs even once")
         # A trusted link is accepted and written into the unit as given.
         proc = self.run_script(*self.base_args(), *self.systemd_args(), "--dry-run", **via_link)
         self.assert_exit(proc, 0)
-        self.assertIn(f"ExecStart={ENV_BIN} -i PATH={UNIT_PATH} {self.b(linked)}/fake-docker compose ", proc.stdout)
-        # Without --install-systemd nothing runs as root, so the docker path is not checked.
+        self.assertIn(f"ExecStart={ENV_BIN} -i PATH={UNIT_PATH} DOCKER_CONFIG={self.b(self.install)}/docker-config "
+                      f"{self.b(linked)}/fake-docker compose ", proc.stdout)
+        # Without --install-systemd, docker only runs as root when this script does; only then is the
+        # docker path checked.
+        self.log.unlink(missing_ok=True)
         proc = self.run_script(*self.base_args(), "--dry-run", shims=("stat",),
                                FAKE_STAT=self.fake_stat({docker: f"{OTHER_UID} {OTHER_UID} 755"}))
+        uid, _ = bash_ids()
+        if uid == "0":
+            self.assert_refused(proc, f"Docker CLI: {self.b(docker)} belongs to uid {OTHER_UID}")
+            self.assertEqual(self.docker_calls(), [])
+        else:
+            self.assert_exit(proc, 0)
+
+    def test_compose_plugin_must_be_trusted_before_docker_runs(self):
+        """R4b (Elder 2 P0): root never runs docker or its Compose plugin before both pass the trust walk,
+        with or without --dry-run."""
+        self.units.mkdir()
+        cases = {
+            "plugin of another user": ({self.plugin: f"{OTHER_UID} {OTHER_UID} 755"}, {},
+                                       f"Docker Compose plugin: {self.b(self.plugin)} belongs to uid {OTHER_UID}"),
+            "group-writable plugin": ({self.plugin: self.own("775")}, {},
+                                      f"Docker Compose plugin: {self.b(self.plugin)} can be changed"),
+            "missing plugin": ({}, {"HELEN_DOCKER_COMPOSE_PLUGIN": self.b(self.bin / "no-such-plugin")},
+                               f"Docker Compose plugin: {self.b(self.bin / 'no-such-plugin')} does not exist"),
+        }
+        for label, (entries, env, message) in cases.items():
+            modes = ([], ["--dry-run"]) if label == "plugin of another user" else ([],)
+            for mode in modes:
+                with self.subTest(label, mode=mode):
+                    proc = self.run_script(*self.base_args(), *self.systemd_args(), *mode, shims=("stat",),
+                                           FAKE_STAT=self.fake_stat(entries), **env)
+                    self.assert_refused(proc, message)
+                    self.assert_nothing_written()
+                    self.assertEqual(self.docker_calls(), [], "refused before docker runs even once")
+
+    def test_docker_runs_with_an_isolated_client_config(self):
+        """R4b (Elder 2 P0): root preflight and the unit never read a CLI plugin from a home folder."""
+        self.units.mkdir()
+        user_config = self.tmp / "home" / ".docker"
+        write_program(user_config / "cli-plugins" / "docker-compose", FAKE_COMPOSE_PLUGIN)
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), "--dry-run",
+                               DOCKER_CONFIG=self.b(user_config))
         self.assert_exit(proc, 0)
+        seen = self.config_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(seen)
+        isolated = re.compile(rf"{re.escape(self.b(self.private))}/[^/]+/docker-config")
+        for value in seen:
+            self.assertRegex(value, isolated, "every docker call sees the private, empty config folder")
+        self.assertIn(f"ExecStart={ENV_BIN} -i PATH={UNIT_PATH} DOCKER_CONFIG={self.b(self.install)}/docker-config ",
+                      proc.stdout)
+        # Without root and without a unit, docker runs as the calling user with that user's own config.
+        uid, _ = bash_ids()
+        if uid != "0":
+            self.config_log.unlink()
+            self.assert_exit(self.run_script(*self.base_args(), "--dry-run", DOCKER_CONFIG=self.b(user_config)), 0)
+            self.assertEqual(set(self.config_log.read_text(encoding="utf-8").splitlines()), {self.b(user_config)})
+
+    def test_unit_docker_config_folder_must_hold_no_config_or_plugins(self):
+        self.units.mkdir()
+        folder = self.install / "docker-config"
+        for name in ("config.json", "cli-plugins"):
+            with self.subTest(name):
+                path = folder / name
+                if name == "config.json":
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'{"cliPluginsExtraDirs": ["/srv/untrusted-plugins"]}\n')
+                else:
+                    path.mkdir(parents=True)
+                proc = self.run_script(*self.base_args(), *self.systemd_args())
+                self.assert_refused(proc, f"Docker config folder: {self.b(path)} exists")
+                self.assertFalse(self.env_file.exists())
+                self.assertFalse(self.data.exists())
+                self.assertFalse((self.units / "helen-server.service").exists())
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+        with self.subTest("empty folder"):
+            self.assert_exit(self.run_script(*self.base_args(), *self.systemd_args(), "--dry-run"), 0)
+        with self.subTest("folder of another user"):
+            proc = self.run_script(*self.base_args(), *self.systemd_args(), shims=("stat",),
+                                   FAKE_STAT=self.fake_stat({folder: f"{OTHER_UID} {OTHER_UID} 755"}))
+            self.assert_refused(proc, f"Docker config folder: {self.b(folder)} belongs to uid {OTHER_UID}")
+        folder.rmdir()
+        with self.subTest("link"):
+            self.link(self.tmp / "elsewhere-config", folder)
+            proc = self.run_script(*self.base_args(), *self.systemd_args())
+            self.assert_refused(proc, f"Docker config folder: {self.b(folder)} is a symbolic link")
+
+    def test_unit_path_folders_must_be_trusted(self):
+        """R4b (Elder 1 P2): Docker may start helpers from the unit's PATH, so its folders are walked."""
+        self.units.mkdir()
+        fake = f"/bin={OTHER_UID} {OTHER_UID} 755"
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), "--dry-run", shims=("stat",), FAKE_STAT=fake)
+        self.assert_refused(proc, f"unit PATH folder: /bin belongs to uid {OTHER_UID}")
+        self.assertEqual(self.docker_calls(), [])
+        uid, _ = bash_ids()
+        if uid != "0":  # no unit and no root: the unit PATH is not used
+            self.assert_exit(self.run_script(*self.base_args(), "--dry-run", shims=("stat",), FAKE_STAT=fake), 0)
+
+    def test_compose_project_name_is_pinned_everywhere(self):
+        """R4b (Elder 2 P1): no COMPOSE_PROJECT_NAME can point "up --remove-orphans" at another stack."""
+        self.assertEqual(compose_doc()["name"], COMPOSE_PROJECT)
+        self.units.mkdir()
+        proc = self.run_script(*self.base_args(), *self.systemd_args())
+        self.assert_exit(proc, 0)
+        calls = self.project_calls()
+        self.assertTrue(calls)
+        for call in calls:
+            self.assertTrue(call.startswith(f"compose {PROJECT_FLAG} --env-file "), call)
+        text = (self.units / "helen-server.service").read_text(encoding="utf-8")
+        for prefix, action in (("ExecStart=", " up -d --remove-orphans"), ("ExecStop=", " down")):
+            line = next(line for line in text.split("\n") if line.startswith(prefix))
+            self.assertTrue(line.endswith(action), line)
+            self.assertIn(f" compose {PROJECT_FLAG} --env-file ", line)
+            self.assertLess(line.index(PROJECT_FLAG), line.index(action))
+        plain = self.run_script(*self.base_args())
+        self.assert_exit(plain, 0)
+        self.assertIn(f"compose {PROJECT_FLAG} --env-file {self.b(self.env_file)} ", plain.stdout)
 
     def test_unit_start_command_passes_no_inherited_variable_to_compose(self):
         """R3b #6 (P1): every HELEN_*, COMPOSE_* or other variable of the service manager is dropped."""
@@ -1992,6 +2252,7 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertEqual({n for n in names if n.startswith(("HELEN_", "COMPOSE_"))}, set(), proc.stdout)
         self.assertNotIn("UNRELATED_MANAGER_VARIABLE", names)
         self.assertIn(f"PATH={UNIT_PATH}", proc.stdout.splitlines())
+        self.assertIn(f"DOCKER_CONFIG={self.b(self.install)}/docker-config", proc.stdout.splitlines())
 
     def test_default_unit_folder_is_the_system_folder(self):
         self.assertIn(f'readonly system_unit_dir="{SYSTEM_UNIT_DIR}"', script_text())
@@ -2013,7 +2274,8 @@ def run_build_release(*argv: object) -> tuple[int, dict]:
 
 class ServerBundlePackagingTests(unittest.TestCase):
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
+        # Run as root, the installer walks the docker path, so the temporary folder must pass that walk.
+        tmp = tempfile.TemporaryDirectory(dir=installer_temp_base())
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(os.path.realpath(tmp.name))
         code, report = run_build_release("smoke-payload", "--dest", self.tmp / "payload")
@@ -2085,8 +2347,10 @@ class ServerBundlePackagingTests(unittest.TestCase):
                 self.assertEqual(shipped, (SERVER / name).read_bytes())
                 self.assertNotIn(b"\r", shipped)
         write_program(self.tmp / "bin" / "fake-docker", FAKE_DOCKER)
+        write_program(self.tmp / "bin" / "fake-docker-compose", FAKE_COMPOSE_PLUGIN)
         env = {k: v for k, v in support.clean_env().items() if not k.startswith(("HELEN_", "FAKE_"))}
         env.update(HELEN_DOCKER_BIN=bash_path(self.tmp / "bin" / "fake-docker"),
+                   HELEN_DOCKER_COMPOSE_PLUGIN=bash_path(self.tmp / "bin" / "fake-docker-compose"),
                    FAKE_DOCKER_LOG=bash_path(self.tmp) + "/docker.log")
         proc = subprocess.run([BASH, bash_path(bundle / "install-helen-server.sh"), "--env-file",
                                bash_path(self.tmp) + "/conf/helen.env", "--data-dir", bash_path(self.tmp) + "/data",

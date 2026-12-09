@@ -79,11 +79,29 @@ root and cannot be changed by group or others:
 
 - the install dir, the env file, the data dir and the unit folder, and every folder above each of
   them up to `/`;
-- each bundle file and the unit that the installer keeps because it already matches;
-- the `docker` program the unit runs and `/usr/bin/env`, with every folder and symbolic link on
-  the way to them.
+- the `docker` program the unit runs, `/usr/bin/env`, and every Docker Compose plugin file in the
+  standard plugin folders (`/usr/local/lib`, `/usr/local/libexec`, `/usr/lib` and `/usr/libexec`,
+  each followed by `/docker/cli-plugins/docker-compose`), with every folder and symbolic link on
+  the way to them;
+- every folder on the unit's `PATH`.
 
-No symbolic link may appear in the install dir or data dir path, or in a service folder.
+The installer checks `docker` and the Compose plugin before it runs either one, and it does the
+same whenever it runs as root, with or without `--install-systemd`. A missing plugin folder is
+fine, but the folder above it must pass the same rule, so nobody else can add a plugin there.
+
+No symbolic link may appear in the install dir or data dir path, or in a service folder, and none
+of the install dir, data dir, SSH key folder or unit folder may be `/`.
+
+A bundle file or unit that already matches the new one is kept only when it passes the same rule
+at the moment the installer keeps it. Otherwise the installer writes a new copy next to it and
+renames the copy over it.
+
+The unit runs Docker with `DOCKER_CONFIG` set to `<install dir>/docker-config`. The installer
+never creates that folder, and refuses to continue when it holds a `config.json` or a
+`cli-plugins` folder. Docker therefore never loads a CLI plugin, credential helper or context from
+a home folder, including the home folder that `sudo` may keep. The installer's own Docker calls
+use an empty folder of the same kind. The unit cannot log in to a registry, so put the images on
+the host before you start it.
 
 Other options:
 
@@ -106,9 +124,13 @@ therefore clears every `HELEN_*` and `COMPOSE_*` variable it inherits before it 
 reads only three of them first, as installer options: `HELEN_DOCKER_BIN`, `HELEN_NVIDIA_SMI_BIN`
 and `HELEN_NVIDIA_HOOK_BIN`.
 
-The unit goes further. It starts Compose through `/usr/bin/env -i` with a fixed `PATH`, so no
-variable of the service manager reaches Compose, whatever its name. Variables set with
-`systemctl set-environment` or in a drop-in are ignored too.
+The unit goes further. It starts Compose through `/usr/bin/env -i` with a fixed `PATH` and
+`DOCKER_CONFIG`, so no other variable of the service manager reaches Compose, whatever its name.
+Variables set with `systemctl set-environment` or in a drop-in are ignored too.
+
+Every Compose call of the installer and the unit passes `--project-name helen-server`, the `name`
+in `docker-compose.yml`. A `COMPOSE_PROJECT_NAME` set anywhere else cannot point
+`up -d --remove-orphans` or `down` at another stack on the same host.
 
 When the installer inherited any of these variables, the start command it prints begins with
 `env -u NAME ...` so a copied command behaves the same way. To run Compose by hand, use a shell
@@ -126,10 +148,15 @@ where `env | grep -E '^(HELEN|COMPOSE)_'` prints nothing.
 - Every line of the env file must be empty, a comment that starts with `#`, or `KEY=VALUE` with
   an upper-case key. Values may use letters, digits and `. _ / @ + : , = ~ % -`. The installer
   refuses quotes, spaces, `export`, `$`, `\`, a `#` after a value, Windows line endings and any
-  key set twice, and names the line. Docker Compose reads those in its own way, so the installer
-  and Compose could otherwise see different settings.
+  key set twice, and names the line. It also refuses a file with a NUL byte anywhere in it. Docker
+  Compose reads those in its own way, so the installer and Compose could otherwise see different
+  settings.
+- The env file may only set the keys that `.env.example` lists. The installer refuses any other
+  key, such as `COMPOSE_PROJECT_NAME` or `COMPOSE_PROFILES`, and names it, because Compose reads
+  such keys as its own settings.
 - `HELEN_DATA_DIR` and `HELEN_SSH_AUTH_DIR` in an existing env file must be absolute paths in
-  canonical form, and must equal `--data-dir` and `--ssh-auth-dir` when you pass those.
+  canonical form, must not be `/`, and must equal `--data-dir` and `--ssh-auth-dir` when you pass
+  those.
 - Published ports bind to `HELEN_BIND_ADDRESS`, which defaults to `127.0.0.1`. Keep it there and
   let desktops in through the TLS reverse proxy described next.
 
@@ -204,13 +231,20 @@ from this bundle.
 
 1. Load the images for the new version (see "Load the images first").
 2. Unpack the new bundle and change into its folder.
-3. Edit the env file by hand: set `HELEN_IMAGE_TAG` to the new version and add any setting the
-   new `.env.example` introduces. The installer never edits an existing env file; it lists
-   missing settings and stops.
+3. Edit the env file by hand: set `HELEN_IMAGE_TAG` to the new version, add any setting the new
+   `.env.example` introduces, and delete any key it no longer lists. The installer never edits an
+   existing env file; it lists missing and extra settings and stops.
 4. Run `sudo ./install-helen-server.sh --profile core --install-systemd --dry-run`, then the same
    command without `--dry-run`. It replaces the bundle files in the install dir and keeps the env
    file and the data.
-5. Run `sudo systemctl restart helen-server.service`.
+5. Put the public key of every current SSH user into `/etc/helen/ssh/authorized_keys` (or
+   `HELEN_SSH_AUTH_DIR/authorized_keys`). Take each key from a source you trust, such as your own
+   key list or the user's own `.pub` file. Never copy a key file that sat in the data dir, because
+   the containers could change it. Releases before this one kept the keys elsewhere, and the
+   installer creates this file empty, so a user whose key is missing is locked out after the
+   restart. Check the result with `sudo ssh-keygen -lf /etc/helen/ssh/authorized_keys`, which
+   prints one fingerprint per key and fails on a line it cannot read.
+6. Run `sudo systemctl restart helen-server.service`.
 
 If the installer refuses because `helen-server.service` already exists with other content (a
 different profile, or a newer unit layout), take a backup, then remove the old unit and rerun
@@ -255,7 +289,8 @@ file and its secrets, so back it up first if you may reinstall. The data in
 Remove the images with `docker image rm` when you no longer need them.
 
 Without systemd, run the printed Compose command with `down` in place of `up -d`, then delete
-the env file and the data dir.
+the env file, the data dir and the SSH key folder (`HELEN_SSH_AUTH_DIR`, by default
+`/etc/helen/ssh` for root and `${XDG_CONFIG_HOME:-$HOME/.config}/helen/ssh` for other users).
 
 ## Data
 

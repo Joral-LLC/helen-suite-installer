@@ -2,29 +2,37 @@
 # install-helen-server.sh - prepare a Linux host for the Helen Server (Wave 3) Docker Compose stack.
 #
 # What it does, in order. Every check runs before the first file is written:
-#   1. Preflight: Docker Engine is reachable, "docker compose" is version 2 or newer, and for
+#   1. Programs: when root runs docker (this script runs as root, or --install-systemd writes a root
+#      unit), the docker CLI, every Docker Compose plugin file Docker could load and, for the unit,
+#      /usr/bin/env and the folders on its PATH are checked like the root-owned paths in step 3
+#      before docker runs even once. Docker then runs with DOCKER_CONFIG set to a folder with no
+#      client config and no CLI plugins, so it never loads a plugin from a home folder.
+#   2. Preflight: Docker Engine is reachable, "docker compose" is version 2 or newer, and for
 #      --profile gpu the NVIDIA driver lists a GPU and the NVIDIA Container Toolkit is installed.
 #      HELEN_* and COMPOSE_* variables inherited from the calling shell are cleared first, because
-#      Docker Compose would let them override the env file.
-#   2. Paths: no symbolic link may appear in the data dir path, in a service folder, in the SSH key
+#      Docker Compose would let them override the env file. Every Compose call names the project
+#      (--project-name helen-server), so no setting can point it at another stack.
+#   3. Paths: no symbolic link may appear in the data dir path, in a service folder, in the SSH key
 #      folder path, or (with --install-systemd) in the install dir path, and every existing service
-#      folder must belong to HELEN_UID:HELEN_GID. The SSH key folder (HELEN_SSH_AUTH_DIR) must lie
-#      outside the data dir, and it and every folder above it must be owned by root (or by the user
-#      running this script, when that is not root) and must not be writable by group or others.
-#      With --install-systemd the unit runs as root, so the same rule covers the install dir, env
-#      file, data dir and unit folder and every folder above them, the bundle files and unit it
-#      keeps, and the docker and env programs the unit runs, including every link on the way.
-#   3. Settings: an existing env file must use only plain KEY=VALUE lines that Docker Compose reads
-#      the same way, and is checked for missing keys and for empty or CHANGE_ME values; it is never
-#      edited. A new one is built from .env.example in a private temporary folder, with a fresh
-#      64-character random hex value for every empty secret.
-#   4. "docker compose config" validates the stack with the chosen profile against those settings,
+#      folder must belong to HELEN_UID:HELEN_GID. None of these folders may be /. The SSH key folder
+#      (HELEN_SSH_AUTH_DIR) must lie outside the data dir, and it and every folder above it must be
+#      owned by root (or by the user running this script, when that is not root) and must not be
+#      writable by group or others. With --install-systemd the unit runs as root, so the same rule
+#      covers the install dir, env file, data dir and unit folder and every folder above them.
+#   4. Settings: an existing env file must hold no NUL byte, only plain KEY=VALUE lines that Docker
+#      Compose reads the same way, and only keys that .env.example lists; it is checked for missing
+#      keys and for empty or CHANGE_ME values, and it is never edited. A new one is built from
+#      .env.example in a private temporary folder, with a fresh 64-character random hex value for
+#      every empty secret.
+#   5. "docker compose config" validates the stack with the chosen profile against those settings,
 #      and "docker image inspect" checks that every image the profile needs is on this host.
-#   5. Writes: a new env file is staged in its own folder and hard-linked into place (mode 600), so
+#   6. Writes: a new env file is staged in its own folder and hard-linked into place (mode 600), so
 #      it is either complete or absent and never replaces a file; the data folders are created; the
 #      SSH key folder (mode 755) and an empty authorized_keys (mode 644) are created when missing;
 #      with --install-systemd the bundle is copied into the install dir and helen-server.service is
-#      written (and enabled when it goes to the system unit folder). The stack is not started.
+#      written (and enabled when it goes to the system unit folder). A bundle file or unit that
+#      already matches is kept only when, at that moment, it is a regular file that root can trust;
+#      otherwise a staged copy is renamed over it. The stack is not started.
 #
 # Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check failed).
 set -euo pipefail
@@ -58,10 +66,16 @@ readonly env_line_re='^([A-Z][A-Z0-9_]*)=([A-Za-z0-9._/@+:,=~%-]*)$'
 readonly core_dirs=(web-portal mcp-gateway mnemonic-git update-feed)
 readonly gpu_dirs=(ollama-models gpu-switchboard render-daemon)
 readonly bundle_files=(docker-compose.yml .env.example install-helen-server.sh README.md)
-# The unit starts Compose through "env -i" with only this PATH, so no variable of the service
-# manager (HELEN_*, COMPOSE_* or any other) reaches it.
+# The unit starts Compose through "env -i" with only this PATH and DOCKER_CONFIG, so no variable of
+# the service manager (HELEN_*, COMPOSE_* or any other) reaches it.
 readonly env_bin="/usr/bin/env"
 readonly unit_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Every Compose call names the project, so a COMPOSE_PROJECT_NAME anywhere cannot point "up
+# --remove-orphans" or "down" at another stack. It matches "name:" in docker-compose.yml.
+readonly compose_project="helen-server"
+# Folders where the docker CLI on Linux looks for CLI plugins when DOCKER_CONFIG holds none.
+readonly compose_plugin_dirs=(/usr/local/lib/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+  /usr/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins)
 readonly max_links=40
 
 profile="core"
@@ -77,12 +91,17 @@ dry_run=0
 docker_bin="${HELEN_DOCKER_BIN:-docker}"
 nvidia_smi_bin="${HELEN_NVIDIA_SMI_BIN:-nvidia-smi}"
 nvidia_hook_bin="${HELEN_NVIDIA_HOOK_BIN:-nvidia-container-runtime-hook}"
+compose_plugin_bin="${HELEN_DOCKER_COMPOSE_PLUGIN:-}"
 
 script_dir=""
 compose_file=""
 example_file=""
 run_dir=""
 docker_path=""
+root_runs_docker=0
+unit_docker_config=""
+unit_staged=""
+walk_result=""
 env_exists=0
 run_uid=""
 run_gid=""
@@ -104,6 +123,7 @@ example_keys=()
 env_keys=()
 declare -A example_settings=()
 declare -A env_settings=()
+declare -A walk_checked=()
 inherited_vars=()
 profile_images=()
 missing_images=()
@@ -169,17 +189,21 @@ Options:
   -h, --help             Show this help.
 
 With --install-systemd the unit runs as root, so the install dir, env file, data dir and unit
-folder, and every folder above them, the bundle files and unit the installer keeps, and the docker
-and env programs the unit runs, must be owned by root (or by the user running this script, when
-that is not root) and must not be writable by group or others. The SSH key folder must pass the
-same rule on every install.
+folder, and every folder above them, the bundle files and unit the installer keeps, the docker,
+Docker Compose plugin and env programs the unit runs, and the folders on the unit's PATH must be
+owned by root (or by the user running this script, when that is not root) and must not be
+writable by group or others. The SSH key folder must pass the same rule on every install. When
+this script runs as root, docker and its Compose plugin are checked before docker first runs.
 
 Docker Compose lets shell variables override the env file, so this script clears every HELEN_*
-and COMPOSE_* variable it inherits, and the unit starts Compose through "env -i" with a fixed PATH.
-The env file may only hold empty lines, "#" comments and plain KEY=VALUE lines.
+and COMPOSE_* variable it inherits, names the project (--project-name helen-server) on every
+Compose call, and the unit starts Compose through "env -i" with a fixed PATH and DOCKER_CONFIG.
+The env file may only hold empty lines, "#" comments and plain KEY=VALUE lines with the keys
+.env.example lists.
 
-Installer-only environment overrides: HELEN_DOCKER_BIN (docker CLI), HELEN_NVIDIA_SMI_BIN
-(nvidia-smi), HELEN_NVIDIA_HOOK_BIN (nvidia-container-runtime-hook).
+Installer-only environment overrides: HELEN_DOCKER_BIN (docker CLI), HELEN_DOCKER_COMPOSE_PLUGIN
+(a Compose plugin file Docker keeps outside the standard plugin folders; checked like them),
+HELEN_NVIDIA_SMI_BIN (nvidia-smi), HELEN_NVIDIA_HOOK_BIN (nvidia-container-runtime-hook).
 
 Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check failed).
 EOF
@@ -239,7 +263,7 @@ clear_inherited_env() {
   local name
   while IFS= read -r name; do
     case "$name" in
-      HELEN_DOCKER_BIN | HELEN_NVIDIA_SMI_BIN | HELEN_NVIDIA_HOOK_BIN)
+      HELEN_DOCKER_BIN | HELEN_DOCKER_COMPOSE_PLUGIN | HELEN_NVIDIA_SMI_BIN | HELEN_NVIDIA_HOOK_BIN)
         unset "$name"
         ;;
       HELEN_* | COMPOSE_*)
@@ -273,10 +297,14 @@ absolute_path() {
 # empty lines, lines that start with "#", and lines that match env_line_re. Compose would read
 # "export", quotes, spaces, "#", "$", "\" or a continued line differently, and with a repeated key
 # the last copy would win, so each of those is refused with its line number. Values are never
-# printed, because they may be secrets.
+# printed, because they may be secrets. Bash "read" drops NUL bytes that Docker Compose would
+# keep, so a file with any NUL byte is refused before its first line is read.
 parse_env_file() {
   local file="$1" line number=0 key
   local -n parsed_values="$2" parsed_keys="$3"
+  if ! LC_ALL=C tr -d '\000' <"$file" | cmp -s -- - "$file"; then
+    refuse "$file contains a NUL byte, which this installer and Docker Compose would read differently; remove it. The file was left untouched."
+  fi
   while IFS= read -r line || [[ -n "$line" ]]; do
     number=$((number + 1))
     [[ -n "$line" && "$line" != "#"* ]] || continue
@@ -343,6 +371,12 @@ trusted_owner() {
   [[ "$1" == 0 || ("$run_uid" != 0 && "$1" == "$run_uid") ]]
 }
 
+# True when path $1 is folder $2 or lies inside it. "/" holds every path, so it is handled before
+# a "/" is appended (which would turn it into "//" and match nothing).
+path_within() {
+  [[ "$2" == / || "$1" == "$2" || "$1" == "$2/"* ]]
+}
+
 # One file, folder or link that root relies on must be owned by root (or by the user running this
 # script, when that is not root). A file or folder must also not be writable by group or others; a
 # link always shows mode 777, and who may replace it is decided by the folder that holds it.
@@ -376,13 +410,15 @@ check_trusted_path() {
   done
 }
 
-# The root unit runs this program by its path. The path is walked the way the kernel resolves it,
-# one part at a time from /, and every folder, link and link target on the way, and the program
-# file itself, must pass check_trusted_entry. Links are allowed (/bin, alternatives) but followed.
-check_trusted_program() {
+# Root runs a program or searches a folder by this path. The path is walked the way the kernel
+# resolves it, one part at a time from /, and every folder, link and link target on the way, and
+# the last part itself, must pass check_trusted_entry. Links are allowed (/bin, alternatives) but
+# followed. The resolved path is left in walk_result. The walks share folders such as / and /usr,
+# so each entry that passed is remembered for the rest of this preflight and not read again.
+walk_trusted() {
   local label="$1" path="$2" walked="" rest seg next target links=0
   [[ "$path" == /* ]] || refuse "$label: $path is not an absolute path"
-  check_trusted_entry "$label" /
+  walked_entry_is_trusted "$label" /
   rest="${path#/}"
   while [[ -n "$rest" ]]; do
     seg="${rest%%/*}"
@@ -397,7 +433,7 @@ check_trusted_program() {
     esac
     next="$walked/$seg"
     [[ -e "$next" || -L "$next" ]] || refuse "$label: $next does not exist"
-    check_trusted_entry "$label" "$next"
+    walked_entry_is_trusted "$label" "$next"
     if [[ ! -L "$next" ]]; then
       walked="$next"
       continue
@@ -411,11 +447,45 @@ check_trusted_program() {
     fi
     rest="$target${rest:+/$rest}"
   done
-  [[ -n "$walked" && -f "$walked" && -x "$walked" ]] || refuse "$label: $path is not an executable regular file"
+  walk_result="${walked:-/}"
 }
 
-# A bundle file or unit that the installer keeps because its bytes already match is used by the
-# root unit as it is, so it must still be a regular file (not a link) and pass check_trusted_entry.
+# check_trusted_entry for walk_trusted, once per path and preflight. Kept files never use this:
+# they are checked again at the moment they are kept.
+walked_entry_is_trusted() {
+  [[ -z "${walk_checked[$2]+set}" ]] || return 0
+  check_trusted_entry "$1" "$2"
+  walk_checked[$2]=1
+}
+
+check_trusted_program() {
+  walk_trusted "$1" "$2"
+  [[ -f "$walk_result" && -x "$walk_result" ]] || refuse "$1: $2 is not an executable regular file"
+}
+
+check_trusted_folder() {
+  walk_trusted "$1" "$2"
+  [[ -d "$walk_result" ]] || refuse "$1: $2 is not a folder"
+}
+
+# A folder root searches, or a program file root may run, that need not exist yet. When it is
+# missing, the nearest folder above it that exists (or a link on the way) must pass, so that only
+# root, or the user running this script, can create it later.
+check_trusted_location() {
+  local label="$1" kind="$2" path="$3" probe="$3"
+  while [[ ! -e "$probe" && ! -L "$probe" ]]; do
+    probe="${probe%/*}"
+    probe="${probe:-/}"
+  done
+  if [[ "$probe" == "$path" && "$kind" == program ]]; then
+    check_trusted_program "$label" "$path"
+  else
+    check_trusted_folder "$label" "$probe"
+  fi
+}
+
+# A bundle file or unit that root keeps because its bytes already match is used as it is, so it
+# must be a regular file (not a link) that passes check_trusted_entry at the moment it is kept.
 check_kept_file() {
   local label="$1" path="$2"
   if [[ -L "$path" || ! -f "$path" ]]; then
@@ -424,9 +494,32 @@ check_kept_file() {
   check_trusted_entry "$label" "$path"
 }
 
+# The same rule as check_kept_file as a test: true when the file may be kept, false when it must be
+# replaced. Run it in the same step that decides to keep the file, never earlier.
+kept_file_is_trusted() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  read_meta "$1"
+  trusted_owner "$meta_uid" && ! ((8#$meta_mode & 8#022))
+}
+
+# Replaces $2 with the content of $1 in one step. The copy is staged next to the target, checked
+# and renamed over it, so the target is never partial, and a link or another user's file under
+# that name is replaced, never followed or written through.
+replace_file() {
+  local src="$1" dest="$2" mode="$3" dir tmp
+  dir="$(dirname -- "$dest")"
+  tmp="$(mktemp -- "$dir/.helen-stage.XXXXXXXXXX")" || refuse "cannot create a temporary file in $dir"
+  cleanup_paths+=("$tmp")
+  if ! cat -- "$src" >"$tmp" || ! cmp -s -- "$src" "$tmp"; then
+    refuse "could not write $dest completely (is the disk full?)"
+  fi
+  chmod "$mode" -- "$tmp"
+  mv -f -T -- "$tmp" "$dest" || refuse "could not replace $dest"
+}
+
 compose_cmd() {
-  printf '%s compose --env-file %s -f %s/docker-compose.yml %s' "$docker_path" "$env_file" "$run_dir" \
-    "${profile_args[*]}"
+  printf '%s compose --project-name %s --env-file %s -f %s/docker-compose.yml %s' "$docker_path" \
+    "$compose_project" "$env_file" "$run_dir" "${profile_args[*]}"
 }
 
 # Prefix for printed commands: unsets the variables the calling shell had, so a copy-pasted command
@@ -499,14 +592,73 @@ check_bundle() {
   [[ -f "$example_file" && -r "$example_file" ]] || refuse ".env.example is missing next to this script"
   parse_env_file "$example_file" example_settings example_keys
   [[ ${#example_keys[@]} -gt 0 ]] || refuse ".env.example lists no settings"
+  # .env.example is the list of keys an env file may set, so it must hold no COMPOSE_* or other key
+  # that Docker Compose would read as its own setting.
+  local key
+  for key in "${example_keys[@]}"; do
+    [[ "$key" == HELEN_* ]] || refuse ".env.example sets $key; it may only set HELEN_* keys"
+  done
 }
 
-check_docker() {
-  local found server compose major
+# Every Compose plugin file the docker CLI could load. DOCKER_CONFIG names a folder without CLI
+# plugins, so Docker only looks in compose_plugin_dirs, plus HELEN_DOCKER_COMPOSE_PLUGIN when set.
+# Each plugin found there must pass check_trusted_program; for each one that is missing, the
+# nearest folder above it must pass, so that no other user can add a plugin there later.
+check_compose_plugins() {
+  local dir path found=0
+  for dir in "${compose_plugin_dirs[@]}"; do
+    path="$dir/docker-compose"
+    check_trusted_location "Docker Compose plugin" program "$path"
+    if [[ -e "$path" ]]; then
+      found=1
+    fi
+  done
+  if [[ -n "$compose_plugin_bin" ]]; then
+    check_trusted_program "Docker Compose plugin" "$compose_plugin_bin"
+    found=1
+  fi
+  ((found)) || refuse "the Docker Compose v2 plugin ('docker compose') was not found in ${compose_plugin_dirs[*]}. Install docker-compose-plugin and rerun."
+}
+
+# The unit runs Compose with this PATH, and Docker may start helper programs found on it, so each
+# folder on it must pass the same rule (or, when missing, the nearest folder above it).
+check_unit_path() {
+  local dir
+  local -a dirs=()
+  IFS=: read -r -a dirs <<<"$unit_path"
+  for dir in "${dirs[@]}"; do
+    check_trusted_location "unit PATH folder" folder "$dir"
+  done
+}
+
+# Finds the docker CLI. When root runs it (this script as root, or the unit with
+# --install-systemd), docker, every Compose plugin file it could load and, for the unit, the env
+# program and the PATH folders are checked before docker runs even once. Docker then runs with
+# DOCKER_CONFIG set to a folder that holds no client config and no CLI plugins (here one inside
+# the private temporary folder; for the unit, see check_unit_docker_config), so neither this
+# script nor the unit loads a plugin, credential helper or context from a home folder.
+check_programs() {
+  local found
   found="$(command -v -- "$docker_bin" 2>/dev/null)" ||
     refuse "Docker CLI '$docker_bin' was not found. Install Docker Engine (https://docs.docker.com/engine/install/) and rerun."
   docker_path="$(realpath -m -s -- "$found")"
   [[ "$docker_path" =~ $safe_path_re ]] || refuse "Docker CLI path $docker_path contains special characters"
+  if [[ "$run_uid" == 0 || $install_systemd -eq 1 ]]; then
+    root_runs_docker=1
+  fi
+  [[ $root_runs_docker -eq 1 ]] || return 0
+  ensure_private_dir
+  export DOCKER_CONFIG="$private_dir/docker-config"
+  check_trusted_program "Docker CLI" "$docker_path"
+  check_compose_plugins
+  if [[ $install_systemd -eq 1 ]]; then
+    check_trusted_program "env program" "$env_bin"
+    check_unit_path
+  fi
+}
+
+check_docker() {
+  local server compose major
   if ! server="$("$docker_path" version --format '{{.Server.Version}}' 2>/dev/null)" || [[ -z "$server" ]]; then
     refuse "Docker Engine is not reachable. Start it (systemctl start docker) and run this as root or as a member of the docker group."
   fi
@@ -548,6 +700,7 @@ resolve_install_dir() {
   install_dir="$(absolute_path "--install-dir" "$install_dir")"
   [[ "$install_dir" != "/" ]] || usage_error "--install-dir must not be /"
   run_dir="$install_dir"
+  unit_docker_config="$install_dir/docker-config"
 }
 
 check_env_file() {
@@ -581,7 +734,17 @@ check_env_file() {
   env_exists=1
 
   parse_env_file "$env_file" env_settings env_keys
-  local key missing=() unset_values=()
+  local key missing=() unset_values=() unknown=()
+  # Docker Compose reads COMPOSE_* keys in the env file as its own settings (a COMPOSE_PROJECT_NAME
+  # would point the stack at another project), so only the keys .env.example lists are accepted.
+  for key in "${env_keys[@]}"; do
+    if [[ -z "${example_settings[$key]+set}" ]]; then
+      unknown+=("$key")
+    fi
+  done
+  if [[ ${#unknown[@]} -gt 0 ]]; then
+    refuse "$env_file sets keys that .env.example does not list: ${unknown[*]}. Docker Compose would read COMPOSE_* and other extra keys as its own settings, so only the keys in .env.example are accepted; remove those lines. The file was left untouched."
+  fi
   for key in "${example_keys[@]}"; do
     if [[ -z "${env_settings[$key]+set}" ]]; then
       missing+=("$key")
@@ -714,7 +877,9 @@ check_ssh_dir() {
   else
     ssh_dir="$(absolute_path "--ssh-auth-dir" "${XDG_CONFIG_HOME:-${HOME:?HOME is not set}/.config}/helen/ssh")"
   fi
-  if [[ "$ssh_dir/" == "$data_dir/"* || "$data_dir/" == "$ssh_dir/"* ]]; then
+  [[ "$ssh_dir" != / ]] ||
+    refuse "the SSH key folder must not be /, because mnemonic-git-hub would mount the whole host; choose another --ssh-auth-dir"
+  if path_within "$ssh_dir" "$data_dir" || path_within "$data_dir" "$ssh_dir"; then
     refuse "the SSH key folder $ssh_dir must be outside the data dir $data_dir and must not contain it, because the containers can write there; choose another --ssh-auth-dir"
   fi
   check_trusted_path "SSH key folder" "$ssh_dir"
@@ -767,7 +932,7 @@ check_install_dir() {
 
 render_unit() {
   local start
-  start="$env_bin -i PATH=$unit_path $(compose_cmd)"
+  start="$env_bin -i PATH=$unit_path DOCKER_CONFIG=$unit_docker_config $(compose_cmd)"
   unit_text="# Generated by install-helen-server.sh for profile '$profile'. Customise it with
 # \"systemctl edit $unit_name\" rather than editing this file.
 [Unit]
@@ -781,7 +946,8 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$install_dir
 # Settings come only from the env file. Docker Compose would let HELEN_* and COMPOSE_* variables
-# override it, so it starts with an empty environment (env -i) and a fixed PATH.
+# override it, so it starts with an empty environment (env -i), a fixed PATH, a Docker client
+# config folder without plugins (DOCKER_CONFIG) and a fixed project name.
 ExecStart=$start up -d --remove-orphans
 ExecStop=$start down
 TimeoutStartSec=15min
@@ -800,13 +966,17 @@ check_systemd() {
   else
     systemd_dir="$(absolute_path "--systemd-dir" "$systemd_dir")"
   fi
+  [[ "$systemd_dir" != / ]] || usage_error "--systemd-dir must not be /"
   [[ -d "$systemd_dir" ]] || refuse "unit folder $systemd_dir does not exist"
   [[ -w "$systemd_dir" && -x "$systemd_dir" ]] || refuse "unit folder $systemd_dir is not writable by $(id -un); run as root"
   unit_file="$systemd_dir/$unit_name"
   render_unit
+  ensure_private_dir
+  unit_staged="$private_dir/$unit_name"
+  printf '%s' "$unit_text" >"$unit_staged"
   if [[ -e "$unit_file" || -L "$unit_file" ]]; then
     [[ -f "$unit_file" && ! -L "$unit_file" ]] || refuse "$unit_file exists and is not a regular file"
-    if [[ "$(cat -- "$unit_file")" == "${unit_text%$'\n'}" ]]; then
+    if cmp -s -- "$unit_staged" "$unit_file"; then
       unit_state="unchanged"
     else
       refuse "$unit_file already exists with other content; remove it first, or use 'systemctl edit $unit_name' for local changes"
@@ -816,27 +986,40 @@ check_systemd() {
   fi
 }
 
+# The unit runs Docker with DOCKER_CONFIG set to this folder, which the installer never creates.
+# Only root (or the user running this script) may be able to create it, and when it exists it must
+# not hold a client config or CLI plugins, so the unit never loads a plugin, credential helper or
+# context that someone put there.
+check_unit_docker_config() {
+  local name
+  check_trusted_path "Docker config folder" "$unit_docker_config"
+  [[ -e "$unit_docker_config" ]] || return 0
+  [[ -d "$unit_docker_config" ]] || refuse "Docker config folder: $unit_docker_config exists and is not a folder"
+  for name in config.json cli-plugins; do
+    if [[ -e "$unit_docker_config/$name" || -L "$unit_docker_config/$name" ]]; then
+      refuse "Docker config folder: $unit_docker_config/$name exists, but the unit runs Docker without a client config or CLI plugins of its own; remove it and rerun"
+    fi
+  done
+}
+
 check_trust() {
   [[ $install_systemd -eq 1 ]] || return 0
-  local name path
+  local name
   check_trusted_path "install dir" "$install_dir"
   check_trusted_path "env file" "$env_file"
   check_trusted_path "data dir" "$data_dir"
   check_trusted_path "unit folder" "$systemd_dir"
-  # Files kept because their bytes already match are used as they are, so each must pass the same
-  # rule as a freshly written one. Files that differ are replaced by a new file and need no check.
-  for name in "${bundle_files[@]}"; do
-    path="$install_dir/$name"
-    if [[ -e "$path" ]] && cmp -s -- "$script_dir/$name" "$path"; then
-      check_kept_file "install dir" "$path"
-    fi
-  done
-  if [[ "$unit_state" == unchanged ]]; then
-    check_kept_file "unit file" "$unit_file"
+  check_unit_docker_config
+  # The bundle files and the unit are kept or replaced in install_bundle and install_unit, which
+  # check each kept file at the moment they keep it. Only a bundle that already runs from the
+  # install dir is used in place, so its files are checked here as well, before anything is written.
+  if [[ "$install_dir" == "$script_dir" ]]; then
+    for name in "${bundle_files[@]}"; do
+      if [[ -e "$install_dir/$name" || -L "$install_dir/$name" ]]; then
+        check_kept_file "install dir" "$install_dir/$name"
+      fi
+    done
   fi
-  # Root runs these two programs on every start and stop.
-  check_trusted_program "Docker CLI" "$docker_path"
-  check_trusted_program "env program" "$env_bin"
 }
 
 # The settings docker compose validates: the existing env file, or the new one built in a private
@@ -878,7 +1061,8 @@ prepare_settings() {
 }
 
 validate_compose() {
-  if ! "$docker_path" compose --env-file "$settings_file" -f "$compose_file" "${profile_args[@]}" config --quiet; then
+  if ! "$docker_path" compose --project-name "$compose_project" --env-file "$settings_file" -f "$compose_file" \
+    "${profile_args[@]}" config --quiet; then
     refuse "docker compose rejected the configuration (see the messages above)"
   fi
   say "docker compose config passed for profile $profile"
@@ -886,8 +1070,8 @@ validate_compose() {
 
 check_images() {
   local listing image
-  if ! listing="$("$docker_path" compose --env-file "$settings_file" -f "$compose_file" "${profile_args[@]}" \
-    config --images 2>/dev/null)"; then
+  if ! listing="$("$docker_path" compose --project-name "$compose_project" --env-file "$settings_file" \
+    -f "$compose_file" "${profile_args[@]}" config --images 2>/dev/null)"; then
     image_state="unknown"
     return 0
   fi
@@ -989,11 +1173,23 @@ create_ssh_dir() {
   say "created $keys (mode 644, empty); add one public key per line"
 }
 
-# The install dir holds the bundle the unit runs. Each file is staged next to its target and renamed
-# over the previous copy in one step; the env file in the same folder is never touched.
+# The one keep decision for a bundle file: the copy in the install dir is kept only when, checked
+# right now, it is a regular file root can trust and its bytes match. The trust check runs first:
+# once it passes, only root can change the file, so the bytes compared are the bytes kept.
+bundle_file_can_be_kept() {
+  kept_file_is_trusted "$2" && cmp -s -- "$1" "$2"
+}
+
+# The install dir holds the bundle the unit runs. Each file is kept (see bundle_file_can_be_kept)
+# or staged next to its target and renamed over it in one step; the env file there is never touched.
 install_bundle() {
-  local name src dest tmp mode
+  local name src dest mode
   if [[ "$install_dir" == "$script_dir" ]]; then
+    for name in "${bundle_files[@]}"; do
+      if [[ -e "$install_dir/$name" || -L "$install_dir/$name" ]]; then
+        check_kept_file "install dir" "$install_dir/$name"
+      fi
+    done
     say "the bundle already runs from $install_dir"
     return 0
   fi
@@ -1006,7 +1202,7 @@ install_bundle() {
     if [[ ! -f "$src" ]]; then
       continue
     fi
-    if [[ -f "$dest" && ! -L "$dest" ]] && cmp -s -- "$src" "$dest"; then
+    if bundle_file_can_be_kept "$src" "$dest"; then
       say "kept $dest"
       continue
     fi
@@ -1014,27 +1210,25 @@ install_bundle() {
     if [[ "$name" == *.sh ]]; then
       mode=755
     fi
-    tmp="$(mktemp -- "$install_dir/.helen-stage.XXXXXXXXXX")" || refuse "cannot create a temporary file in $install_dir"
-    cleanup_paths+=("$tmp")
-    if ! cat -- "$src" >"$tmp" || ! cmp -s -- "$src" "$tmp"; then
-      refuse "could not copy $name into $install_dir completely (is the disk full?)"
-    fi
-    chmod "$mode" -- "$tmp"
-    mv -f -- "$tmp" "$dest"
+    replace_file "$src" "$dest" "$mode"
     say "installed $dest"
   done
 }
 
+# A unit that matched in check_systemd is checked again here, in the same step that keeps it: it
+# must still match and be a regular file root can trust. A matching unit that root cannot trust is
+# replaced by a staged copy; a unit that changed since check_systemd is left alone and refused.
 install_unit() {
-  if [[ "$unit_state" == unchanged ]]; then
+  if [[ "$unit_state" == new ]]; then
+    publish_new_file "$unit_staged" "$unit_file" 644
+    say "wrote $unit_file"
+  elif [[ -L "$unit_file" || ! -f "$unit_file" ]] || ! cmp -s -- "$unit_staged" "$unit_file"; then
+    refuse "$unit_file changed while the installer was running; it was left untouched"
+  elif kept_file_is_trusted "$unit_file" && cmp -s -- "$unit_staged" "$unit_file"; then
     say "kept $unit_file (already up to date)"
   else
-    local staged
-    ensure_private_dir
-    staged="$private_dir/$unit_name"
-    printf '%s' "$unit_text" >"$staged"
-    publish_new_file "$staged" "$unit_file" 644
-    say "wrote $unit_file"
+    replace_file "$unit_staged" "$unit_file" 644
+    say "replaced $unit_file: it matched, but its owner or mode let someone other than root change it"
   fi
   if [[ "$systemd_dir" == "$system_unit_dir" ]]; then
     systemctl daemon-reload
@@ -1078,15 +1272,17 @@ print_dry_run() {
         if [[ ! -f "$script_dir/$name" ]]; then
           continue
         fi
-        if [[ -f "$install_dir/$name" ]] && cmp -s -- "$script_dir/$name" "$install_dir/$name"; then
+        if bundle_file_can_be_kept "$script_dir/$name" "$install_dir/$name"; then
           say "would keep $install_dir/$name"
         else
           say "would install $install_dir/$name"
         fi
       done
     fi
-    if [[ "$unit_state" == unchanged ]]; then
+    if [[ "$unit_state" == unchanged ]] && kept_file_is_trusted "$unit_file"; then
       say "would keep $unit_file (already up to date)"
+    elif [[ "$unit_state" == unchanged ]]; then
+      say "would replace $unit_file: it matches, but its owner or mode lets someone other than root change it"
     else
       say "would write $unit_file:"
       printf '%s' "$unit_text" | sed 's/^/    /'
@@ -1115,11 +1311,14 @@ main() {
   clear_inherited_env
   check_tools
   check_bundle
+  resolve_install_dir
+  # Nothing above runs docker. check_programs establishes trust in docker and its Compose plugin
+  # before check_docker runs either of them for the first time.
+  check_programs
   check_docker
   if [[ "$profile" == gpu ]]; then
     check_gpu
   fi
-  resolve_install_dir
   check_env_file
   check_identity
   check_data_dir
