@@ -1618,11 +1618,34 @@ class GenerateVendorBaselineTests(unittest.TestCase):
         self.source.write_bytes(_stock_zip(self.members))
         self.out = self.tmp / "baseline.json"
 
-    def generate(self, sha: str, source: Path | None = None) -> tuple[int, str, str]:
+    def generate(self, sha: str, source: Path | None = None, *extra: str) -> tuple[int, str, str]:
         return run_main("--generate-vendor-baseline", self.out, "--source-archive", source or self.source,
                         "--source-sha256", sha, "--source-url", "https://downloads.example.org/python-embed.zip",
                         "--vendor", "Example Vendor", "--vendor-version", "3.14.6", "--root", ROOT,
-                        "--no-default-denylist")
+                        "--no-default-denylist", *extra)
+
+    def test_existing_output_is_refused_without_force(self):
+        original = b'{"keep": "these exact bytes"}\n'
+        self.out.write_bytes(original)
+        code, out, err = self.generate(_sha256(self.source.read_bytes()))
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("vendor baseline already exists", err)
+        self.assertIn("--force", err)
+        self.assertEqual(self.out.read_bytes(), original)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["baseline.json", "python-embed.zip"])
+
+    def test_existing_output_is_replaced_with_force(self):
+        self.out.write_bytes(b'{"stale": true}\n')
+        code, out, err = self.generate(_sha256(self.source.read_bytes()), None, "--force")
+        self.assertEqual(code, 0, out + err)
+        doc = json.loads(self.out.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], SCAN.VENDOR_BASELINE_SCHEMA)
+        self.assertEqual(doc["sourceSha256"], _sha256(self.source.read_bytes()))
+        self.assertNotIn("stale", doc)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["baseline.json", "python-embed.zip"])
+        code, _, err = run_main("--force", "--no-default-denylist", "--payload", self.tmp)
+        self.assertEqual(code, 1, err)
+        self.assertIn("--force goes with --generate-vendor-baseline", err)
 
     def test_wrong_source_sha256_is_refused_before_unpacking(self):
         with mock.patch.object(SCAN, "_zip_members", side_effect=AssertionError("unpacked")):

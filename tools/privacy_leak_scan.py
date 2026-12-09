@@ -88,6 +88,7 @@ import lzma
 import math
 import os
 import re
+import secrets
 import stat
 import struct
 import subprocess
@@ -2034,15 +2035,29 @@ def vendor_baseline_bytes(doc: Mapping[str, object]) -> bytes:
     return (json.dumps(doc, indent=2, sort_keys=False, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def _write_new_file(path: Path, data: bytes) -> None:
-    """Write through a temporary file beside path, then replace path, so a half-written baseline
-    never exists under the final name."""
+def _write_new_file(path: Path, data: bytes, *, overwrite: bool = False) -> None:
+    """Write through a temporary file beside path, then move it into place, so a half-written
+    baseline never exists under the final name. Without overwrite an existing path (file, folder
+    or symlink, even a dangling one) is refused, both up front and atomically at the final move."""
+    exists = ConfigError(f"vendor baseline already exists: {path} (pass --force to overwrite)")
+    if not overwrite and os.path.lexists(path):
+        raise exists
     folder = path.parent if str(path.parent) else Path(".")
-    temp = folder / f".{path.name}.{os.getpid()}.tmp"
+    temp = folder / f".{path.name}.{secrets.token_hex(6)}.tmp"
     try:
         with open(temp, "xb") as handle:
             handle.write(data)
-        os.replace(temp, path)
+        if overwrite:
+            os.replace(temp, path)
+        elif os.name == "nt":
+            os.rename(temp, path)  # Windows rename refuses an existing destination.
+        else:
+            os.link(temp, path)  # POSIX link refuses an existing destination; rename would not.
+            os.unlink(temp)
+    except FileExistsError as exc:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+        raise exists from exc
     except OSError as exc:
         if os.path.lexists(temp):
             os.unlink(temp)
@@ -2237,6 +2252,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-url", metavar="URL", help="https URL the source archive was downloaded from.")
     parser.add_argument("--vendor", metavar="NAME", help="Vendor name recorded in the baseline.")
     parser.add_argument("--vendor-version", metavar="VER", help="Vendor version recorded in the baseline.")
+    parser.add_argument("--force", action="store_true",
+                        help="Allow --generate-vendor-baseline to overwrite an existing output file.")
     parser.add_argument("--self-test", action="store_true", help="Run the built-in adversarial self-test.")
     parser.add_argument("--hash-term", metavar="TERM", help="Print the sha256: denylist entry for TERM and exit.")
     parser.add_argument("--list-rules", action="store_true", help="Print rule ids and exit.")
@@ -2282,7 +2299,7 @@ def _generate_main(args: argparse.Namespace) -> int:
                   f"never exempt ({', '.join(sorted(VENDOR_HARD_FAIL_RULES))}); no baseline written")
             return EXIT_FINDINGS
         data = vendor_baseline_bytes(doc)
-        _write_new_file(Path(args.generate_vendor_baseline), data)
+        _write_new_file(Path(args.generate_vendor_baseline), data, overwrite=args.force)
     except ConfigError as exc:
         print(f"{TOOL}: error: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -2314,6 +2331,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         generator_only = [name for name in _GENERATOR_OPTIONS if getattr(args, name) is not None]
         if generator_only:
             raise ConfigError(f"--{generator_only[0].replace('_', '-')} goes with --generate-vendor-baseline")
+        if args.force:
+            raise ConfigError("--force goes with --generate-vendor-baseline")
         if args.payload is not None and (args.root is not None or args.staged or args.no_git):
             raise ConfigError("--payload cannot be combined with --root, --staged or --no-git")
         if args.staged and args.no_git:
