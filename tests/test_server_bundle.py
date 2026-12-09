@@ -33,6 +33,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from typing import Any, Sequence
@@ -429,8 +430,10 @@ def installer_temp_base() -> str | None:
 # Fake docker / nvidia-smi for installer runs
 # ---------------------------------------------------------------------------
 
-# Every call is logged to $FAKE_DOCKER_LOG, and every HELEN_* or COMPOSE_* variable the call can see
-# to $FAKE_DOCKER_LOG.env. "compose ... config --images" lists the profile's images from the env
+# Every call is logged to $FAKE_DOCKER_LOG, and every HELEN_* or COMPOSE_* variable the call can see,
+# and every Docker client variable that picks the Docker Engine (DOCKER_HOST, DOCKER_CONTEXT,
+# DOCKER_TLS_VERIFY, DOCKER_CERT_PATH), to $FAKE_DOCKER_LOG.env. "compose ... config --images" lists
+# the profile's images from the env
 # file's HELEN_IMAGE_PREFIX and HELEN_IMAGE_TAG; "image inspect" finds the names in FAKE_IMAGES
 # ("all" by default, "none", or a space-separated list). FAKE_CREATE_ON_CONFIG names a file that the
 # first compose project call creates, to play another program racing the installer, and every
@@ -438,7 +441,7 @@ def installer_temp_base() -> str | None:
 # each call sees is logged to $FAKE_DOCKER_LOG.config ("<unset>" when it has none).
 FAKE_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >>"$FAKE_DOCKER_LOG"
-env | grep -E '^(HELEN|COMPOSE)_' >>"$FAKE_DOCKER_LOG.env" || true
+env | grep -E '^(HELEN_|COMPOSE_|DOCKER_(HOST|CONTEXT|TLS_VERIFY|CERT_PATH)=)' >>"$FAKE_DOCKER_LOG.env" || true
 printf '%s\\n' "${DOCKER_CONFIG-<unset>}" >>"$FAKE_DOCKER_LOG.config"
 case "${1:-}" in
   version)
@@ -561,7 +564,12 @@ exec /usr/bin/cat "$@"
 
 SHIMS = {"stat": FAKE_STAT, "ln": FAKE_LN, "cat": FAKE_CAT}
 
+# Lists FAKE_GPU_COUNT GPUs (default 1). When FAKE_SMI_LOG is set, every run is logged there, so a
+# test can prove that an untrusted nvidia-smi never ran.
 FAKE_NVIDIA_SMI = """#!/usr/bin/env bash
+if [ -n "${FAKE_SMI_LOG:-}" ]; then
+  printf '%s\\n' "$*" >>"$FAKE_SMI_LOG"
+fi
 count="${FAKE_GPU_COUNT:-1}"
 i=0
 while [ "$i" -lt "$count" ]; do
@@ -571,6 +579,43 @@ done
 """
 
 FAKE_HOOK = "#!/usr/bin/env bash\nexit 0\n"
+
+# For the README key check: sudo runs the command as given, reading $FAKE_ENV_FILE in place of the
+# root install's env file.
+FAKE_SUDO = """#!/usr/bin/env bash
+args=()
+for arg in "$@"; do
+  if [ "$arg" = /opt/helen/server/.env ]; then
+    arg="$FAKE_ENV_FILE"
+  fi
+  args+=("$arg")
+done
+exec "${args[@]}"
+"""
+
+# ssh-keygen -lf - that reads exactly one line and accepts it only when it looks like an ed25519
+# public key, so the README check is proven to send each key line on its own.
+FAKE_SSH_KEYGEN = """#!/usr/bin/env bash
+if [ "$*" != "-lf -" ]; then
+  echo "unexpected arguments: $*" >&2
+  exit 64
+fi
+lines=0
+key=""
+while IFS= read -r line; do
+  lines=$((lines + 1))
+  key="$line"
+done
+case "$lines:$key" in
+  "1:ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"*)
+    set -- $key
+    echo "256 SHA256:fake-$2 $3 (ED25519)"
+    exit 0
+    ;;
+esac
+echo "(stdin) is not a public key file." >&2
+exit 255
+"""
 
 # Stands in for the Docker Compose plugin file that the installer checks (HELEN_DOCKER_COMPOSE_PLUGIN).
 # The fake docker answers "compose" itself, so this file is checked but never run.
@@ -1061,6 +1106,87 @@ class InstallScriptStaticTests(unittest.TestCase):
                 rel = "server/" + path.name
                 self.assertEqual(SCAN.scan_text(rel, path.read_text(encoding="utf-8")), [])
 
+    def test_readme_and_help_list_exactly_the_installer_overrides(self):
+        """R5b (Elder 2 P1 #13): the README and --help name every override the installer reads, and
+        the Docker Engine variables it clears."""
+        text = script_text()
+        read = set(re.findall(r'^\w+="\$\{(HELEN_[A-Z_]+):-[^}]*\}"$', text, re.MULTILINE))
+        self.assertEqual(read, {"HELEN_DOCKER_BIN", "HELEN_DOCKER_COMPOSE_PLUGIN", "HELEN_NVIDIA_SMI_BIN",
+                                "HELEN_NVIDIA_HOOK_BIN"})
+        cleared = re.search(r"^\s*(HELEN_[A-Z_]+(?: \| HELEN_[A-Z_]+)*)\)$", text, re.MULTILINE)
+        self.assertIsNotNone(cleared)
+        self.assertEqual(set(cleared.group(1).split(" | ")), read, "each override is cleared after it is read")
+        readme = README_PATH.read_text(encoding="utf-8")
+        section = readme.split("\n## Shell variables the installer clears\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(set(re.findall(r"^\| `(HELEN_[A-Z_]+)` \|", section, re.MULTILINE)), read)
+        self.assertNotRegex(readme, r"only (?:one|two|three) of them")
+        help_text = text.split("<<'EOF'", 1)[1].split("\nEOF\n", 1)[0]
+        for name in sorted(read):
+            self.assertIn(name, help_text)
+        daemon = re.search(r"^readonly docker_daemon_vars=\((?P<names>[^)]*)\)$", text, re.MULTILINE)
+        self.assertIsNotNone(daemon)
+        self.assertEqual(daemon.group("names").split(),
+                         ["DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"])
+        for name in daemon.group("names").split():
+            self.assertIn(name, section)
+            self.assertIn(name, help_text)
+
+    def test_readme_ssh_key_check_fails_on_any_bad_line_in_the_configured_folder(self):
+        """R5b (Elder 1 P2-5): ssh-keygen -lf on a whole file exits 0 when any one key reads, so the
+        upgrade step sends each key line through ssh-keygen on its own, reads HELEN_SSH_AUTH_DIR
+        from the env file, and asks for a fingerprint review before the restart."""
+        if BASH is None:
+            self.fail("bash is required to run the README key check; install Git for Windows or bash")
+        readme = README_PATH.read_text(encoding="utf-8")
+        upgrade = readme.split("\n## Upgrade\n", 1)[1].split("\n## ", 1)[0]
+        blocks = re.findall(r"^ *```bash\n(.*?)^ *```$", upgrade, re.MULTILINE | re.DOTALL)
+        self.assertEqual(len(blocks), 1, "the upgrade steps hold one bash key check")
+        snippet = textwrap.dedent(blocks[0])
+        self.assertIn('keys="${HELEN_SSH_AUTH_DIR:-/etc/helen/ssh}/authorized_keys"', snippet)
+        self.assertNotIn("fails on a line it cannot read", upgrade)
+        after = upgrade.split("```bash", 1)[1]
+        self.assertIn("systemctl restart helen-server.service", after)
+        review = after.split("systemctl restart helen-server.service", 1)[0]
+        self.assertIn("count", review)
+        self.assertIn("fingerprint", review)
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(os.path.realpath(raw))
+            fakes = tmp / "fakes"
+            write_program(fakes / "sudo", FAKE_SUDO)
+            write_program(fakes / "ssh-keygen", FAKE_SSH_KEYGEN)
+            ssh_dir = tmp / "custom-ssh"
+            ssh_dir.mkdir()
+            keys = ssh_dir / "authorized_keys"
+            env_file = tmp / "helen.env"
+            env_file.write_bytes(f"HELEN_SSH_AUTH_DIR={bash_path(ssh_dir)}\n".encode("utf-8"))
+            check = tmp / "check.sh"
+            check.write_bytes(snippet.encode("utf-8"))
+            good = ("# Helen SSH users\n"
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeyOne user1@workstation\n"
+                    "\n"
+                    "   # an indented comment\n"
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeyTwo user2@workstation\n")
+            env = {**support.clean_env(), "FAKE_ENV_FILE": bash_path(env_file)}
+
+            def run() -> subprocess.CompletedProcess[str]:
+                return subprocess.run([BASH, "-c", 'PATH="$1:$PATH"; exec "$BASH" "$2"', "readme-key-check",
+                                       bash_path(fakes), bash_path(check)], cwd=tmp, env=env, capture_output=True,
+                                      text=True, encoding="utf-8", errors="replace", timeout=120, check=False)
+
+            keys.write_bytes(good.encode("utf-8"))
+            proc = run()
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertIn(f"2 key(s) read from {bash_path(keys)}", proc.stdout)
+            self.assertIn("SHA256:fake-AAAAC3NzaC1lZDI1NTE5AAAAIKeyOne user1@workstation", proc.stdout)
+            self.assertIn("every key line is valid", proc.stdout)
+
+            keys.write_bytes((good + "ssh-ed25519 AAAAbroken user3@workstation\n").encode("utf-8"))
+            proc = run()
+            self.assertEqual(proc.returncode, 1, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertIn(f"line 6 of {bash_path(keys)} is not a valid public key", proc.stderr)
+            self.assertIn("2 key(s) read", proc.stdout)
+            self.assertNotIn("every key line is valid", proc.stdout)
+
 
 # ---------------------------------------------------------------------------
 # install-helen-server.sh: behaviour (needs bash)
@@ -1284,6 +1410,58 @@ class InstallScriptRunTests(unittest.TestCase):
                 self.assert_exit(proc, 0)
                 self.assertIn("NVIDIA: 1 GPU(s)", proc.stdout)
 
+    def test_nvidia_smi_must_be_trusted_before_it_runs(self):
+        """R5b (Elder 2 P1): the installer runs nvidia-smi itself, as root on a server, so the program
+        named by HELEN_NVIDIA_SMI_BIN or found on PATH, every folder above it and every link on the way
+        get the same walk as docker before it runs, with or without --dry-run."""
+        gpu_bin = self.tmp / "gpu-bin"
+        smi = gpu_bin / "nvidia-smi"
+        write_program(smi, FAKE_NVIDIA_SMI)
+        self.shim_dirs["nvidia"] = gpu_bin
+        linked = self.tmp / "gpu-bin-link"
+        self.link(gpu_bin, linked)
+        smi_log = self.tmp / "smi.log"
+        base_env = {"HELEN_NVIDIA_SMI_BIN": self.b(smi), "FAKE_DOCKER_NVIDIA": "1", "FAKE_SMI_LOG": self.b(smi_log)}
+        via_link = {"HELEN_NVIDIA_SMI_BIN": self.b(linked / "nvidia-smi")}
+        on_path = {"HELEN_NVIDIA_SMI_BIN": "nvidia-smi"}
+        uid, _ = bash_ids()
+        owners = "root" if uid == "0" else f"root or uid {uid}"
+        cases = {
+            "nvidia-smi of another user": (
+                {smi: f"{OTHER_UID} {OTHER_UID} 755"}, {},
+                f"nvidia-smi: {self.b(smi)} belongs to uid {OTHER_UID}, but root relies on it, so it must belong "
+                f"to {owners}"),
+            "group-writable nvidia-smi": ({smi: self.own("775")}, {}, f"nvidia-smi: {self.b(smi)} can be changed"),
+            "group-writable folder above nvidia-smi": ({gpu_bin: self.own("775")}, {},
+                                                       f"nvidia-smi: {self.b(gpu_bin)} can be changed"),
+            "link of another user": ({linked: f"{OTHER_UID} {OTHER_UID} 777"}, via_link,
+                                     f"nvidia-smi: {self.b(linked)} belongs to uid {OTHER_UID}"),
+            "group-writable folder behind a link": ({gpu_bin: self.own("775")}, via_link,
+                                                    f"nvidia-smi: {self.b(gpu_bin)} can be changed"),
+            "untrusted nvidia-smi found on PATH": ({gpu_bin: self.own("775")}, on_path,
+                                                   f"nvidia-smi: {self.b(gpu_bin)} can be changed"),
+        }
+        for label, (entries, env, message) in cases.items():
+            modes = ([], ["--dry-run"]) if label == "nvidia-smi of another user" else (["--dry-run"],)
+            for mode in modes:
+                with self.subTest(label, mode=mode):
+                    self.log.unlink(missing_ok=True)
+                    proc = self.run_script(*self.base_args(), "--profile", "gpu", *mode, shims=("stat", "nvidia"),
+                                           FAKE_STAT=self.fake_stat(entries), **{**base_env, **env})
+                    self.assert_refused(proc, message)
+                    self.assert_nothing_written()
+                    self.assertFalse(smi_log.exists(), "an untrusted nvidia-smi must never run")
+                    self.assertFalse(any(call.startswith("info") for call in self.docker_calls()))
+        # A trusted nvidia-smi, named directly, through a trusted link or found on PATH, runs with -L.
+        for label, env in {"named": {}, "through a link": via_link, "on PATH": on_path}.items():
+            with self.subTest(f"trusted nvidia-smi {label}"):
+                smi_log.unlink(missing_ok=True)
+                proc = self.run_script(*self.base_args(), "--profile", "gpu", "--dry-run", shims=("nvidia",),
+                                       **{**base_env, **env})
+                self.assert_exit(proc, 0)
+                self.assertIn("NVIDIA: 1 GPU(s)", proc.stdout)
+                self.assertEqual(smi_log.read_text(encoding="utf-8").splitlines(), ["-L"])
+
     def test_core_profile_never_checks_for_a_gpu(self):
         proc = self.run_script(*self.base_args(), "--dry-run", HELEN_NVIDIA_SMI_BIN=self.b(self.bin / "no-such-smi"))
         self.assert_exit(proc, 0)
@@ -1315,6 +1493,32 @@ class InstallScriptRunTests(unittest.TestCase):
         self.assertTrue(all("--profile gpu" not in call for call in self.project_calls()))
         self.assertTrue(all(call.endswith(f":{RELEASE}") for call in self.docker_calls()
                             if call.startswith("image inspect")))
+
+    def test_inherited_docker_engine_variables_never_reach_docker(self):
+        """R5b (Elder 2 P2): the unit starts without DOCKER_HOST, DOCKER_CONTEXT, DOCKER_TLS_VERIFY and
+        DOCKER_CERT_PATH, so the installer's own checks must not see them either; otherwise the image
+        check could look at another Docker Engine than the one the service uses."""
+        self.units.mkdir()
+        inherited = {"DOCKER_HOST": "unix:///run/inherited-engine/docker.sock",
+                     "DOCKER_CONTEXT": "inherited-context", "DOCKER_TLS_VERIFY": "1",
+                     "DOCKER_CERT_PATH": self.b(self.tmp / "inherited-certs")}
+        for label, args in {"without a unit": [], "with --install-systemd": self.systemd_args()}.items():
+            with self.subTest(label):
+                self.log.unlink(missing_ok=True)
+                self.env_log.unlink(missing_ok=True)
+                proc = self.run_script(*self.base_args(), *args, **inherited)
+                self.assert_exit(proc, 0)
+                self.assertTrue(self.docker_calls())
+                seen = self.env_log.read_text(encoding="utf-8") if self.env_log.exists() else ""
+                self.assertEqual(seen, "", "docker must not see DOCKER_HOST or another Docker Engine variable")
+                for name in inherited:
+                    self.assertIn(name, proc.stderr, "each ignored variable is named")
+                    self.assertIn(f"-u {name}", proc.stdout, "the printed start command unsets it too")
+                for name in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CERT_PATH"):
+                    self.assertNotIn(inherited[name], proc.stdout + proc.stderr, "values are never printed")
+        unit = (self.units / "helen-server.service").read_text(encoding="utf-8")
+        for name in inherited:
+            self.assertNotIn(name, unit)
 
     # --- dry run -------------------------------------------------------------------------------
 
@@ -2146,6 +2350,61 @@ class InstallScriptRunTests(unittest.TestCase):
                     self.assert_refused(proc, message)
                     self.assert_nothing_written()
                     self.assertEqual(self.docker_calls(), [], "refused before docker runs even once")
+
+    def test_untrusted_temporary_folder_is_refused_before_docker_runs(self):
+        """R5b (Elder 2 P0 #1): the private folder that holds root's Docker client config, new secrets
+        and the staged unit is only made in a folder whose whole chain nobody else can rename entries
+        in; a sticky folder owned by root, such as /tmp, passes."""
+        self.units.mkdir()
+        uid, _ = bash_ids()
+        owners = "root" if uid == "0" else f"root or uid {uid}"
+        temp = self.b(self.private)
+        linked = self.tmp / "tmp-link"
+        self.link(self.private, linked)
+        missing = self.tmp / "no-such-tmp"
+        cases = {
+            "folder of another user": (
+                {self.private: f"{OTHER_UID} {OTHER_UID} 700"}, {},
+                f"temporary folder: {temp} belongs to uid {OTHER_UID}, but the installer keeps private files "
+                f"below it, so it must belong to {owners}"),
+            "sticky folder of another user": ({self.private: f"{OTHER_UID} {OTHER_UID} 1777"}, {},
+                                              f"temporary folder: {temp} belongs to uid {OTHER_UID}"),
+            "group-writable folder": ({self.private: self.own("770")}, {},
+                                      f"temporary folder: {temp} can be changed by its group or by other users "
+                                      "(mode 770)"),
+            "world-writable folder of root without the sticky bit": (
+                {self.private: "0 0 777"}, {},
+                f"temporary folder: {temp} can be changed by its group or by other users (mode 777) and is not a "
+                "sticky folder owned by root"),
+            "group-writable folder above it": ({self.tmp: self.own("775")}, {},
+                                               f"temporary folder: {self.b(self.tmp)} can be changed"),
+            "symbolic link": ({}, {"TMPDIR": self.b(linked)}, f"temporary folder: {self.b(linked)} is a symbolic link"),
+            "missing folder": ({}, {"TMPDIR": self.b(missing)},
+                               f"temporary folder: {self.b(missing)} is not an existing folder"),
+        }
+        if uid != "0":
+            cases["sticky folder of the installer user, not root"] = (
+                {self.private: self.own("1777")}, {},
+                f"temporary folder: {temp} can be changed by its group or by other users (mode 1777) and is not a "
+                "sticky folder owned by root")
+        for label, (entries, env, message) in cases.items():
+            modes = ([], [*self.systemd_args(), "--dry-run"]) if label == "folder of another user" else ([],)
+            for mode in modes:
+                with self.subTest(label, mode=mode):
+                    proc = self.run_script(*self.base_args(), *mode, shims=("stat",),
+                                           FAKE_STAT=self.fake_stat(entries), **env)
+                    self.assert_refused(proc, message)
+                    self.assert_nothing_written()
+                    self.assertEqual(self.docker_calls(), [], "refused before docker runs even once")
+                    self.assertFalse(missing.exists())
+        # A sticky folder owned by root, like /tmp, is used: every docker call sees a config folder in it.
+        proc = self.run_script(*self.base_args(), *self.systemd_args(), "--dry-run", shims=("stat",),
+                               FAKE_STAT=self.fake_stat({self.private: "0 0 1777"}))
+        self.assert_exit(proc, 0)
+        seen = self.config_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(seen)
+        for value in seen:
+            self.assertRegex(value, rf"^{re.escape(temp)}/helen-install\.[^/]+/docker-config$")
 
     def test_docker_runs_with_an_isolated_client_config(self):
         """R4b (Elder 2 P0): root preflight and the unit never read a CLI plugin from a home folder."""

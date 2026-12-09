@@ -103,10 +103,22 @@ a home folder, including the home folder that `sudo` may keep. The installer's o
 use an empty folder of the same kind. The unit cannot log in to a registry, so put the images on
 the host before you start it.
 
+That empty folder sits in the installer's private temporary folder, which it makes in `TMPDIR`,
+or in `/tmp` when `TMPDIR` is not set. Before Docker runs at all, the installer checks that
+folder and every folder above it up to `/`. Each must be a real folder, not a symbolic link,
+owned by root (or by the user running the installer, when that is not root) and not writable by
+group or others. The one exception is a folder owned by root with the sticky bit, such as `/tmp`
+with mode 1777, because there only root can rename or remove what root put in it. Any other
+folder is refused, because whoever can rename entries in it could swap the private folder for
+one of their own.
+
 Other options:
 
-- `--profile gpu` on an NVIDIA host. The installer checks that `nvidia-smi` lists a GPU and that
-  the NVIDIA Container Toolkit is installed.
+- `--profile gpu` on an NVIDIA host. The installer checks `nvidia-smi` the same way as `docker`
+  before it runs it: the program, every folder above it and every symbolic link on the way must
+  belong to root and must not be writable by group or others. This applies to
+  `HELEN_NVIDIA_SMI_BIN` too, and to `--dry-run`. It then checks that `nvidia-smi` lists a GPU
+  and that the NVIDIA Container Toolkit is installed.
 - Without `--install-systemd`, the env file goes next to the script, and the last line of the
   output is the `docker compose ... up -d` command that starts the stack.
 - As a user other than root, the data dir defaults to
@@ -117,12 +129,25 @@ Other options:
 
 Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check failed).
 
-## HELEN_ and COMPOSE_ shell variables
+## Shell variables the installer clears
 
 Docker Compose lets variables set in the calling shell override the env file. The installer
-therefore clears every `HELEN_*` and `COMPOSE_*` variable it inherits before it calls Docker. It
-reads only three of them first, as installer options: `HELEN_DOCKER_BIN`, `HELEN_NVIDIA_SMI_BIN`
-and `HELEN_NVIDIA_HOOK_BIN`.
+therefore clears every `HELEN_*` and `COMPOSE_*` variable it inherits before it calls Docker.
+Before it clears them, it reads exactly these four as installer options:
+
+| Variable | What it overrides | How the installer uses it |
+|---|---|---|
+| `HELEN_DOCKER_BIN` | the `docker` program | checked like the other root programs whenever root runs Docker |
+| `HELEN_DOCKER_COMPOSE_PLUGIN` | a Docker Compose plugin file outside the standard plugin folders | checked like the plugins in those folders |
+| `HELEN_NVIDIA_SMI_BIN` | the `nvidia-smi` program, for `--profile gpu` | checked like `docker` before it runs |
+| `HELEN_NVIDIA_HOOK_BIN` | the `nvidia-container-runtime-hook` program, for `--profile gpu` | only looked up on `PATH`, never run |
+
+The installer also clears `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_TLS_VERIFY` and
+`DOCKER_CERT_PATH`. The unit starts without them, so with them the installer could check images
+on a different Docker Engine from the one the service uses. As root, or with `--install-systemd`,
+the installer and the unit both reach the default local Docker Engine. Without either, the
+installer uses the context chosen with `docker context use`, as a Compose command you run by hand
+would.
 
 The unit goes further. It starts Compose through `/usr/bin/env -i` with a fixed `PATH` and
 `DOCKER_CONFIG`, so no other variable of the service manager reaches Compose, whatever its name.
@@ -134,7 +159,8 @@ in `docker-compose.yml`. A `COMPOSE_PROJECT_NAME` set anywhere else cannot point
 
 When the installer inherited any of these variables, the start command it prints begins with
 `env -u NAME ...` so a copied command behaves the same way. To run Compose by hand, use a shell
-where `env | grep -E '^(HELEN|COMPOSE)_'` prints nothing.
+where `env | grep -E '^(HELEN_|COMPOSE_|DOCKER_(HOST|CONTEXT|TLS_VERIFY|CERT_PATH)=)'` prints
+nothing.
 
 ## Settings and secrets
 
@@ -237,14 +263,41 @@ from this bundle.
 4. Run `sudo ./install-helen-server.sh --profile core --install-systemd --dry-run`, then the same
    command without `--dry-run`. It replaces the bundle files in the install dir and keeps the env
    file and the data.
-5. Put the public key of every current SSH user into `/etc/helen/ssh/authorized_keys` (or
-   `HELEN_SSH_AUTH_DIR/authorized_keys`). Take each key from a source you trust, such as your own
-   key list or the user's own `.pub` file. Never copy a key file that sat in the data dir, because
-   the containers could change it. Releases before this one kept the keys elsewhere, and the
-   installer creates this file empty, so a user whose key is missing is locked out after the
-   restart. Check the result with `sudo ssh-keygen -lf /etc/helen/ssh/authorized_keys`, which
-   prints one fingerprint per key and fails on a line it cannot read.
-6. Run `sudo systemctl restart helen-server.service`.
+5. Put the public key of every current SSH user into `authorized_keys` in the SSH key folder,
+   which is `HELEN_SSH_AUTH_DIR` in the env file (`/etc/helen/ssh` with the root defaults). Take
+   each key from a source you trust, such as your own key list or the user's own `.pub` file.
+   Never copy a key file that sat in the data dir, because the containers could change it.
+   Releases before this one kept the keys elsewhere, and the installer creates this file empty,
+   so a user whose key is missing is locked out after the restart.
+6. Check every key line on its own. `ssh-keygen -lf` on the whole file exits 0 when any one key
+   reads, so it can hide a broken line. In bash, with the env file of a root install:
+
+   ```bash
+   HELEN_SSH_AUTH_DIR="$(sudo sed -n 's/^HELEN_SSH_AUTH_DIR=//p' /opt/helen/server/.env)"
+   keys="${HELEN_SSH_AUTH_DIR:-/etc/helen/ssh}/authorized_keys"
+   (
+     sudo test -r "$keys" || { echo "cannot read $keys" >&2; exit 1; }
+     bad=0
+     count=0
+     while IFS= read -r entry; do
+       if printf '%s\n' "${entry#*:}" | ssh-keygen -lf -; then
+         count=$((count + 1))
+       else
+         echo "line ${entry%%:*} of $keys is not a valid public key" >&2
+         bad=1
+       fi
+     done < <(sudo grep -nvE '^[[:space:]]*(#|$)' -- "$keys")
+     echo "$count key(s) read from $keys"
+     exit "$bad"
+   ) && echo "every key line is valid"
+   ```
+
+   Comments and blank lines are skipped, and each other line goes through `ssh-keygen -lf -`
+   alone. The check fails and names the line when any line is not a valid key. Then compare the
+   count and every printed fingerprint with your list of the users who should have access. Fix
+   the file and run the check again until the check passes, the count matches, and every
+   fingerprint belongs to a user on that list.
+7. Only then run `sudo systemctl restart helen-server.service`.
 
 If the installer refuses because `helen-server.service` already exists with other content (a
 different profile, or a newer unit layout), take a backup, then remove the old unit and rerun

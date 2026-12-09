@@ -2,16 +2,22 @@
 # install-helen-server.sh - prepare a Linux host for the Helen Server (Wave 3) Docker Compose stack.
 #
 # What it does, in order. Every check runs before the first file is written:
-#   1. Programs: when root runs docker (this script runs as root, or --install-systemd writes a root
-#      unit), the docker CLI, every Docker Compose plugin file Docker could load and, for the unit,
-#      /usr/bin/env and the folders on its PATH are checked like the root-owned paths in step 3
-#      before docker runs even once. Docker then runs with DOCKER_CONFIG set to a folder with no
-#      client config and no CLI plugins, so it never loads a plugin from a home folder.
+#   1. Programs: the folder for the private temporary folder (TMPDIR, or /tmp when it is not set)
+#      and every folder above it must be real folders that only root (or the user running this
+#      script) can change; a sticky folder owned by root, such as /tmp, also passes. When root runs
+#      docker (this script runs as root, or --install-systemd writes a root unit), the docker CLI,
+#      every Docker Compose plugin file Docker could load and, for the unit, /usr/bin/env and the
+#      folders on its PATH are checked like the root-owned paths in step 3 before docker runs even
+#      once. Docker then runs with DOCKER_CONFIG set to a folder with no client config and no CLI
+#      plugins, so it never loads a plugin from a home folder.
 #   2. Preflight: Docker Engine is reachable, "docker compose" is version 2 or newer, and for
-#      --profile gpu the NVIDIA driver lists a GPU and the NVIDIA Container Toolkit is installed.
-#      HELEN_* and COMPOSE_* variables inherited from the calling shell are cleared first, because
-#      Docker Compose would let them override the env file. Every Compose call names the project
-#      (--project-name helen-server), so no setting can point it at another stack.
+#      --profile gpu nvidia-smi passes the same check as docker before it runs, the NVIDIA driver
+#      lists a GPU and the NVIDIA Container Toolkit is installed. HELEN_* and COMPOSE_* variables
+#      inherited from the calling shell are cleared first, because Docker Compose would let them
+#      override the env file, and so are DOCKER_HOST, DOCKER_CONTEXT, DOCKER_TLS_VERIFY and
+#      DOCKER_CERT_PATH, so the checks reach the same local Docker Engine as the unit. Every
+#      Compose call names the project (--project-name helen-server), so no setting can point it
+#      at another stack.
 #   3. Paths: no symbolic link may appear in the data dir path, in a service folder, in the SSH key
 #      folder path, or (with --install-systemd) in the install dir path, and every existing service
 #      folder must belong to HELEN_UID:HELEN_GID. None of these folders may be /. The SSH key folder
@@ -77,6 +83,9 @@ readonly compose_project="helen-server"
 readonly compose_plugin_dirs=(/usr/local/lib/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
   /usr/lib/docker/cli-plugins /usr/libexec/docker/cli-plugins)
 readonly max_links=40
+# Docker client variables that pick the Docker Engine. The unit starts with none of them, so the
+# installer clears them as well and checks the Engine the unit will use.
+readonly docker_daemon_vars=(DOCKER_HOST DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH)
 
 profile="core"
 env_file=""
@@ -98,6 +107,7 @@ compose_file=""
 example_file=""
 run_dir=""
 docker_path=""
+temp_parent=""
 root_runs_docker=0
 unit_docker_config=""
 unit_staged=""
@@ -194,16 +204,21 @@ Docker Compose plugin and env programs the unit runs, and the folders on the uni
 owned by root (or by the user running this script, when that is not root) and must not be
 writable by group or others. The SSH key folder must pass the same rule on every install. When
 this script runs as root, docker and its Compose plugin are checked before docker first runs.
+With --profile gpu, nvidia-smi passes the same check before it runs. The private temporary
+folder is made in TMPDIR (or /tmp), which with every folder above it must pass the same rule; a
+sticky folder owned by root, such as /tmp, also passes.
 
 Docker Compose lets shell variables override the env file, so this script clears every HELEN_*
 and COMPOSE_* variable it inherits, names the project (--project-name helen-server) on every
 Compose call, and the unit starts Compose through "env -i" with a fixed PATH and DOCKER_CONFIG.
-The env file may only hold empty lines, "#" comments and plain KEY=VALUE lines with the keys
-.env.example lists.
+It also clears DOCKER_HOST, DOCKER_CONTEXT, DOCKER_TLS_VERIFY and DOCKER_CERT_PATH, so its checks
+reach the same Docker Engine as the unit. The env file may only hold empty lines, "#" comments
+and plain KEY=VALUE lines with the keys .env.example lists.
 
-Installer-only environment overrides: HELEN_DOCKER_BIN (docker CLI), HELEN_DOCKER_COMPOSE_PLUGIN
-(a Compose plugin file Docker keeps outside the standard plugin folders; checked like them),
-HELEN_NVIDIA_SMI_BIN (nvidia-smi), HELEN_NVIDIA_HOOK_BIN (nvidia-container-runtime-hook).
+Installer-only environment overrides, read once and then cleared: HELEN_DOCKER_BIN (docker CLI),
+HELEN_DOCKER_COMPOSE_PLUGIN (a Compose plugin file Docker keeps outside the standard plugin
+folders; checked like them), HELEN_NVIDIA_SMI_BIN (nvidia-smi; checked like docker),
+HELEN_NVIDIA_HOOK_BIN (nvidia-container-runtime-hook; only looked up, never run).
 
 Exit codes: 0 success, 1 usage error, 2 refused (a preflight or safety check failed).
 EOF
@@ -258,9 +273,12 @@ parse_args() {
 
 # Docker Compose gives shell variables priority over --env-file, so an inherited HELEN_BIND_ADDRESS,
 # HELEN_UID or HELEN_DATA_DIR would silently change the stack. Every exported HELEN_* and COMPOSE_*
-# variable is removed from this process before any program runs; only the names are reported.
+# variable is removed from this process before any program runs. So are the Docker client
+# variables that pick another Docker Engine (docker_daemon_vars): the unit starts without them, so
+# with them the image checks could look at an Engine the service never uses. Only the names are
+# reported, never the values.
 clear_inherited_env() {
-  local name
+  local name daemon_var
   while IFS= read -r name; do
     case "$name" in
       HELEN_DOCKER_BIN | HELEN_DOCKER_COMPOSE_PLUGIN | HELEN_NVIDIA_SMI_BIN | HELEN_NVIDIA_HOOK_BIN)
@@ -270,10 +288,18 @@ clear_inherited_env() {
         inherited_vars+=("$name")
         unset "$name"
         ;;
+      *)
+        for daemon_var in "${docker_daemon_vars[@]}"; do
+          if [[ "$name" == "$daemon_var" ]]; then
+            inherited_vars+=("$name")
+            unset "$name"
+          fi
+        done
+        ;;
     esac
   done < <(compgen -e)
   if [[ ${#inherited_vars[@]} -gt 0 ]]; then
-    warn "ignored ${inherited_vars[*]} from the calling shell; settings come only from the env file"
+    warn "ignored ${inherited_vars[*]} from the calling shell; settings come only from the env file, and Docker is reached through its default connection"
   fi
 }
 
@@ -560,11 +586,13 @@ publish_new_file() {
   cmp -s -- "$src" "$dest" || refuse "$dest does not hold what was written; check it by hand"
 }
 
-# Creates the private temporary folder once. It must run in this shell, never inside "$(...)", so
-# that the EXIT trap knows the folder and removes it.
+# Creates the private temporary folder once, inside temp_parent (see check_temp_parent). It must
+# run in this shell, never inside "$(...)", so that the EXIT trap knows the folder and removes it.
 ensure_private_dir() {
   if [[ -z "$private_dir" ]]; then
-    private_dir="$(mktemp -d)" || refuse "cannot create a private temporary folder"
+    [[ -n "$temp_parent" ]] || refuse "internal error: the temporary folder was not checked"
+    private_dir="$(mktemp -d -- "$temp_parent/helen-install.XXXXXXXXXX")" ||
+      refuse "cannot create a private temporary folder in $temp_parent"
     chmod 700 -- "$private_dir"
   fi
 }
@@ -579,6 +607,40 @@ check_tools() {
   [[ -r /dev/urandom ]] || refuse "/dev/urandom is not readable, so no secrets can be generated"
   run_uid="$(id -u)"
   run_gid="$(id -g)"
+}
+
+# The private temporary folder holds the Docker client config root's docker calls use, new
+# secrets and the staged unit. mktemp -d makes it with mode 700 and a random name, but whoever may
+# rename entries in the folder above it could swap it for a folder of their own before anything is
+# written there. So the installer picks that folder itself, TMPDIR or else /tmp, and before docker
+# runs at all it must be a real folder (no symbolic link on the way), and it and every folder above
+# it must belong to root (or to the user running this script, when that is not root) and must not
+# be writable by group or others, unless the folder belongs to root and has the sticky bit (mode
+# 1000, as /tmp has), where only root may rename or remove what root put there.
+check_temp_parent() {
+  local parent="${TMPDIR:-/tmp}" path owners="root"
+  if [[ "$run_uid" != 0 ]]; then
+    owners="root or uid $run_uid"
+  fi
+  [[ "$parent" == /* ]] ||
+    refuse "temporary folder: TMPDIR=$parent is not an absolute path; unset TMPDIR to use /tmp, or point it at a folder only $owners can change"
+  parent="$(realpath -m -s -- "$parent")" || refuse "temporary folder: cannot resolve $parent"
+  refuse_links "temporary folder" "$parent"
+  [[ -d "$parent" ]] ||
+    refuse "temporary folder: $parent is not an existing folder; unset TMPDIR to use /tmp, or point it at a folder only $owners can change"
+  path="$parent"
+  while :; do
+    read_meta "$path"
+    if ! trusted_owner "$meta_uid"; then
+      refuse "temporary folder: $path belongs to uid $meta_uid, but the installer keeps private files below it, so it must belong to $owners; unset TMPDIR to use /tmp, or point it at a folder only $owners can change"
+    fi
+    if ((8#$meta_mode & 8#022)) && { [[ "$meta_uid" != 0 ]] || ! ((8#$meta_mode & 8#1000)); }; then
+      refuse "temporary folder: $path can be changed by its group or by other users (mode $meta_mode) and is not a sticky folder owned by root; unset TMPDIR to use /tmp, or point it at a folder only $owners can change"
+    fi
+    [[ "$path" != / ]] || break
+    path="$(dirname -- "$path")"
+  done
+  temp_parent="$parent"
 }
 
 check_bundle() {
@@ -673,10 +735,17 @@ check_docker() {
   say "Docker Engine $server with Docker Compose $compose"
 }
 
+# The installer runs nvidia-smi itself, as root on a server, so it gets the same walk as docker
+# before it runs: the file, every folder above it and every link on the way and its target must
+# belong to root (or to the user running this script, when that is not root) and must not be
+# writable by group or others. This covers HELEN_NVIDIA_SMI_BIN and an nvidia-smi found on PATH,
+# with or without --dry-run.
 check_gpu() {
-  local smi gpus runtimes
-  smi="$(command -v -- "$nvidia_smi_bin" 2>/dev/null)" ||
+  local found smi gpus runtimes
+  found="$(command -v -- "$nvidia_smi_bin" 2>/dev/null)" ||
     refuse "--profile gpu needs the NVIDIA driver, but '$nvidia_smi_bin' was not found"
+  smi="$(realpath -m -s -- "$found")"
+  check_trusted_program "nvidia-smi" "$smi"
   gpus="$("$smi" -L 2>/dev/null | grep -c '^GPU ' || true)"
   if [[ ! "$gpus" =~ $uint_re ]] || ((gpus < 1)); then
     refuse "--profile gpu: nvidia-smi lists no GPU on this host"
@@ -1310,6 +1379,7 @@ main() {
   parse_args "$@"
   clear_inherited_env
   check_tools
+  check_temp_parent
   check_bundle
   resolve_install_dir
   # Nothing above runs docker. check_programs establishes trust in docker and its Compose plugin
