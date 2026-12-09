@@ -1037,7 +1037,7 @@ class DryRunAndPathTests(unittest.TestCase):
 
     def test_default_install_root_and_manifest_come_from_the_environment(self):
         if os.name == "nt":
-            self.assertEqual(self.box.root, self.box.base / "Helen")
+            self.assertEqual(self.box.root, self.box.base / "Helen" / "Suite")
             with self.assertRaises(MM.UsageError):
                 MM.default_install_root({})
         else:
@@ -1599,6 +1599,22 @@ APP = "{app}"
 PYTHON_EXE = BS.join([APP, "runtime", "python", "python.exe"])
 MANAGER_SCRIPT = BS.join([APP, "wizard", "module_manager.py"])
 MODULES_DEST = BS.join([APP, "modules"]) + BS
+# The ISPP directives helen-suite.iss may use. Add one here only when the script needs it.
+ISPP_DIRECTIVES = frozenset({"define", "ifdef", "ifndef", "else", "endif", "include", "pragma"})
+
+
+def ispp_directive_problems(text: str) -> list[tuple[int, str]]:
+    """(1-based line number, line) for every line whose first non-blank character is # but that
+    does not start with a known ISPP directive. ISPP treats every such line as a directive."""
+    problems = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        stripped = line.lstrip()
+        if not stripped.startswith("#"):
+            continue
+        match = re.match(r"#([A-Za-z]+)\b", stripped)
+        if match is None or match.group(1) not in ISPP_DIRECTIVES:
+            problems.append((number, line))
+    return problems
 
 
 def iss_entries(section: str) -> list[dict[str, str]]:
@@ -2244,8 +2260,9 @@ class SetupParityTests(unittest.TestCase):
         # Pascal needs every function declared before its first use.
         for helper in ("function IsReparsePoint(const Path: String): Boolean;",
                        "function FindFirstFileW(lpFileName: String; lpFindFileData: String): Integer;",
+                       "function FindNextFileW(hFindFile: Integer; lpFindFileData: String): Boolean;",
                        "function FindCloseHandle(hFindFile: Integer): Boolean;",
-                       "function FindFirstError(const Pattern: String): Integer;",
+                       "function ExtractFindFileName(const Data: String): String;",
                        "function FolderEntryState(const Dir: String): Integer;",
                        "function MarkerPresent(const Path: String): Boolean;",
                        "function LauncherCollisionRefusal(): String;"):
@@ -2275,34 +2292,65 @@ class SetupParityTests(unittest.TestCase):
         self.assertIn("Choose another install folder, or migrate or uninstall the standalone launcher first", foreign)
         self.assertIn("never installs through a link", guard)
         entries = self.iss_body(code, "function FolderEntryState(const Dir: String): Integer;", "function MarkerPresent")
-        for token in ("More := FindFirst(AddBackslash(Dir) + '*', Rec);", "(Rec.Name <> '.') and (Rec.Name <> '..')",
-                      "More := FindNext(Rec);", "finally\n    FindClose(Rec);"):
+        for token in ("Handle := FindFirstFileW(AddBackslash(Dir) + '*', Data);", "Name := ExtractFindFileName(Data);",
+                      "(Name <> '.') and (Name <> '..')", "else if not FindNextFileW(Handle, Data) then",
+                      "finally\n    FindCloseHandle(Handle);"):
             self.assertIn(token, entries)
 
     def test_setup_refuses_a_launcher_folder_it_cannot_list(self):
-        """A failed FindFirst is not an empty folder: only ERROR_FILE_NOT_FOUND (2) and
-        ERROR_NO_MORE_FILES (18) mean no entries. Any other code, ERROR_ACCESS_DENIED (5) among
-        them, is FolderUnlistable and refused, read with DLLGetLastError after a direct
-        FindFirstFileW call (the built-in FindFirst does not report why it failed)."""
+        """A failed listing is not an empty folder. FindFirstFileW failing means no entries only for
+        ERROR_FILE_NOT_FOUND (2) or ERROR_NO_MORE_FILES (18); FindNextFileW failing after the . and
+        .. entries means no more entries only for ERROR_NO_MORE_FILES (18). Any other code,
+        ERROR_ACCESS_DENIED (5) among them, is FolderUnlistable and refused. Each code is read with
+        DLLGetLastError straight after the direct Win32 call: the built-in FindFirst and FindNext
+        return False for both cases and do not report why."""
         code = self.iss_code()
         consts = code[code.index("const"):code.index("var")]
         for name, value in (("ErrorFileNotFound", "2"), ("ErrorNoMoreFiles", "18"), ("InvalidHandleValue", "-1"),
-                            ("FolderEmpty", "0"), ("FolderNotEmpty", "1"), ("FolderUnlistable", "2")):
+                            ("FolderEmpty", "0"), ("FolderNotEmpty", "1"), ("FolderUnlistable", "2"),
+                            ("FindNameFirstChar", "23"), ("FindNameMaxChars", "260")):
             self.assertRegex(consts, rf"\b{name} = {re.escape(value)};", name)
-        self.assertIn("external 'FindFirstFileW@kernel32.dll stdcall';", code)
+        self.assertIn("function FindFirstFileW(lpFileName: String; lpFindFileData: String): Integer;\n"
+                      "  external 'FindFirstFileW@kernel32.dll stdcall';\n"
+                      "function FindNextFileW(hFindFile: Integer; lpFindFileData: String): Boolean;\n"
+                      "  external 'FindNextFileW@kernel32.dll stdcall';", code)
         self.assertIn("external 'FindClose@kernel32.dll stdcall';", code)
-        probe = self.iss_body(code, "function FindFirstError(const Pattern: String): Integer;",
-                              "function FolderEntryState")
-        self.assertLess(probe.index("SetLength(Data, FindDataChars);"), probe.index("FindFirstFileW(Pattern, Data)"))
-        self.assertIn("if Handle = InvalidHandleValue then\n    Result := DLLGetLastError()", probe)
-        self.assertIn("FindCloseHandle(Handle);\n    Result := 0;", probe)  # listable now: not "empty" either
+        self.assertNotIn("FindFirstError", code)  # the old separate error probe is gone
+
+        # cFileName of WIN32_FIND_DATAW: byte offset 44 is UTF-16 character 23 (1-based), at most
+        # MAX_PATH characters, ending at #0, and never read past the buffer's own length.
+        name = self.iss_body(code, "function ExtractFindFileName(const Data: String): String;",
+                             "function FolderEntryState")
+        self.assertIn("Last := FindNameFirstChar + FindNameMaxChars - 1;", name)
+        self.assertIn("if Last > Length(Data) then\n    Last := Length(Data);", name)
+        self.assertIn("for I := FindNameFirstChar to Last do", name)
+        self.assertIn("if Data[I] = #0 then\n      Exit;", name)
+        self.assertLess(name.index("Result := '';"), name.index("for I := FindNameFirstChar to Last do"))
+
         entries = self.iss_body(code, "function FolderEntryState(const Dir: String): Integer;", "function MarkerPresent")
-        failed = entries[entries.index("if not More then"):entries.index("\n  try\n")]
-        self.assertIn("LastError := FindFirstError(AddBackslash(Dir) + '*');", failed)
-        self.assertIn("if (LastError <> ErrorFileNotFound) and (LastError <> ErrorNoMoreFiles) then", failed)
-        self.assertIn("Result := FolderUnlistable;", failed)
-        self.assertNotIn("Result := FolderEmpty;", failed)  # only the default before FindFirst is empty
-        self.assertLess(entries.index("Result := FolderEmpty;"), entries.index("More := FindFirst("))
+        for gone in ("TFindRec", "FindFirst(", "FindNext(", "Break"):
+            self.assertNotIn(gone, entries)
+        self.assertLess(entries.index("Result := FolderEmpty;"), entries.index("SetLength(Data, FindDataChars);"))
+        self.assertLess(entries.index("SetLength(Data, FindDataChars);"), entries.index("FindFirstFileW("))
+
+        # FindFirstFileW failed: only 2 and 18 leave the default FolderEmpty.
+        first = entries[entries.index("if Handle = InvalidHandleValue then"):entries.index("\n  try\n")]
+        self.assertIn("LastError := DLLGetLastError();", first)
+        self.assertIn("if (LastError <> ErrorFileNotFound) and (LastError <> ErrorNoMoreFiles) then", first)
+        self.assertIn("Result := FolderUnlistable;", first)
+        self.assertIn("Exit;", first)
+        self.assertNotIn("Result := FolderEmpty;", first)  # only the default before FindFirstFileW is empty
+
+        # FindNextFileW failed: DLLGetLastError is read first, before any other call, and anything
+        # but ERROR_NO_MORE_FILES is FolderUnlistable, never a silent FolderEmpty.
+        loop = entries[entries.index("\n  try\n"):entries.index("finally")]
+        self.assertIn("while More and (Result = FolderEmpty) do", loop)
+        failed_next = loop[loop.index("else if not FindNextFileW(Handle, Data) then"):]
+        self.assertEqual(failed_next.split("\n")[1:3], ["      begin", "        LastError := DLLGetLastError();"])
+        after = failed_next[failed_next.index("LastError := DLLGetLastError();"):]
+        self.assertIn("More := False;", after)
+        self.assertLess(after.index("if LastError <> ErrorNoMoreFiles then"), after.index("Result := FolderUnlistable;"))
+        self.assertNotIn("ErrorFileNotFound", after)  # 2 after the listing has started is an error, not "empty"
         self.assertNotIn("FolderHasEntries", code)
         marker = self.iss_body(code, "function MarkerPresent(const Path: String): Boolean;",
                                "function LauncherCollisionRefusal")
@@ -2359,6 +2407,22 @@ class SetupParityTests(unittest.TestCase):
                     problems.append(code[max(0, i - 60):i + 1])
                 i += 1
         self.assertEqual(problems, [])
+
+    def test_only_preprocessor_directives_start_a_line_with_a_hash(self):
+        """ISCC 6.7.3 runs ISPP over every line of the script, [Code] included, and reads any line
+        whose first non-blank character is # as a preprocessor directive. A Pascal continuation
+        line such as  #13#10#13#10 + 'text'  stops the build with "Unknown preprocessor directive",
+        so a #13#10 character constant must follow the + on the line before (or a + on its own
+        line), never start a line."""
+        problems = ispp_directive_problems(ISS_FILE.read_text(encoding="utf-8-sig"))
+        self.assertEqual(problems, [], "lines ISPP would read as unknown directives")
+        # The checker itself catches the shape that broke the real ISCC build.
+        bad = ("  Result := 'a:' + Dir +\n"
+               "    #13#10#13#10 + 'Run it again.';\n"
+               "      + #13#10 + 'ok';\n"
+               "#ifdef SignToolName\n"
+               "#definex Name\n")
+        self.assertEqual([line for line, _ in ispp_directive_problems(bad)], [2, 5])
 
 
 # ---------------------------------------------------------------------------

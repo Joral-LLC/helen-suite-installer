@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "channel": "alpha",
   "runtime": {
-    "windowsInstallRoot": "%LOCALAPPDATA%\\Helen",
+    "windowsInstallRoot": "%LOCALAPPDATA%\\Helen\\Suite",
     "embeddedPython": {
       "version": "3.14.x",
       "sha256": "REPLACE_IN_CI"

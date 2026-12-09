@@ -19,7 +19,7 @@ This project is alpha software, and no release has been published yet.
 ## What it builds
 
 1. `Helen-Suite-Setup.exe` (Wave 1), a per-user Inno Setup installer into
-   `%LOCALAPPDATA%\Helen` that needs no administrator rights. It bundles an embedded Python
+   `%LOCALAPPDATA%\Helen\Suite` that needs no administrator rights. It bundles an embedded Python
    runtime and the pre-built Helen components, so users install neither Node.js nor Python.
 2. Optional module archives (Wave 2), each with a SHA-256 in the release manifest, which
    `module_manager.py` installs, upgrades and removes without touching Wave 1.

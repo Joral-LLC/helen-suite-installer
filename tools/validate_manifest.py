@@ -54,7 +54,7 @@ REQUIRED_PROVIDERS = ("claude", "codex", "gemini")
 REQUIRED_PROFILES = ("core", "gpu")
 CHANNELS = ("alpha", "beta", "stable")
 INSTALL_ROOT_VARIABLES = ("LOCALAPPDATA", "APPDATA", "PROGRAMDATA", "PROGRAMFILES")
-DEFAULT_INSTALL_ROOT = "%LOCALAPPDATA%\\Helen"
+DEFAULT_INSTALL_ROOT = "%LOCALAPPDATA%\\Helen\\Suite"
 
 TOP_KEYS = ("schema", "version", "channel", "runtime", "wave1Core", "wave2OptionalModules", "wave3Server", "orgPack")
 RUNTIME_KEYS = ("windowsInstallRoot", "embeddedPython")

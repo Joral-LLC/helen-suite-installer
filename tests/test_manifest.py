@@ -441,6 +441,15 @@ class HardcodedPathTests(unittest.TestCase):
             with self.subTest(value):
                 self.assertEqual(result_of(self.with_root(value)).issues, [])
 
+    def test_shipped_manifests_default_to_the_suite_subfolder(self):
+        """%LOCALAPPDATA%\\Helen itself may already hold a standalone Helen Launcher install in its
+        Launcher folder, so the shipped default is the Suite subfolder below it."""
+        expected = ENV_ROOT + BS + "Helen" + BS + "Suite"
+        for path in (MANIFEST, EXAMPLE):
+            with self.subTest(path.name):
+                self.assertEqual(load(path)["runtime"]["windowsInstallRoot"], expected)
+        self.assertEqual(VALIDATOR.DEFAULT_INSTALL_ROOT, expected)
+
     def test_developer_paths_are_rejected(self):
         cases = {
             "profile folder": DRIVE + BS + "Users" + BS + "alice" + BS + "AppData" + BS + "Local" + BS + "Helen",

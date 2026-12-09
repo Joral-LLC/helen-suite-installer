@@ -21,7 +21,7 @@ Each rule says how it is held today:
 
 ## 2. Workstation & Org Independence
 
-- Runtime paths default to standard OS folders: `%LOCALAPPDATA%\Helen` on Windows;
+- Runtime paths default to standard OS folders: `%LOCALAPPDATA%\Helen\Suite` on Windows;
   `/opt/helen/server` and `/var/lib/helen/server` for a root server install, with SSH public
   keys in `/etc/helen/ssh` (owned by root, outside the data folder), and
   `${XDG_DATA_HOME:-$HOME/.local/share}/helen/server` and
@@ -50,7 +50,7 @@ Each rule says how it is held today:
 ## 4. Clean Install, Update & Uninstall Integrity
 
 - The desktop install is per-user, and so is uninstall. Setup installs into
-  `%LOCALAPPDATA%\Helen` for the current Windows account, without administrator rights. It
+  `%LOCALAPPDATA%\Helen\Suite` for the current Windows account, without administrator rights. It
   creates no services, scheduled tasks or registry run entries. Uninstall works inside that same
   boundary:
   - It removes the files this setup copied, using its own uninstall log.
@@ -60,8 +60,8 @@ Each rule says how it is held today:
     user's files loses its `.helen-owned` marker, so a later setup never adopts those files.
   - It runs the wizard with `--unwire`, which removes only this install's MCP entries from this
     account's AI seat configs, after a backup of each file.
-  - It keeps `%LOCALAPPDATA%\Helen\State` (vaults and settings) unless the user confirms deletion,
-    or passes `/PURGEUSERDATA` to a silent uninstall.
+  - It keeps `%LOCALAPPDATA%\Helen\Suite\State` (vaults and settings) unless the user confirms
+    deletion, or passes `/PURGEUSERDATA` to a silent uninstall.
   - It never touches other Windows accounts, folders it did not create, or a Wave 3 server.
 
   Setup, repair and uninstall run `.cmd` and `.py` files from the install folder, which its user

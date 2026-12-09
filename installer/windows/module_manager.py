@@ -11,7 +11,7 @@ Standard library only. Runs under the embedded runtime in isolated mode:
     python -I -B module_manager.py register-bundled [--module ID]
     python -I -B module_manager.py remove-all
 
-Common options: --install-root DIR (default %LOCALAPPDATA%\Helen), --manifest FILE (default
+Common options: --install-root DIR (default %LOCALAPPDATA%\Helen\Suite), --manifest FILE (default
 <install root>\manifest.json), --dry-run (validate everything and print the plan; write nothing)
 and --json.
 
@@ -251,12 +251,14 @@ def _getenv(env: Mapping[str, str], name: str) -> str | None:
 
 
 def default_install_root(env: Mapping[str, str]) -> Path:
-    """%LOCALAPPDATA%\\Helen on Windows; ${XDG_STATE_HOME:-~/.local/state}/helen elsewhere."""
+    """%LOCALAPPDATA%\\Helen\\Suite on Windows (never %LOCALAPPDATA%\\Helen itself, whose Launcher
+    folder a standalone Helen Launcher install may own); ${XDG_STATE_HOME:-~/.local/state}/helen
+    elsewhere."""
     if os.name == "nt":
         base = _getenv(env, "LOCALAPPDATA")
         if not base:
             raise UsageError("LOCALAPPDATA is not set; pass --install-root with an absolute local folder")
-        return Path(base) / "Helen"
+        return Path(base) / "Helen" / "Suite"
     base = _getenv(env, "XDG_STATE_HOME")
     if not base:
         home = _getenv(env, "HOME")
@@ -1828,7 +1830,7 @@ def build_parser() -> argparse.ArgumentParser:
                      description="Helen Suite Wave 2 optional module manager (exit 0 ok, 2 refused, 1 usage or "
                                  "I/O error).")
     parser.add_argument("command", choices=COMMANDS, help="What to do.")
-    parser.add_argument("--install-root", help="Helen install folder (default: %%LOCALAPPDATA%%\\Helen).")
+    parser.add_argument("--install-root", help="Helen install folder (default: %%LOCALAPPDATA%%\\Helen\\Suite).")
     parser.add_argument("--manifest", metavar="FILE", help="Release manifest (default: manifest.json in the "
                                                            "install folder).")
     parser.add_argument("--module", metavar="ID", help="Optional module id from wave2OptionalModules (remove and "

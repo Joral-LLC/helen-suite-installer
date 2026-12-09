@@ -305,7 +305,7 @@ class LocalOnlyModeTests(unittest.TestCase):
 
     def test_default_install_root_comes_from_the_environment(self):
         if os.name == "nt":
-            self.assertEqual(WIZ.default_install_root(self.box.env), self.box.local / "Helen")
+            self.assertEqual(WIZ.default_install_root(self.box.env), self.box.local / "Helen" / "Suite")
             env = {k: v for k, v in self.box.env.items() if k != "LOCALAPPDATA"}
             with self.assertRaises(WIZ.WizardError):
                 WIZ.default_install_root(env)
@@ -2892,12 +2892,14 @@ class StaticInstallerTests(unittest.TestCase):
 
     def test_setup_is_per_user_under_localappdata(self):
         keys = self.setup_keys
-        self.assertEqual(keys["DefaultDirName"], win("{localappdata}", "Helen"))
+        # The Suite subfolder, never {localappdata}\Helen itself, whose Launcher folder a standalone
+        # Helen Launcher install may already own.
+        self.assertEqual(keys["DefaultDirName"], win("{localappdata}", "Helen", "Suite"))
         self.assertEqual(keys["PrivilegesRequired"], "lowest")
         self.assertEqual(keys["OutputBaseFilename"], "Helen-Suite-Setup")
         self.assertTrue(keys["UninstallFilesDir"].startswith("{app}"))
         self.assertNotRegex(keys["AppId"], r"[{}]|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}")
-        self.assertEqual(self.manifest["runtime"]["windowsInstallRoot"], win("%LOCALAPPDATA%", "Helen"))
+        self.assertEqual(self.manifest["runtime"]["windowsInstallRoot"], win("%LOCALAPPDATA%", "Helen", "Suite"))
         # No /ALLUSERS or command-line override to an administrator install.
         self.assertNotIn("PrivilegesRequiredOverridesAllowed", keys)
         self.assertNotIn("PrivilegesRequiredOverridesAllowed", self.iss)

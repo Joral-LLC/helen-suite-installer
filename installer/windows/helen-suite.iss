@@ -6,7 +6,7 @@
 ; below and writes the release manifest (module digests filled in) that CI passes as
 ; /DManifestFile=<release manifest>. Without /DManifestFile the repository manifest.json is used.
 ;
-; Per-user install into {localappdata}\Helen with no administrator rights (no command-line
+; Per-user install into {localappdata}\Helen\Suite with no administrator rights (no command-line
 ; override to an all-users install). Every file under {app} is therefore writable by the user, so
 ; setup, repair and uninstall share one check (ElevationAllowed below): an administrator token may
 ; run the .cmd and .py files there only when {app} is strictly inside that token's own
@@ -28,10 +28,12 @@
 ; The install folders keep their component names; the First-Run Wizard wires the short MCP server
 ; keys helen, mnemonic and gut (first_run_wizard.py MCP_ENTRYPOINTS).
 ;
-; Windows folder names ignore case, so {app}\launcher is the same folder as a Launcher folder that a
-; standalone Helen Launcher install left there. PrepareToInstall refuses to install over such a
-; folder unless it carries a Helen Suite ownership marker ({app}\.helen-suite-owned, written during
-; install and removed on uninstall, or the launcher folder's own .helen-owned marker).
+; The default folder is {localappdata}\Helen\Suite, not {localappdata}\Helen, because a standalone
+; Helen Launcher install keeps its own files in {localappdata}\Helen\Launcher. Windows folder names
+; ignore case, so if the user picks {localappdata}\Helen by hand, {app}\launcher is that same
+; Launcher folder. PrepareToInstall refuses to install over such a folder unless it carries a Helen
+; Suite ownership marker ({app}\.helen-suite-owned, written during install and removed on
+; uninstall, or the launcher folder's own .helen-owned marker).
 ;   modules\<module id>\     one folder per Wave 2 module in manifest.json wave2OptionalModules
 ;
 ; User data lives in {app}\State (vaults and settings). Uninstall keeps it unless the user
@@ -59,7 +61,7 @@ AppName=Helen Suite
 AppVersion={#AppVersion}
 AppVerName=Helen Suite {#AppVersion}
 AppPublisher=Helen Suite contributors
-DefaultDirName={localappdata}\Helen
+DefaultDirName={localappdata}\Helen\Suite
 DefaultGroupName=Helen Suite
 LicenseFile=..\..\LICENSE
 DisableProgramGroupPage=yes
@@ -203,6 +205,8 @@ const
   ErrorNoMoreFiles = 18;
   InvalidHandleValue = -1; { INVALID_HANDLE_VALUE read as a signed Integer }
   FindDataChars = 320; { WIN32_FIND_DATAW needs 592 bytes; 320 UTF-16 characters hold 640 }
+  FindNameFirstChar = 23; { cFileName starts at byte offset 44, the 23rd UTF-16 character }
+  FindNameMaxChars = 260; { cFileName holds MAX_PATH (260) UTF-16 characters }
   FolderEmpty = 0;
   FolderNotEmpty = 1;
   FolderUnlistable = 2;
@@ -215,12 +219,15 @@ var
 function GetFileAttributesW(lpFileName: String): Integer;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
-{ Win32 FindFirstFileW and FindClose, called only to learn why a folder listing failed: the
-  built-in FindFirst returns False both for a folder with no entries and for one Windows refuses to
-  list. lpFindFileData is a String buffer the caller sizes with SetLength first. The handle is read
-  as a signed Integer, so failure is -1 and DLLGetLastError then holds the Windows error code. }
+{ Win32 FindFirstFileW, FindNextFileW and FindClose, used to list a folder and learn why a listing
+  failed: the built-in FindFirst and FindNext return False both for "no more entries" and for an
+  error Windows reports, and do not say which. lpFindFileData is a String buffer the caller sizes
+  with SetLength first. The handle is read as a signed Integer, so failure is -1; after a failed
+  call DLLGetLastError holds the Windows error code. }
 function FindFirstFileW(lpFileName: String; lpFindFileData: String): Integer;
   external 'FindFirstFileW@kernel32.dll stdcall';
+function FindNextFileW(hFindFile: Integer; lpFindFileData: String): Boolean;
+  external 'FindNextFileW@kernel32.dll stdcall';
 function FindCloseHandle(hFindFile: Integer): Boolean;
   external 'FindClose@kernel32.dll stdcall';
 
@@ -391,8 +398,8 @@ function ElevationRefusal(const Dir, Action: String): String;
 begin
   Result := 'Helen Suite installs for one Windows user in that user''s own AppData folder.' + #13#10 +
     'This ' + Action + ' is running with administrator rights for a folder outside this ' +
-    'account''s own AppData folders, or one reached through a link or junction:' + #13#10 + Dir +
-    #13#10#13#10 + 'Run it from that user''s own Windows session, without "Run as administrator".';
+    'account''s own AppData folders, or one reached through a link or junction:' + #13#10 + Dir + #13#10#13#10 +
+    'Run it from that user''s own Windows session, without "Run as administrator".';
 end;
 
 { True for a symbolic link, junction or other reparse point. Helen never deletes or installs through one. }
@@ -408,40 +415,43 @@ begin
   end;
 end;
 
-{ The Windows error code FindFirstFileW sets for Pattern, read with DLLGetLastError, or 0 when
-  the pattern can be listed now. }
-function FindFirstError(const Pattern: String): Integer;
+{ The cFileName field of a WIN32_FIND_DATAW buffer filled by FindFirstFileW or FindNextFileW: up
+  to FindNameMaxChars UTF-16 characters from character FindNameFirstChar, ending at the first #0
+  character. A buffer shorter than the field is read only up to its own length. }
+function ExtractFindFileName(const Data: String): String;
 var
-  Data: String;
-  Handle: Integer;
+  I, Last: Integer;
 begin
-  SetLength(Data, FindDataChars);
-  Handle := FindFirstFileW(Pattern, Data);
-  if Handle = InvalidHandleValue then
-    Result := DLLGetLastError()
-  else
+  Result := '';
+  Last := FindNameFirstChar + FindNameMaxChars - 1;
+  if Last > Length(Data) then
+    Last := Length(Data);
+  for I := FindNameFirstChar to Last do
   begin
-    FindCloseHandle(Handle);
-    Result := 0;
+    if Data[I] = #0 then
+      Exit;
+    Result := Result + Data[I];
   end;
 end;
 
 { FolderNotEmpty when Dir holds at least one file or folder of any kind (hidden and system ones
   included), not counting the . and .. entries; FolderEmpty when it holds none. A listing that
-  fails is empty only for ERROR_FILE_NOT_FOUND (2) or ERROR_NO_MORE_FILES (18). Any other error,
-  such as ERROR_ACCESS_DENIED (5), is FolderUnlistable: Setup cannot tell what the folder holds, so
-  it never treats it as empty. }
+  fails is empty only for ERROR_FILE_NOT_FOUND (2) from FindFirstFileW, or ERROR_NO_MORE_FILES
+  (18) from FindFirstFileW or FindNextFileW. Any other error, such as ERROR_ACCESS_DENIED (5), at
+  the first entry or after the . and .. entries, is FolderUnlistable: Setup cannot tell what the
+  folder holds, so it never treats it as empty. }
 function FolderEntryState(const Dir: String): Integer;
 var
-  Rec: TFindRec;
+  Data, Name: String;
+  Handle, LastError: Integer;
   More: Boolean;
-  LastError: Integer;
 begin
   Result := FolderEmpty;
-  More := FindFirst(AddBackslash(Dir) + '*', Rec);
-  if not More then
+  SetLength(Data, FindDataChars);
+  Handle := FindFirstFileW(AddBackslash(Dir) + '*', Data);
+  if Handle = InvalidHandleValue then
   begin
-    LastError := FindFirstError(AddBackslash(Dir) + '*');
+    LastError := DLLGetLastError();
     if (LastError <> ErrorFileNotFound) and (LastError <> ErrorNoMoreFiles) then
     begin
       Log('Cannot list ' + Dir + ' (error ' + IntToStr(LastError) + ').');
@@ -450,15 +460,25 @@ begin
     Exit;
   end;
   try
+    More := True;
     while More and (Result = FolderEmpty) do
     begin
-      if (Rec.Name <> '.') and (Rec.Name <> '..') then
+      Name := ExtractFindFileName(Data);
+      if (Name <> '.') and (Name <> '..') then
         Result := FolderNotEmpty
-      else
-        More := FindNext(Rec);
+      else if not FindNextFileW(Handle, Data) then
+      begin
+        LastError := DLLGetLastError();
+        More := False;
+        if LastError <> ErrorNoMoreFiles then
+        begin
+          Log('Cannot list ' + Dir + ' after its first entries (error ' + IntToStr(LastError) + ').');
+          Result := FolderUnlistable;
+        end;
+      end;
     end;
   finally
-    FindClose(Rec);
+    FindCloseHandle(Handle);
   end;
 end;
 
@@ -495,8 +515,8 @@ begin
   begin
     Log('Refused: ' + Launcher + ' is a file, not a folder.');
     Result := 'Helen Suite cannot be installed into this folder:' + #13#10 + App + #13#10#13#10 +
-      'It holds a file named launcher where Helen Suite needs its launcher folder:' + #13#10 + Launcher +
-      #13#10#13#10 + 'Choose another folder, or move that file away, then run Setup again.';
+      'It holds a file named launcher where Helen Suite needs its launcher folder:' + #13#10 + Launcher + #13#10#13#10 +
+      'Choose another folder, or move that file away, then run Setup again.';
     Exit;
   end;
   if not DirExists(Launcher) then

@@ -10,15 +10,18 @@ GitHub Actions builds it on `windows-latest` with Inno Setup. Every `v*` tag pro
 GitHub release. CI signs the installer with Authenticode only when the signing secrets are set,
 and a person publishes the draft only after the gates below.
 
-The installer is per-user: it installs into `%LOCALAPPDATA%\Helen` without administrator rights
-and keeps user data in `%LOCALAPPDATA%\Helen\State`.
+The installer is per-user: it installs into `%LOCALAPPDATA%\Helen\Suite` without administrator
+rights and keeps user data in `%LOCALAPPDATA%\Helen\Suite\State`. The default is the `Suite`
+subfolder because a standalone Helen Launcher install keeps its files in
+`%LOCALAPPDATA%\Helen\Launcher`, and a coworker PC may already have one.
 
-Launcher folder guard: Windows folder names ignore case, so `{app}\launcher` is also the
-`Launcher` folder of a standalone launcher install. Before copying any file, `PrepareToInstall`
-in `helen-suite.iss` refuses to install over a link there, or over a non-empty folder without a
-Helen Suite marker (`{app}\.helen-suite-owned` or `launcher\.helen-owned`). A launcher folder
-that Windows will not list (access denied or any other error) is refused as well and never
-counts as empty.
+Launcher folder guard: Windows folder names ignore case, so if a user picks
+`%LOCALAPPDATA%\Helen` by hand, `{app}\launcher` is also the `Launcher` folder of a standalone
+launcher install. Before copying any file, `PrepareToInstall` in `helen-suite.iss` refuses to
+install over a link there, or over a non-empty folder without a Helen Suite marker
+(`{app}\.helen-suite-owned` or `launcher\.helen-owned`). A launcher folder that Windows will not
+list (access denied or any other error, also one that fails after its `.` and `..` entries) is
+refused as well and never counts as empty.
 
 ### Bundled core components
 
@@ -29,7 +32,7 @@ release job checks before opening it.
 - Embedded Python runtime with pinned wheels, always started as `python.exe -I -B`.
 - Shared operating layer: skills shelf, rules engine and seat sync utility.
 - MnemonicVault: client runtime, MCP server and session hooks, with a local vault or a server vault.
-- GutLayer: MCP sidecar with SQLite state under `%LOCALAPPDATA%\Helen\State\gut-layer\`.
+- GutLayer: MCP sidecar with SQLite state under `%LOCALAPPDATA%\Helen\Suite\State\gut-layer\`.
 
 ### First-Run Wizard
 

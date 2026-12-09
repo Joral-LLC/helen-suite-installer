@@ -1247,6 +1247,8 @@ class ReleasePinsTests(TempCase):
         self.assertEqual({c["id"]: c["pinnedCommit"] for c in built["wave1Core"]["components"]},
                          pins["pinnedCommits"])
         self.assertEqual(built["runtime"]["embeddedPython"], pins["embeddedPython"])
+        # The release manifest keeps the Suite subfolder default, clear of a standalone Launcher install.
+        self.assertEqual(built["runtime"]["windowsInstallRoot"], "%LOCALAPPDATA%\\Helen\\Suite")
         for item, module in zip(built["wave2OptionalModules"], report["modules"]):
             self.assertEqual(item["sha256"], module["sha256"])
         proc = support.run_python(VALIDATOR_SCRIPT, "--strict-release", report["manifest"]["path"],

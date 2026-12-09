@@ -10,7 +10,7 @@ Standard library only. Runs under the embedded runtime in isolated mode:
     python -I -B first_run_wizard.py --restore-lifecycle <quarantine .json> [--dry-run]
 
 Steps:
-  1. Choose the install root (default %LOCALAPPDATA%\Helen) and initialise <root>\State with
+  1. Choose the install root (default %LOCALAPPDATA%\Helen\Suite) and initialise <root>\State with
      MnemonicVault and GutLayer settings for Local-Only mode (no server) or Server mode (https only).
      No folder or file from the install root down to a State or Org Pack target may be a symbolic
      link, junction or other reparse point.
@@ -286,12 +286,14 @@ def user_home(env: Mapping[str, str]) -> Path:
 
 
 def default_install_root(env: Mapping[str, str]) -> Path:
-    """%LOCALAPPDATA%\\Helen on Windows; ${XDG_STATE_HOME:-~/.local/state}/helen elsewhere."""
+    """%LOCALAPPDATA%\\Helen\\Suite on Windows (never %LOCALAPPDATA%\\Helen itself, whose Launcher
+    folder a standalone Helen Launcher install may own); ${XDG_STATE_HOME:-~/.local/state}/helen
+    elsewhere."""
     if os.name == "nt":
         base = _getenv(env, "LOCALAPPDATA")
         if not base:
             raise UsageError("LOCALAPPDATA is not set; pass --install-root with an absolute local folder")
-        return Path(base) / "Helen"
+        return Path(base) / "Helen" / "Suite"
     base = _getenv(env, "XDG_STATE_HOME") or str(user_home(env) / ".local" / "state")
     return Path(base) / "helen"
 
@@ -3124,7 +3126,7 @@ def build_parser() -> argparse.ArgumentParser:
                      description="Helen Suite First-Run Setup Wizard, Wave 1 (exit 0 ok, 2 refused, 1 usage or I/O "
                                  "error).")
     parser.add_argument("--non-interactive", action="store_true", help="Use only these options; never prompt.")
-    parser.add_argument("--install-root", help="Helen install folder (default: %%LOCALAPPDATA%%\\Helen).")
+    parser.add_argument("--install-root", help="Helen install folder (default: %%LOCALAPPDATA%%\\Helen\\Suite).")
     parser.add_argument("--mode", choices=MODES, help="local-only (default) or server.")
     parser.add_argument("--server-url", help="Helen server base URL; must start with https://.")
     parser.add_argument("--allow-insecure-local", action="store_true",
