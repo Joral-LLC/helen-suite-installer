@@ -2243,7 +2243,10 @@ class SetupParityTests(unittest.TestCase):
         self.assertIn("else\n    Result := LauncherCollisionRefusal();", prepare)  # read_text gives \n line ends
         # Pascal needs every function declared before its first use.
         for helper in ("function IsReparsePoint(const Path: String): Boolean;",
-                       "function FolderHasEntries(const Dir: String): Boolean;",
+                       "function FindFirstFileW(lpFileName: String; lpFindFileData: String): Integer;",
+                       "function FindCloseHandle(hFindFile: Integer): Boolean;",
+                       "function FindFirstError(const Pattern: String): Integer;",
+                       "function FolderEntryState(const Dir: String): Integer;",
                        "function MarkerPresent(const Path: String): Boolean;",
                        "function LauncherCollisionRefusal(): String;"):
             self.assertLess(code.index(helper), code.index("function PrepareToInstall"), helper)
@@ -2254,22 +2257,53 @@ class SetupParityTests(unittest.TestCase):
                  guard.index("if not DirExists(Launcher) then"),
                  guard.index("if MarkerPresent(App + '\\' + SuiteOwnerMarker) or "
                              "MarkerPresent(Launcher + '\\' + OwnerMarker) then"),
-                 guard.index("if FolderHasEntries(Launcher) then")]
+                 guard.index("Listing := FolderEntryState(Launcher);"),
+                 guard.index("if Listing = FolderUnlistable then"),
+                 guard.index("if Listing = FolderNotEmpty then")]
         self.assertEqual(steps, sorted(steps))
-        # The link, the file and the foreign folder each give a non-empty refusal; the missing
-        # folder and the owned one exit with the empty result set first.
+        # The link, the file, the folder that cannot be listed and the foreign folder each give a
+        # non-empty refusal; the missing folder and the owned one exit with the empty result first.
         self.assertLess(guard.index("Result := '';"), steps[0])
         refusals = re.findall(r"Result := 'Helen Suite cannot be installed into this folder:'", guard)
-        self.assertEqual(len(refusals), 3)
-        self.assertEqual(guard.count("Exit;"), 4)
-        foreign = guard[steps[4]:]
+        self.assertEqual(len(refusals), 4)
+        self.assertEqual(guard.count("Exit;"), 5)
+        unlistable = guard[steps[5]:steps[6]]
+        self.assertIn("Setup cannot read the contents of its launcher folder", unlistable)
+        self.assertIn("Exit;", unlistable)
+        foreign = guard[steps[6]:]
         self.assertIn("did not create", foreign)
         self.assertIn("Choose another install folder, or migrate or uninstall the standalone launcher first", foreign)
         self.assertIn("never installs through a link", guard)
-        entries = self.iss_body(code, "function FolderHasEntries(const Dir: String): Boolean;", "function MarkerPresent")
+        entries = self.iss_body(code, "function FolderEntryState(const Dir: String): Integer;", "function MarkerPresent")
         for token in ("More := FindFirst(AddBackslash(Dir) + '*', Rec);", "(Rec.Name <> '.') and (Rec.Name <> '..')",
                       "More := FindNext(Rec);", "finally\n    FindClose(Rec);"):
             self.assertIn(token, entries)
+
+    def test_setup_refuses_a_launcher_folder_it_cannot_list(self):
+        """A failed FindFirst is not an empty folder: only ERROR_FILE_NOT_FOUND (2) and
+        ERROR_NO_MORE_FILES (18) mean no entries. Any other code, ERROR_ACCESS_DENIED (5) among
+        them, is FolderUnlistable and refused, read with DLLGetLastError after a direct
+        FindFirstFileW call (the built-in FindFirst does not report why it failed)."""
+        code = self.iss_code()
+        consts = code[code.index("const"):code.index("var")]
+        for name, value in (("ErrorFileNotFound", "2"), ("ErrorNoMoreFiles", "18"), ("InvalidHandleValue", "-1"),
+                            ("FolderEmpty", "0"), ("FolderNotEmpty", "1"), ("FolderUnlistable", "2")):
+            self.assertRegex(consts, rf"\b{name} = {re.escape(value)};", name)
+        self.assertIn("external 'FindFirstFileW@kernel32.dll stdcall';", code)
+        self.assertIn("external 'FindClose@kernel32.dll stdcall';", code)
+        probe = self.iss_body(code, "function FindFirstError(const Pattern: String): Integer;",
+                              "function FolderEntryState")
+        self.assertLess(probe.index("SetLength(Data, FindDataChars);"), probe.index("FindFirstFileW(Pattern, Data)"))
+        self.assertIn("if Handle = InvalidHandleValue then\n    Result := DLLGetLastError()", probe)
+        self.assertIn("FindCloseHandle(Handle);\n    Result := 0;", probe)  # listable now: not "empty" either
+        entries = self.iss_body(code, "function FolderEntryState(const Dir: String): Integer;", "function MarkerPresent")
+        failed = entries[entries.index("if not More then"):entries.index("\n  try\n")]
+        self.assertIn("LastError := FindFirstError(AddBackslash(Dir) + '*');", failed)
+        self.assertIn("if (LastError <> ErrorFileNotFound) and (LastError <> ErrorNoMoreFiles) then", failed)
+        self.assertIn("Result := FolderUnlistable;", failed)
+        self.assertNotIn("Result := FolderEmpty;", failed)  # only the default before FindFirst is empty
+        self.assertLess(entries.index("Result := FolderEmpty;"), entries.index("More := FindFirst("))
+        self.assertNotIn("FolderHasEntries", code)
         marker = self.iss_body(code, "function MarkerPresent(const Path: String): Boolean;",
                                "function LauncherCollisionRefusal")
         self.assertIn("Result := FileExists(Path) and (not IsReparsePoint(Path));", marker)

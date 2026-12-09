@@ -1504,6 +1504,19 @@ class VendorBaselineTests(unittest.TestCase):
         paths = {f["path"] for f in report["findings"]}
         self.assertEqual(paths, {f"{ROOT}/Lib/site-packages/injected.py", f"{ROOT}/python314._pth"})
 
+    def test_real_folder_ending_in_bang_never_inherits_an_archive_exemption(self):
+        # A real folder named "python314.zip!" makes an unlisted file's path read exactly like a
+        # member of the hash-matched python314.zip. It must be scanned in full on its own bytes.
+        baseline = self.write_baseline()
+        forged = f"{ROOT}/python314.zip!/lib/site.py"
+        self.put(forged, ("HOST = '" + STOCK_IP + "'\nROOT = r'" + STOCK_DRIVE + "'\n").encode("ascii"))
+        code, report = self.scan("--vendor-baseline", baseline)
+        self.assertEqual(code, 2, report)
+        forged_rules = {f["rule"] for f in report["findings"] if f["path"] == forged}
+        self.assertTrue({"private-ip", "dev-drive-path"} <= forged_rules, report["findings"])
+        self.assertEqual({f["path"] for f in report["findings"]}, {forged})
+        self.assertEqual(report["vendor_baseline"]["files_matched"], 2)
+
     def test_a_listed_name_outside_root_gets_no_exemption(self):
         baseline = self.write_baseline()
         self.put("other/stock.dll", STOCK_DLL)

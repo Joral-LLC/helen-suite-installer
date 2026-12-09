@@ -200,6 +200,12 @@ const
   InvalidFileAttributes = -1; { INVALID_FILE_ATTRIBUTES ($FFFFFFFF) read as a signed Integer }
   ErrorFileNotFound = 2;
   ErrorPathNotFound = 3;
+  ErrorNoMoreFiles = 18;
+  InvalidHandleValue = -1; { INVALID_HANDLE_VALUE read as a signed Integer }
+  FindDataChars = 320; { WIN32_FIND_DATAW needs 592 bytes; 320 UTF-16 characters hold 640 }
+  FolderEmpty = 0;
+  FolderNotEmpty = 1;
+  FolderUnlistable = 2;
 
 var
   PurgeUserData: Boolean;
@@ -208,6 +214,15 @@ var
 { Win32 GetFileAttributesW. The DWORD result is read as a signed Integer, so failure is -1. }
 function GetFileAttributesW(lpFileName: String): Integer;
   external 'GetFileAttributesW@kernel32.dll stdcall';
+
+{ Win32 FindFirstFileW and FindClose, called only to learn why a folder listing failed: the
+  built-in FindFirst returns False both for a folder with no entries and for one Windows refuses to
+  list. lpFindFileData is a String buffer the caller sizes with SetLength first. The handle is read
+  as a signed Integer, so failure is -1 and DLLGetLastError then holds the Windows error code. }
+function FindFirstFileW(lpFileName: String; lpFindFileData: String): Integer;
+  external 'FindFirstFileW@kernel32.dll stdcall';
+function FindCloseHandle(hFindFile: Integer): Boolean;
+  external 'FindClose@kernel32.dll stdcall';
 
 { Top-level folders this setup creates and may delete again on uninstall. modules is not listed:
   module_manager.py remove-all owns it. State is not listed: it is deleted only on request. }
@@ -393,22 +408,52 @@ begin
   end;
 end;
 
-{ True when Dir holds at least one file or folder of any kind (hidden and system ones included),
-  not counting the . and .. entries. }
-function FolderHasEntries(const Dir: String): Boolean;
+{ The Windows error code FindFirstFileW sets for Pattern, read with DLLGetLastError, or 0 when
+  the pattern can be listed now. }
+function FindFirstError(const Pattern: String): Integer;
+var
+  Data: String;
+  Handle: Integer;
+begin
+  SetLength(Data, FindDataChars);
+  Handle := FindFirstFileW(Pattern, Data);
+  if Handle = InvalidHandleValue then
+    Result := DLLGetLastError()
+  else
+  begin
+    FindCloseHandle(Handle);
+    Result := 0;
+  end;
+end;
+
+{ FolderNotEmpty when Dir holds at least one file or folder of any kind (hidden and system ones
+  included), not counting the . and .. entries; FolderEmpty when it holds none. A listing that
+  fails is empty only for ERROR_FILE_NOT_FOUND (2) or ERROR_NO_MORE_FILES (18). Any other error,
+  such as ERROR_ACCESS_DENIED (5), is FolderUnlistable: Setup cannot tell what the folder holds, so
+  it never treats it as empty. }
+function FolderEntryState(const Dir: String): Integer;
 var
   Rec: TFindRec;
   More: Boolean;
+  LastError: Integer;
 begin
-  Result := False;
+  Result := FolderEmpty;
   More := FindFirst(AddBackslash(Dir) + '*', Rec);
   if not More then
+  begin
+    LastError := FindFirstError(AddBackslash(Dir) + '*');
+    if (LastError <> ErrorFileNotFound) and (LastError <> ErrorNoMoreFiles) then
+    begin
+      Log('Cannot list ' + Dir + ' (error ' + IntToStr(LastError) + ').');
+      Result := FolderUnlistable;
+    end;
     Exit;
+  end;
   try
-    while More and (not Result) do
+    while More and (Result = FolderEmpty) do
     begin
       if (Rec.Name <> '.') and (Rec.Name <> '..') then
-        Result := True
+        Result := FolderNotEmpty
       else
         More := FindNext(Rec);
     end;
@@ -427,10 +472,12 @@ end;
   install left there, because Windows folder names ignore case. Setup copies into it only when it
   is missing or empty, or when a Helen Suite marker shows this suite owns it: the install folder's
   SuiteOwnerMarker (a repair or upgrade) or the launcher folder's own OwnerMarker. A link or
-  junction there is always refused. Returns '' to go ahead, or the refusal shown to the user. }
+  junction there is always refused, and so is a folder Setup cannot list (FolderUnlistable), which
+  never counts as empty. Returns '' to go ahead, or the refusal shown to the user. }
 function LauncherCollisionRefusal(): String;
 var
   App, Launcher: String;
+  Listing: Integer;
 begin
   Result := '';
   App := ExpandConstant('{app}');
@@ -459,7 +506,18 @@ begin
     Log('Repair or upgrade: ' + Launcher + ' belongs to Helen Suite.');
     Exit;
   end;
-  if FolderHasEntries(Launcher) then
+  Listing := FolderEntryState(Launcher);
+  if Listing = FolderUnlistable then
+  begin
+    Log('Refused: ' + Launcher + ' cannot be listed, so Setup cannot tell whether it is empty.');
+    Result := 'Helen Suite cannot be installed into this folder:' + #13#10 + App + #13#10#13#10 +
+      'Setup cannot read the contents of its launcher folder, so it cannot tell whether another install ' +
+      'left files there:' + #13#10 + Launcher + #13#10#13#10 +
+      'Make sure your Windows account can open that folder, or choose another install folder, then run ' +
+      'Setup again.';
+    Exit;
+  end;
+  if Listing = FolderNotEmpty then
   begin
     Log('Refused: ' + Launcher + ' holds files that Helen Suite did not install.');
     Result := 'Helen Suite cannot be installed into this folder:' + #13#10 + App + #13#10#13#10 +

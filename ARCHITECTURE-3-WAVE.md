@@ -13,6 +13,13 @@ and a person publishes the draft only after the gates below.
 The installer is per-user: it installs into `%LOCALAPPDATA%\Helen` without administrator rights
 and keeps user data in `%LOCALAPPDATA%\Helen\State`.
 
+Launcher folder guard: Windows folder names ignore case, so `{app}\launcher` is also the
+`Launcher` folder of a standalone launcher install. Before copying any file, `PrepareToInstall`
+in `helen-suite.iss` refuses to install over a link there, or over a non-empty folder without a
+Helen Suite marker (`{app}\.helen-suite-owned` or `launcher\.helen-owned`). A launcher folder
+that Windows will not list (access denied or any other error) is refused as well and never
+counts as empty.
+
 ### Bundled core components
 
 These are built outside this repository and arrive in one payload archive whose SHA-256 the
@@ -44,10 +51,6 @@ release job checks before opening it.
   replace named legacy entries that match a concrete signature. The rules are a preview unless
   `--apply-lifecycle` is given. An applied run keeps every removed entry in a quarantine file,
   and `--restore-lifecycle` undoes it (format in `README.md`).
-- Launcher folder guard: Windows folder names ignore case, so `{app}\launcher` is also the
-  `Launcher` folder of a standalone launcher install. Setup refuses to install over a link there,
-  or over a non-empty folder without a Helen Suite marker (`{app}\.helen-suite-owned` or
-  `launcher\.helen-owned`).
 
 ## Wave 2: Optional modules
 
@@ -132,7 +135,9 @@ the job.
 - `build_release.py layout`, then a smoke build from a stand-in payload, with the installer
   compiled when Inno Setup is available. A smoke build is never published.
 - Tag builds only: the real payload from its pinned archive, the release pins, the
-  `build_release.py --release` gate, a leak scan of the staged payload and of the release files,
+  `build_release.py --release` gate, a leak scan of the staged payload and of the release files
+  (the embedded Python runtime's stock files are exempted only through a hash-bound
+  `--vendor-baseline` file whose SHA-256 is pinned as `embeddedPython.baselineSha256`),
   `validate_manifest.py --strict-release`, the installer compile, Authenticode signing when the
   secrets are set, `SHA256SUMS.txt` with `verify`, and a draft GitHub release.
 

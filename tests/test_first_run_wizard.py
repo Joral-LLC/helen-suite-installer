@@ -1323,6 +1323,26 @@ class ClaudeScopeTests(unittest.TestCase):
         self.assertTrue(any("skipped the recorded Claude Code config folder" in w for w in report["warnings"]))
         self.assertEqual((moved / ".claude.json").read_bytes(), before)
 
+    def test_recorded_claude_folders_accumulate_across_setup_runs(self):
+        code, report = self.box.setup("--providers", "claude", "--claude-config-dir", self.seat_a)
+        self.assertEqual(code, 0, report)
+        code, report = self.box.setup("--providers", "claude", "--claude-config-dir", self.seat_b)
+        self.assertEqual(code, 0, report)
+        config = json.loads((self.box.state_dir / "helen-config.json").read_text(encoding="utf-8"))
+        self.assertEqual([s["config"] for s in config["seats"]],
+                         [str(self.seat_b / ".claude.json"), str(self.seat_a / ".claude.json")])
+        code, report = self.box.setup("--providers", "claude", "--claude-config-dir", self.seat_a)
+        self.assertEqual(code, 0, report)
+        config = json.loads((self.box.state_dir / "helen-config.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(config["seats"]), 2, config["seats"])  # each folder once
+        code, report = self.box.run("--unwire", "--non-interactive", "--providers", "claude")
+        self.assertEqual(code, 0, report)
+        rows = {s["configPath"]: s["status"] for s in report["seats"]}
+        self.assertEqual((rows[str(self.seat_a / ".claude.json")], rows[str(self.seat_b / ".claude.json")]),
+                         ("removed", "removed"))
+        for folder in (self.seat_a, self.seat_b):
+            self.assertEqual(self.load(folder)["mcpServers"], {})
+
     def test_claude_config_dir_selects_claude_unless_the_list_leaves_it_out(self):
         code, report = self.box.setup("--claude-config-dir", self.seat_a, "--dry-run")
         self.assertEqual(code, 0, report)
@@ -1719,6 +1739,94 @@ class LifecycleEngineTests(unittest.TestCase):
         self.assertEqual([(e["scope"], e["action"], e["payload"]) for e in doc["entries"]],
                          [("claude-project", "replace", shim), ("gemini", "replace", shim)])
 
+    def test_a_protected_own_canonical_entry_is_never_refreshed(self):
+        stale = dict(own_entry("gemini", self.root, "helen"), timeout=30)
+        self.assertTrue(WIZ.owned_by_install(stale, self.root, "helen"))
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": stale}}))
+        rules = self.write_rules(protectedNames=["Helen"])
+        for extra in ((), ("--apply-lifecycle",)):
+            with self.subTest(extra=extra):
+                code, report = self.box.setup("--providers", "gemini", "--lifecycle-rules", rules, *extra)
+                self.assertEqual(code, 0, report)
+                servers = self.box.load("gemini")["mcpServers"]
+                self.assertEqual(servers["helen"], stale)
+                self.assertEqual(report["seats"][0]["kept"], ["helen"])
+                self.assertTrue(any("'helen'" in w and "protect it" in w for w in report["warnings"]),
+                                report["warnings"])
+
+    def test_a_protected_own_alpha_entry_is_never_folded(self):
+        sandbox_dir = self.box.base / "dev-sandbox-runtime"
+        legacy = dict(own_entry("gemini", self.root, "mnemonic"), cwd=str(sandbox_dir))
+        self.assertTrue(WIZ.owned_by_install(legacy, self.root, "mnemonic-vault"))
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"mnemonic-vault": legacy}}))
+        rules = self.write_rules(protectedPathFragments=["dev-sandbox-runtime"])
+        for extra in ((), ("--apply-lifecycle",)):
+            with self.subTest(extra=extra):
+                code, report = self.box.setup("--providers", "gemini", "--lifecycle-rules", rules, *extra)
+                self.assertEqual(code, 0, report)
+                servers = self.box.load("gemini")["mcpServers"]
+                self.assertEqual(servers["mnemonic-vault"], legacy)
+                self.assertEqual(servers["mnemonic"], own_entry("gemini", self.root, "mnemonic"))
+                self.assertIn("mnemonic-vault", report["seats"][0]["kept"])
+                self.assertFalse(any(w.startswith("folded") for w in report["warnings"]), report["warnings"])
+                self.assertTrue(any("'mnemonic-vault'" in w and "protect it" in w for w in report["warnings"]))
+
+    def test_replace_existing_waits_for_a_preview_only_lifecycle_rule(self):
+        other_helen = own_entry("gemini", self.box.base / "Other Helen", "helen")
+        self.assertTrue(WIZ.helen_wired(other_helen))
+        self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"helen": other_helen}}))
+        rules = self.write_rules({"id": "replace-other", "action": "replace", "serverName": "helen",
+                                  "match": {"argsContains": "Other Helen/launcher"}, "reason": "one Helen per seat"})
+        code, report = self.box.setup("--providers", "gemini", "--replace-existing", "--lifecycle-rules", rules)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], other_helen)
+        self.assertEqual([(r["serverName"], r["status"]) for r in report["lifecycle"]["planned"]],
+                         [("helen", "planned")])
+        self.assertTrue(any("lifecycle rule 'replace-other' would replace it" in w for w in report["warnings"]),
+                        report["warnings"])
+        self.assertFalse(any(w.startswith("took over") for w in report["warnings"]), report["warnings"])
+        self.assertFalse(self.quarantine_dir().exists())
+
+        code, report = self.box.setup("--providers", "gemini", "--replace-existing", "--lifecycle-rules", rules,
+                                      "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(self.box.load("gemini")["mcpServers"]["helen"], own_entry("gemini", self.root, "helen"))
+        doc = json.loads(Path(report["lifecycle"]["quarantine"]).read_text(encoding="utf-8"))
+        self.assertEqual([e["payload"] for e in doc["entries"]], [other_helen])
+
+    def test_a_project_replace_waits_for_a_helen_top_level_entry(self):
+        foreign_top = {"command": "uvx", "args": ["example-helen-bridge"]}
+        shim = {"command": "node", "args": ["legacy-relay/helen-shim.js"]}
+        original = {"mcpServers": {"helen": foreign_top}, "projects": {self.project: {"mcpServers": {"helen": shim}}}}
+        self.box.write(self.box.config("claude"), json.dumps(original))
+        rules = self.write_rules({"id": "replace-shim", "action": "replace", "serverName": "helen",
+                                  "scopes": ["claude-project"], "match": {"argsContains": "helen-shim.js"},
+                                  "reason": "the shim became Helen"})
+        code, report = self.box.setup("--providers", "claude", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual(code, 0, report)
+        data = self.box.load("claude")
+        self.assertEqual(data["mcpServers"]["helen"], foreign_top)
+        self.assertEqual(data["projects"][self.project]["mcpServers"], {"helen": shim})
+        life = report["lifecycle"]
+        self.assertEqual(life["planned"], [])
+        self.assertEqual([(r["scope"], r["status"]) for r in life["skipped"]],
+                         [("claude-project", "top_level_foreign_preserved")])
+        self.assertIsNone(life["quarantine"])
+        self.assertFalse(self.quarantine_dir().exists())
+
+    def test_an_oversized_quarantine_document_rolls_back_every_seat_change(self):
+        self.seed_all_scopes()
+        rules = self.write_rules(retire_rule())
+        before = self.box.snapshot()
+        with mock.patch.object(WIZ, "MAX_RESTORE_BYTES", 256):
+            code, report = self.box.setup("--providers", "all", "--lifecycle-rules", rules, "--apply-lifecycle")
+        self.assertEqual((code, report["error"]["code"]), (2, "lifecycle"), report)
+        self.assertIn("256-byte limit", report["error"]["message"])
+        self.assertIn("rolled back", report["error"]["message"])
+        after = {k: v for k, v in self.box.snapshot().items() if ".bak-" not in k}
+        self.assertEqual(after, before)
+        self.assertFalse(self.quarantine_dir().exists())
+
     def test_org_pack_rules_are_used_and_never_mixed_with_a_rules_file(self):
         self.box.write(self.box.config("gemini"), json.dumps({"mcpServers": {"legacy-relay": LEGACY_RELAY}}))
         rules = json.dumps(lifecycle_doc(retire_rule())).encode("utf-8")
@@ -1847,6 +1955,76 @@ class LifecycleRestoreTests(unittest.TestCase):
                 self.box.write(self.box.base / "tampered.json", raw)
                 code, report = self.box.run("--restore-lifecycle", self.box.base / "tampered.json")
                 self.assertEqual(code, 2, report)
+
+    def rewrite_quarantine(self, old: str, new: str) -> Path:
+        """A copy of the quarantine file whose paths start with new instead of old."""
+        doc = json.loads(self.quarantine.read_text(encoding="utf-8"))
+        for record in doc["files"]:
+            for key in ("path", "backup"):
+                self.assertTrue(record[key].startswith(old), record[key])
+                record[key] = new + record[key][len(old):]
+        path = self.box.base / "rewritten.json"
+        self.box.write(path, json.dumps(doc))
+        return path
+
+    def configs(self) -> dict[str, bytes]:
+        return {pid: self.box.config(pid).read_bytes() for pid in self.raw}
+
+    def test_a_link_anywhere_on_the_way_refuses_the_restore(self):
+        # Every seat config sits under home; reach them through a junction to home, so the link
+        # is an ancestor folder, not the file's own folder.
+        via = self.box.base / "via-home"
+        make_link(via, self.box.home)
+        path = self.rewrite_quarantine(str(self.box.home), str(via))
+        before = self.configs()
+        for extra in (("--dry-run",), ()):
+            with self.subTest(extra=extra):
+                code, report = self.box.run("--restore-lifecycle", path, *extra)
+                self.assertEqual(code, 2, report)
+                self.assertEqual([row["status"] for row in report["files"]], ["skipped_unsafe"] * 3)
+                self.assertEqual(self.configs(), before)
+
+    def test_a_network_path_refuses_the_restore(self):
+        before = self.configs()
+        # The seat configs and their backups sit on a mapped network drive; the quarantine file does not.
+        def on_network(path: str) -> bool:
+            return Path(path).name.split(".bak-")[0] in WIZ.SEAT_CONFIG_NAMES
+
+        with mock.patch.object(WIZ, "_drive_is_remote", side_effect=on_network):
+            code, report = self.restore()
+        self.assertEqual(code, 2, report)
+        self.assertEqual([row["status"] for row in report["files"]], ["skipped_remote"] * 3)
+        self.assertIn("network", report["files"][0]["detail"])
+        self.assertEqual(self.configs(), before)
+        doc = json.loads(self.quarantine.read_text(encoding="utf-8"))
+        unc = UNC_PREFIX + "server" + BS + "share" + BS
+        for key in ("path", "backup"):
+            with self.subTest(key=key):
+                bad = json.loads(json.dumps(doc))
+                bad["files"][0][key] = unc + Path(bad["files"][0][key]).name
+                tampered = self.box.base / "unc.json"
+                self.box.write(tampered, json.dumps(bad))
+                code, report = self.box.run("--restore-lifecycle", tampered)
+                self.assertEqual((code, report["error"]["code"]), (2, "lifecycle"), report)
+                self.assertEqual(self.configs(), before)
+
+    def test_the_paths_are_checked_again_right_before_each_write(self):
+        before = self.configs()
+        real = WIZ._restore_path_problem
+        calls: list[Path] = []
+
+        def problem(path: Path) -> str | None:
+            calls.append(path)
+            # 6 checks while classifying 3 files, 2 more before the first write; the second write
+            # finds a junction that appeared in the meantime.
+            return "skipped_unsafe" if len(calls) > 8 else real(path)
+
+        with mock.patch.object(WIZ, "_restore_path_problem", side_effect=problem):
+            code, report = self.restore()
+        self.assertEqual((code, report["error"]["code"]), (2, "unsafe-path"), report)
+        self.assertIn("right before the write", report["error"]["message"])
+        self.assertIn("rolled back", report["error"]["message"])
+        self.assertEqual(self.configs(), before)
 
     def test_restore_runs_on_its_own(self):
         code, report = self.restore("--unwire")

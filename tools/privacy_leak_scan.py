@@ -180,6 +180,10 @@ class Finding:
     detail: str
     match: str
     offset: int | None = None  # byte offset for strings pulled out of binary files
+    # Relative path of the physical file whose bytes produced this finding (a payload walk sets
+    # it). It is carried apart from path, which may be an archive display label (rel!/member), so
+    # a real folder whose name ends in "!" can never pass for an archive member.
+    owner: str | None = field(default=None, compare=False)
 
     @property
     def fingerprint(self) -> str:
@@ -1317,7 +1321,12 @@ def _metadata_findings(label: str, metadata: bytes, config: ScanConfig) -> list[
 
 
 def _relabel(findings: Iterable[Finding], path: str) -> list[Finding]:
-    return [Finding(path, f.line, f.column, f.rule, f.detail, f.match, f.offset) for f in findings]
+    return [Finding(path, f.line, f.column, f.rule, f.detail, f.match, f.offset, f.owner) for f in findings]
+
+
+def _owned(findings: Iterable[Finding], owner: str) -> list[Finding]:
+    """The findings tagged with the physical file that produced them."""
+    return [Finding(f.path, f.line, f.column, f.rule, f.detail, f.match, f.offset, owner) for f in findings]
 
 
 def scan_archive(rel: str, data: bytes, config: ScanConfig, report: ScanReport,
@@ -1503,7 +1512,7 @@ def scan_tree(root: Path, paths: Sequence[str] = (), *, use_git: bool = True,
             report.findings.extend(_unscannable(rel, f"cannot read file: {_os_reason(exc)}", config))
             continue
         report.binary_files += int(is_binary)
-        report.findings.extend(findings)
+        report.findings.extend(_owned(findings, rel))
     if vendor_baseline is not None:
         apply_vendor_baseline(report, vendor_baseline)
     return _finish(report)
@@ -1949,7 +1958,9 @@ def apply_vendor_baseline(report: ScanReport, baseline: VendorBaseline) -> Vendo
             result.missing.append(rel)
     kept: list[Finding] = []
     for finding in report.findings:
-        entry = exempt.get(finding.path.split(ARCHIVE_SEPARATOR, 1)[0])
+        # The owning physical file is carried apart from the display path; it is never recovered
+        # by splitting the label at "!/", which a real folder name ending in "!" could forge.
+        entry = exempt.get(finding.owner) if finding.owner is not None else None
         if entry is not None and finding.rule in entry.allowed_rules and finding.rule not in VENDOR_HARD_FAIL_RULES:
             result.downgraded[finding.rule] = result.downgraded.get(finding.rule, 0) + 1
         else:

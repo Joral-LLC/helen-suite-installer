@@ -122,6 +122,13 @@ The leak scanner also reads a private denylist that is kept outside the reposito
 FILE`, or the per-user default file). Tag builds pass `--require-denylist`, so a release fails
 when that list is missing.
 
+The stock embedded Python runtime carries build paths, GUIDs and sample addresses that the scanner
+reports. `build_release.py build --vendor-baseline FILE` passes a `helen.vendor-baseline/1` file
+to the staged payload scan. The scan then exempts only listed files whose SHA-256 matches, and
+only for the rules each file lists. Pin the SHA-256 of the baseline file itself as
+`runtime.embeddedPython.baselineSha256` in `manifest.json` or the pins file; `--release` requires
+that pin.
+
 ## Org Packs
 
 An Org Pack holds one organization's defaults, kept out of this public repository. The wizard
