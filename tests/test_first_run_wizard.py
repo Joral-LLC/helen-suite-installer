@@ -2194,6 +2194,18 @@ class OwnerOnlyWriteTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
 
+    @staticmethod
+    def _sddl_trustees(sid: str) -> tuple[str, ...]:
+        """Allowed SDDL trustee strings Windows returns for sid (exact SID plus well-known alias)."""
+        aliases = {"S-1-5-18": "SY", "S-1-5-19": "LS", "S-1-5-20": "NS"}
+        alias = aliases.get(sid)
+        if alias is None and sid.startswith("S-1-5-21-"):
+            if sid.endswith("-500"):
+                alias = "LA"
+            elif sid.endswith("-501"):
+                alias = "LG"
+        return (sid, alias) if alias else (sid,)
+
     def assert_owner_only(self, path: Path) -> None:
         if os.name == "nt":
             sid = WIZ.current_user_sid()
@@ -2201,8 +2213,8 @@ class OwnerOnlyWriteTests(unittest.TestCase):
             dacl = get_sddl_dacl(path)
             match = re.fullmatch(r"D:P\(A;;FA;;;([^)]+)\)", dacl)
             self.assertIsNotNone(match, dacl)
-            # SDDL shows a few well-known accounts by alias (SY for the system account).
-            self.assertIn(match.group(1), (sid, {"S-1-5-18": "SY"}.get(sid, sid)))
+            # SDDL shows well-known accounts by alias (SY for SYSTEM, LA for RID -500 local admin).
+            self.assertIn(match.group(1), self._sddl_trustees(sid))
         else:
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
@@ -2215,10 +2227,14 @@ class OwnerOnlyWriteTests(unittest.TestCase):
 
         def spy(path):
             fd = real(path)
-            # Checked the instant create_owner_only returns: the file exists, holds no byte yet,
-            # and already carries only the owner-only rules. Nothing sets them afterwards.
-            seen.append((Path(path).name, os.path.getsize(path)))
-            self.assert_owner_only(Path(path))
+            try:
+                # Checked the instant create_owner_only returns: the file exists, holds no byte yet,
+                # and already carries only the owner-only rules. Nothing sets them afterwards.
+                seen.append((Path(path).name, os.path.getsize(path)))
+                self.assert_owner_only(Path(path))
+            except BaseException:
+                os.close(fd)
+                raise
             return fd
 
         with mock.patch.object(WIZ, "create_owner_only", side_effect=spy):
