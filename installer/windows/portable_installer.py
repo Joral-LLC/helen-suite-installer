@@ -709,7 +709,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_in = sub.add_parser("install", help="Install Helen Suite from a portable bundle folder")
     p_in.add_argument("--source", required=True, help="Extracted portable bundle directory")
-    p_in.add_argument("--install-root", default=None, help="Destination install folder (default %LOCALAPPDATA%\\Helen\\Suite)")
+    p_in.add_argument("--install-root", default=None, help="Destination install folder (default %%LOCALAPPDATA%%\\Helen\\Suite)")
     p_in.add_argument("--desktop-shortcut", action="store_true", help="Also create a Desktop shortcut")
     p_in.add_argument("--no-shortcuts", action="store_true", help="Skip Start Menu and Desktop shortcuts")
     p_in.add_argument("--no-registry", action="store_true", help="Skip HKCU Installed Apps registration")

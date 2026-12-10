@@ -169,6 +169,12 @@ class PortableInstallerTests(unittest.TestCase):
         self.assertTrue(lnk.is_file())
         self.assertGreater(lnk.stat().st_size, 100)
 
+    def test_cli_parser_builds_cleanly(self):
+        parser = PI.build_parser()
+        ns = parser.parse_args(["install", "--source", str(self.root), "--skip-wizard"])
+        self.assertEqual(ns.command, "install")
+        self.assertTrue(ns.skip_wizard)
+
 
 if __name__ == "__main__":
     unittest.main()
