@@ -446,5 +446,3 @@ def activate_relay(upstream: Upstream, *, authorize: Callable[[], AccessDecision
         raise RelayRefused("bind_not_loopback", f"the relay binds only {LOOPBACK}, never {host!r}")
     relay = LoopbackRelay(upstream, decision, port=port, host=host, max_workers=max_workers)
     return relay.serve_in_background() if background else relay
-
-

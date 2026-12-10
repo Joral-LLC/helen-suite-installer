@@ -21,6 +21,11 @@ only, so a pre-release suffix would either collide with ``0.1.0`` or need SemVer
 ordering that the pin format deliberately leaves out. Release tooling maps a pre-release tag to
 its own numeric version before building a feed package.
 
+Feed integrity today rests on the Authenticode-signed Windows catalog (``helen-suite.cat``,
+checked by ``helen_trust.py`` with a publisher pin and the leaf certificate's own UTC dates) and
+the exact ``(version, catalog_sha256)`` pin. Ed25519 signatures on the update feed
+(``ARCHITECTURE-3-WAVE.md``, gate 5) are still planned, not built; nothing here checks them.
+
 Commands (exit 0 ok, 2 refused, 1 operational error)::
 
     python -I -B helen_suite_launcher.py seed --install-root DIR --payload DIR [--publisher-pin HEX ...]
