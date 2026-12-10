@@ -2600,6 +2600,25 @@ class ReleaseWorkflowTests(unittest.TestCase):
             if "curl " in line:
                 self.assertIn("--proto '=https'", line)
 
+    def test_internal_cert_signing_is_gated_cleaned_and_flagged(self):
+        prepare = self.step_named("build", "Prepare signing certificate")
+        self.assertIn("INTERNAL_CER_BASE64: ${{ vars.HELEN_SIGNING_INTERNAL_CER_BASE64 }}", prepare["env"])
+        self.assertIn("internal_cert_thumbprint=", prepare["run"])
+        sign = self.step_named("build", "Compile and sign installer")
+        self.assertIn("INTERNAL_CER: ${{ steps.cert.outputs.internal_cer }}", sign["env"])
+        self.assertIn('certutil.exe -addstore Root "!INTERNAL_CER!"', sign["run"])
+        self.assertLess(sign["run"].index("certutil.exe -addstore Root"), sign["run"].index("verify /pa /all"))
+        cleanup = self.step_named("build", "Remove signing certificate")
+        self.assertIn("INTERNAL_CERT_THUMBPRINT: ${{ steps.cert.outputs.internal_cert_thumbprint }}", cleanup["env"])
+        self.assertIn('certutil.exe -delstore Root "$INTERNAL_CERT_THUMBPRINT"', cleanup["run"])
+        record = self.step_named("build", "Record signing state")
+        self.assertIn("INTERNAL-CERT SIGNED draft", record["run"])
+        self.assertIn("internal_cert: ${{ steps.signed.outputs.internal_cert }}", self.jobs["build"]["text"])
+        notes = self.step_named("release", "Create draft release")
+        self.assertIn("INTERNAL_CERT: ${{ needs.build.outputs.internal_cert }}", notes["env"])
+        self.assertIn("INTERNAL-CERT SIGNED", notes["run"])
+        self.assertIn("do not publish publicly", notes["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

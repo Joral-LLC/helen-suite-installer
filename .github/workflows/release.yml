@@ -36,6 +36,11 @@
 #   secrets.HELEN_SIGNING_PFX_BASE64            code-signing certificate (.pfx, base64)
 #   secrets.HELEN_SIGNING_PFX_PASSWORD          its password (no double quote or line break, and it
 #                                               must not end in a backslash)
+#   vars.HELEN_SIGNING_INTERNAL_CER_BASE64      public certificate (.cer, base64, no private key) for
+#                                               an organization-internal MDM/Intune code-signing cert;
+#                                               temporarily trusted on the runner for signtool verify
+#                                               only, removed on exit, and stamps the draft as internal
+#                                               pilot only (never for public release)
 #
 # Signing policy: only a v* tag push (RELEASE_BUILD) ever reads the signing secrets, decodes the
 # certificate or signs. Pull requests, branch pushes and manual runs build an unsigned smoke
@@ -115,6 +120,7 @@ jobs:
     outputs:
       version: ${{ steps.build.outputs.version }}
       signed: ${{ steps.signed.outputs.signed }}
+      internal_cert: ${{ steps.signed.outputs.internal_cert }}
       unsigned_reason: ${{ steps.signed.outputs.unsigned_reason }}
     env:
       SIGNING_CONFIGURED: ${{ github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') && secrets.HELEN_SIGNING_PFX_BASE64 != '' && secrets.HELEN_SIGNING_PFX_PASSWORD != '' }}
@@ -299,6 +305,7 @@ jobs:
         env:
           PFX_BASE64: ${{ secrets.HELEN_SIGNING_PFX_BASE64 }}
           SIGN_PASSWORD: ${{ secrets.HELEN_SIGNING_PFX_PASSWORD }}
+          INTERNAL_CER_BASE64: ${{ vars.HELEN_SIGNING_INTERNAL_CER_BASE64 }}
         run: |
           case "$SIGN_PASSWORD" in
             *'"'* | *$'\r'* | *$'\n'* | *\\)
@@ -311,6 +318,15 @@ jobs:
           mkdir -p "$cert_dir"
           printf '%s' "$PFX_BASE64" | tr -d '\r\n ' | base64 --decode > "$cert_dir/signing.pfx"
           echo "pfx=$(cygpath -w "$cert_dir/signing.pfx")" >> "$GITHUB_OUTPUT"
+          if [ -n "$INTERNAL_CER_BASE64" ]; then
+            printf '%s' "$INTERNAL_CER_BASE64" | tr -d '\r\n ' | base64 --decode > "$cert_dir/internal-root.cer"
+            thumb="$(python -I -B -c "import hashlib, sys; print(hashlib.sha1(open(sys.argv[1], 'rb').read()).hexdigest())" "$cert_dir/internal-root.cer")"
+            echo "internal_cer=$(cygpath -w "$cert_dir/internal-root.cer")" >> "$GITHUB_OUTPUT"
+            echo "internal_cert_thumbprint=$thumb" >> "$GITHUB_OUTPUT"
+            echo "internal_cert=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "internal_cert=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Compile and sign installer
         if: steps.inno.outputs.available == 'true' && env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'
@@ -320,6 +336,7 @@ jobs:
           HELEN_VERSION: ${{ steps.build.outputs.version }}
           SIGN_PFX: ${{ steps.cert.outputs.pfx }}
           SIGN_PASSWORD: ${{ secrets.HELEN_SIGNING_PFX_PASSWORD }}
+          INTERNAL_CER: ${{ steps.cert.outputs.internal_cer }}
           TIMESTAMP_URL: ${{ vars.HELEN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
         run: |
           @echo off
@@ -331,6 +348,10 @@ jobs:
           rem is read as cmd syntax. ISCC reads $ as an escape inside /S, so each $ is doubled on the way in.
           "%ISCC%" /Q "/Shelensign=$q!SIGNTOOL!$q sign /fd sha256 /td sha256 /tr $q!TIMESTAMP_URL!$q /f $q!SIGN_PFX!$q /p $q!SIGN_PASSWORD:$=$$!$q $f" "/DSignToolName=helensign" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
           if errorlevel 1 exit /b 1
+          if defined INTERNAL_CER (
+            certutil.exe -addstore Root "!INTERNAL_CER!" >nul
+            if errorlevel 1 exit /b 1
+          )
           "!SIGNTOOL!" verify /pa /all "%HELEN_DIST%\Helen-Suite-Setup.exe"
           exit /b !ERRORLEVEL!
           :no_signtool
@@ -340,18 +361,32 @@ jobs:
       - name: Remove signing certificate
         if: always() && env.RELEASE_BUILD == 'true' && env.SIGNING_CONFIGURED == 'true'
         shell: bash
-        run: rm -rf "$(cygpath -u "$RUNNER_TEMP")/helen-signing"
+        env:
+          INTERNAL_CERT_THUMBPRINT: ${{ steps.cert.outputs.internal_cert_thumbprint }}
+        run: |
+          if [ -n "$INTERNAL_CERT_THUMBPRINT" ]; then
+            certutil.exe -delstore Root "$INTERNAL_CERT_THUMBPRINT" >/dev/null 2>&1 || true
+          fi
+          rm -rf "$(cygpath -u "$RUNNER_TEMP")/helen-signing"
 
       - name: Record signing state
         id: signed
         shell: bash
         env:
           INNO_AVAILABLE: ${{ steps.inno.outputs.available }}
+          INTERNAL_CERT: ${{ steps.cert.outputs.internal_cert }}
         run: |
           if [ "$RELEASE_BUILD" = "true" ] && [ "$INNO_AVAILABLE" = "true" ] && [ "$SIGNING_CONFIGURED" = "true" ]; then
             echo "signed=true" >> "$GITHUB_OUTPUT"
+            if [ "$INTERNAL_CERT" = "true" ]; then
+              echo "internal_cert=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::INTERNAL-CERT SIGNED draft: trusted only on managed PCs with the organization certificate deployed. CONSTRAINTS.md section 4 forbids publishing it publicly."
+            else
+              echo "internal_cert=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "internal_cert=false" >> "$GITHUB_OUTPUT"
             # On a v* tag push SIGNING_CONFIGURED is true only when both secrets are set, so an
             # unsigned tag build either lacks a secret or had no Inno Setup to compile with.
             reason="HELEN_SIGNING_PFX_BASE64 or HELEN_SIGNING_PFX_PASSWORD is not set"
@@ -430,6 +465,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HELEN_VERSION: ${{ needs.build.outputs.version }}
           SIGNED: ${{ needs.build.outputs.signed }}
+          INTERNAL_CERT: ${{ needs.build.outputs.internal_cert }}
           UNSIGNED_REASON: ${{ needs.build.outputs.unsigned_reason }}
         run: |
           notes="$RUNNER_TEMP/release-notes.md"
@@ -437,7 +473,11 @@ jobs:
             echo "Helen Suite $HELEN_VERSION, built by CI from tag $GITHUB_REF_NAME at commit $GITHUB_SHA."
             echo
             if [ "$SIGNED" = "true" ]; then
-              echo "Helen-Suite-Setup.exe is Authenticode-signed."
+              if [ "$INTERNAL_CERT" = "true" ]; then
+                echo "INTERNAL-CERT SIGNED (organization pilot only; do not publish publicly): Helen-Suite-Setup.exe is Authenticode-signed with an internal certificate trusted only on managed PCs."
+              else
+                echo "Helen-Suite-Setup.exe is Authenticode-signed."
+              fi
             else
               echo "UNSIGNED BUILD: ${UNSIGNED_REASON:-the signing state was not recorded}. Do not publish: CONSTRAINTS.md section 4 requires an Authenticode signature."
             fi
