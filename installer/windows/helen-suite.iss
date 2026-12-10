@@ -25,6 +25,9 @@
 ;   operating-layer\         shared skills shelf, rules engine and seat sync utility
 ;   mnemonic-vault\          MnemonicVault client, session hooks and mcp_server.py (MCP server key "mnemonic")
 ;   gut-layer\               GutLayer sidecar and mcp_server.py (MCP server key "gut")
+;   suite-payload\           the versioned Helen Suite payload (helen.suite.descriptor/1): descriptor.json,
+;                            helen-suite.cat (signed Windows catalog over the descriptor and every file)
+;                            and the files the descriptor inventories, built and signed upstream
 ; The install folders keep their component names; the First-Run Wizard wires the short MCP server
 ; keys helen, mnemonic and gut (first_run_wizard.py MCP_ENTRYPOINTS).
 ;
@@ -38,6 +41,19 @@
 ;
 ; User data lives in {app}\State (vaults and settings). Uninstall keeps it unless the user
 ; confirms deletion in the uninstaller, or passes /PURGEUSERDATA to a silent uninstall.
+;
+; Versioned layout shared with the Monday updater (StagingControl tools/monday_updater.py):
+;   versions\<major.minor.patch>\  immutable copy of suite-payload, hash- and catalog-verified
+;   .staging\                      same-volume staging, never launched
+;   State\updater\current.json     the only active pointer {"version", "catalog_sha256"}
+; After the files are copied, SeedSuiteVersion runs launcher\helen_suite_launcher.py seed. It
+; verifies suite-payload against its descriptor (and against the signed catalog when CI passes
+; /DPublisherPin=<SPKI SHA-256>), installs versions\<version> and writes current.json atomically. A
+; valid current.json that points at a newer installed version (the updater moved it on) is kept on
+; repair or reinstall. The Start Menu and desktop shortcuts start launcher\helen_suite_launcher.py launch,
+; which follows current.json on every start; with no pointer yet it starts launcher\{#LauncherExe}.
+; Setup never writes %ProgramData%\Helen\Suite\updater-enrollment.json: updater enrollment is
+; owned by an administrator or MDM, and an unenrolled user installs and launches normally.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -69,7 +85,11 @@ PrivilegesRequired=lowest
 UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0
+; Windows 10 version 1709 (build 16299) or later: the updater swaps State\updater\current.json
+; with SetFileInformationByHandle(FileRenameInfoEx) POSIX semantics, which that build added
+; (helen_suite_launcher.py MIN_UPDATER_BUILD). The launcher's platform check also reports a
+; non-NTFS install folder as unsupported for updates.
+MinVersion=10.0.16299
 OutputDir={#OutputDir}
 OutputBaseFilename=Helen-Suite-Setup
 Compression=lzma2/max
@@ -129,8 +149,22 @@ Source: "{#StageDir}\ui\*"; DestDir: "{app}\ui"; Components: core\desktop_launch
 Source: "{#StageDir}\operating-layer\*"; DestDir: "{app}\operating-layer"; Components: core\operating_layer; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\mnemonic-vault\*"; DestDir: "{app}\mnemonic-vault"; Components: core\mnemonic_vault; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\gut-layer\*"; DestDir: "{app}\gut-layer"; Components: core\gut_layer; Flags: ignoreversion recursesubdirs createallsubdirs
+; Versioned payload; SeedSuiteVersion installs it as versions\<version> after the copy.
+Source: "{#StageDir}\suite-payload\*"; DestDir: "{app}\suite-payload"; Components: core\desktop_launcher; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "first_run_wizard.py"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
 Source: "Run-First-Run-Wizard.cmd"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
+; Private-access boundary (helen.entitlements/1), 127.0.0.1-only relay guard and signature acceptance.
+; The wizard loads helen_entitlements.py from its own folder before it applies any private Org Pack.
+Source: "helen_entitlements.py"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
+Source: "loopback_relay.py"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
+Source: "helen_trust.py"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
+; Stable entry point: shortcuts and the updater's post-switch health check reach the active version
+; only through this file, which follows State\updater\current.json on every run.
+Source: "helen_suite_launcher.py"; DestDir: "{app}\launcher"; Components: core\desktop_launcher; Flags: ignoreversion
+; {app}\Helen-Suite.cmd runs launcher\helen_suite_launcher.py on the bundled runtime with the caller's
+; arguments (same contract as the W2 reference tools\Helen-Suite.cmd). The Monday updater's post-switch
+; health check enters here; helen_trust.py for signed seeding is found in {app}\wizard.
+Source: "Helen-Suite.cmd"; DestDir: "{app}"; Components: core\desktop_launcher; Flags: ignoreversion
 ; Wave 2 module manager, run later as: runtime\python\python.exe -I -B wizard\module_manager.py list
 ; It reads {app}\manifest.json and writes only {app}\modules and {app}\State\installed-modules.json.
 Source: "module_manager.py"; DestDir: "{app}\wizard"; Components: core\module_manager; Flags: ignoreversion
@@ -143,10 +177,11 @@ Source: "{#StageDir}\modules\expense-reporter\*"; DestDir: "{app}\modules\expens
 Source: "{#StageDir}\modules\task-driver\*"; DestDir: "{app}\modules\task-driver"; Components: modules\task_driver; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Helen Suite\Helen"; Filename: "{app}\launcher\{#LauncherExe}"; WorkingDir: "{app}"; Components: core\desktop_launcher
+; Both Helen shortcuts start the stable launcher (no console: pythonw.exe), never a version folder.
+Name: "{autoprograms}\Helen Suite\Helen"; Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-I -B ""{app}\launcher\helen_suite_launcher.py"" launch --install-root ""{app}"" --base-entry launcher/{#LauncherExe}"; WorkingDir: "{app}"; IconFilename: "{app}\launcher\{#LauncherExe}"; Components: core\desktop_launcher
 Name: "{autoprograms}\Helen Suite\Helen First-Run Setup"; Filename: "{app}\wizard\Run-First-Run-Wizard.cmd"; Parameters: "--pause-on-exit --install-root ""{app}"""; WorkingDir: "{app}\wizard"; Components: core\first_run_wizard
 Name: "{autoprograms}\Helen Suite\Uninstall Helen Suite"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Helen"; Filename: "{app}\launcher\{#LauncherExe}"; WorkingDir: "{app}"; Components: core\desktop_launcher; Tasks: desktopicon
+Name: "{autodesktop}\Helen"; Filename: "{app}\runtime\python\pythonw.exe"; Parameters: "-I -B ""{app}\launcher\helen_suite_launcher.py"" launch --install-root ""{app}"" --base-entry launcher/{#LauncherExe}"; WorkingDir: "{app}"; IconFilename: "{app}\launcher\{#LauncherExe}"; Components: core\desktop_launcher; Tasks: desktopicon
 
 [Run]
 ; Record each optional module this setup copied in {app}\State\installed-modules.json, with the
@@ -185,6 +220,9 @@ Type: dirifempty; Name: "{app}\ui"
 Type: dirifempty; Name: "{app}\operating-layer"
 Type: dirifempty; Name: "{app}\mnemonic-vault"
 Type: dirifempty; Name: "{app}\gut-layer"
+Type: dirifempty; Name: "{app}\suite-payload"
+Type: dirifempty; Name: "{app}\versions"
+Type: dirifempty; Name: "{app}\.staging"
 Type: dirifempty; Name: "{app}\wizard"
 Type: dirifempty; Name: "{app}\modules"
 Type: dirifempty; Name: "{app}\logs"
@@ -196,7 +234,8 @@ const
   PurgeSwitch = '/PURGEUSERDATA';
   OwnerMarker = '.helen-owned';
   SuiteOwnerMarker = '.helen-suite-owned';
-  OwnedFolderCount = 9;
+  OwnedFolderCount = 12;
+  SeedExitOk = 0;
   ModuleCount = 5;
   ReparsePointAttribute = $00000400;
   InvalidFileAttributes = -1; { INVALID_FILE_ATTRIBUTES ($FFFFFFFF) read as a signed Integer }
@@ -245,6 +284,9 @@ begin
     6: Result := 'wizard';
     7: Result := 'logs';
     8: Result := 'cache';
+    9: Result := 'suite-payload';
+    10: Result := 'versions';
+    11: Result := '.staging';
   else
     Result := '';
   end;
@@ -614,6 +656,44 @@ begin
     end;
 end;
 
+{ " --publisher-pin <hex>" when CI built a signed release (/DPublisherPin=<SPKI SHA-256>), so seeding
+  also checks the catalog signature, publisher pin and leaf certificate dates (helen_trust.py). }
+function PublisherPinArgs(): String;
+begin
+#ifdef PublisherPin
+  Result := ' --publisher-pin {#PublisherPin}';
+#else
+  Result := '';
+#endif
+end;
+
+{ After the copy: install suite-payload as versions\<version> and write State\updater\current.json
+  through the stable launcher (helen_suite_launcher.py seed), run by the bundled runtime in
+  isolated mode. A valid pointer to a newer installed version is kept. A failure leaves any
+  existing pointer as it was; the shortcuts then start launcher\<LauncherExe> until a repair. }
+procedure SeedSuiteVersion();
+var
+  App, Python, Params: String;
+  ResultCode: Integer;
+begin
+  App := ExpandConstant('{app}');
+  Python := App + '\runtime\python\python.exe';
+  Params := '-I -B "' + App + '\launcher\helen_suite_launcher.py" seed --install-root "' + App +
+    '" --payload "' + App + '\suite-payload"' + PublisherPinArgs();
+  if not Exec(Python, Params, App, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('Could not start the versioned-payload seed: ' + SysErrorMessage(ResultCode));
+    ResultCode := -1;
+  end;
+  if ResultCode <> SeedExitOk then
+  begin
+    Log('helen_suite_launcher.py seed exited with ' + IntToStr(ResultCode));
+    SuppressibleMsgBox('Helen Suite was installed, but its versioned copy could not be verified (code ' +
+      IntToStr(ResultCode) + '). Helen still starts; automatic updates stay off until a repair install ' +
+      'succeeds. Details are in the setup log.', mbError, MB_OK, IDOK);
+  end;
+end;
+
 { Marks the install folder as a Helen Suite install once PrepareToInstall has passed, so a later
   repair or upgrade passes the launcher folder check. Never written through a link or junction,
   and an existing marker is left as it is. }
@@ -659,6 +739,8 @@ begin
   end
   else if (CurStep = ssPostInstall) and (GetArrayLength(FolderForeign) = OwnedFolderCount) then
   begin
+    { Seed first, so versions and .staging exist when the ownership markers are written below. }
+    SeedSuiteVersion();
     for I := 0 to OwnedFolderCount - 1 do
     begin
       Dir := ExpandConstant('{app}\') + OwnedFolder(I);

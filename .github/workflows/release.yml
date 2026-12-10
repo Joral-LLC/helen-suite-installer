@@ -235,7 +235,7 @@ jobs:
         run: |
           python -I -B tools/validate_manifest.py build/ci/out/dist/manifest.json
           if [ "$RELEASE_BUILD" = "true" ]; then
-            python -I -B tools/validate_manifest.py --strict-release build/ci/out/dist/manifest.json
+            python -I -B tools/validate_manifest.py --strict-release build/ci/out/dist/manifest.json --public
           fi
 
       - name: Download pinned Inno Setup
@@ -457,7 +457,7 @@ jobs:
         run: |
           test -f release/dist/Helen-Suite-Setup.exe
           python -I -B installer/windows/build_release.py verify --dist release/dist
-          python -I -B tools/validate_manifest.py --strict-release release/dist/manifest.json
+          python -I -B tools/validate_manifest.py --strict-release release/dist/manifest.json --public
 
       - name: Create draft release
         shell: bash

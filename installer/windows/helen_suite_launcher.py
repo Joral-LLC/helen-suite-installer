@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""Helen Suite stable launcher and first-pointer seeding. Standard library only; starts no shell host.
+
+Layout under the install root (default ``%LOCALAPPDATA%\\Helen\\Suite``), shared with the Monday
+updater in StagingControl (``tools/monday_updater.py``)::
+
+    versions\\<major.minor.patch>\\        immutable payload: descriptor.json, helen-suite.cat, files
+    .staging\\                            same-volume staging, never launched
+    State\\updater\\current.json           the only active pointer {"version", "catalog_sha256"}
+    State\\updater\\updater.lock           per-install lock (opened with share mode 0)
+
+``descriptor.json`` is ``helen.suite.descriptor/1``: ``schema``, ``version``, ``entry_point``
+(an inventoried ``.py``, ``.pyw`` or ``.exe``), ``smoke_args``, ``health_args`` and ``inventory``
+(``path``, ``size``, ``sha256`` for every payload file except the descriptor and the catalog).
+``catalog_sha256`` is the SHA-256 of ``helen-suite.cat``, the signed Windows catalog that covers
+the descriptor and every inventory file; the updater's pin is exactly that pair.
+
+Versions are canonical numeric ``major.minor.patch``. A release tag such as ``0.1.0-alpha.1`` is
+not a valid updater pin: the updater names version folders and compares pins by the three numbers
+only, so a pre-release suffix would either collide with ``0.1.0`` or need SemVer pre-release
+ordering that the pin format deliberately leaves out. Release tooling maps a pre-release tag to
+its own numeric version before building a feed package.
+
+Commands (exit 0 ok, 2 refused, 1 operational error)::
+
+    python -I -B helen_suite_launcher.py seed --install-root DIR --payload DIR [--publisher-pin HEX ...]
+    python -I -B helen_suite_launcher.py launch --install-root DIR [--base-entry REL] [-- ARGS...]
+    python -I -B helen_suite_launcher.py health --install-root DIR    (also: --health --install-root DIR)
+    python -I -B helen_suite_launcher.py make-descriptor --payload DIR --version X.Y.Z --entry-point REL
+    python -I -B helen_suite_launcher.py check-version TEXT
+    python -I -B helen_suite_launcher.py platform --install-root DIR
+
+Installed stable entry point (layout shared with W2 ``tools/Helen-Suite.cmd``)::
+
+    %LOCALAPPDATA%\\Helen\\Suite\\Helen-Suite.cmd [ARGS...]
+      -> runtime\\python\\python.exe -I -B launcher\\helen_suite_launcher.py [ARGS...]
+
+When the first argument is not one of the commands above, the installed copy (the one in
+``launcher`` folder of the Suite root, next to ``Helen-Suite.cmd``) follows ``current.json`` and runs the
+active entry point with ARGS, returning its exit code; ``--health`` alone runs ``health``. Pass
+``--`` first to hand a word such as ``seed`` to the application. Launcher failures print one JSON
+line on stderr and exit 70.
+
+``seed`` installs ``versions\\<version>`` from a verified payload and writes the first pointer. A
+valid pointer to a newer installed version is preserved on repair or reinstall. ``launch`` and
+``health`` follow ``current.json`` on every run, so shortcuts and the updater's post-switch health
+check always reach the active version through this one stable entry point.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import importlib.util
+import json
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Sequence
+
+TOOL = "helen-suite-launcher"
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_REFUSED = 2
+EXIT_UNHEALTHY = 3
+LAUNCHER_FAILURE = 70  # Helen-Suite.cmd contract shared with W2 (runtime missing, no pointer, bad version)
+STABLE_CMD_NAME = "Helen-Suite.cmd"
+LAUNCHER_DIR = "launcher"
+SUBCOMMANDS = frozenset({"seed", "launch", "health", "make-descriptor", "check-version", "platform"})
+
+DESCRIPTOR_SCHEMA = "helen.suite.descriptor/1"
+DESCRIPTOR_NAME = "descriptor.json"
+CATALOG_NAME = "helen-suite.cat"
+VERSIONS_DIR = "versions"
+STAGING_DIR = ".staging"
+POINTER_KEYS = frozenset({"version", "catalog_sha256"})
+DESCRIPTOR_KEYS = frozenset({"schema", "version", "entry_point", "smoke_args", "health_args", "inventory"})
+INVENTORY_KEYS = frozenset({"path", "size", "sha256"})
+ENTRY_SUFFIXES = (".py", ".pyw", ".exe")
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_ARGS = 32
+MAX_ARG_CHARS = 512
+HEALTH_TIMEOUT_SECONDS = 30
+# Windows 10 version 1709 (build 16299) added FileRenameInfoEx with POSIX semantics, which the
+# updater uses to swap current.json; that also needs an NTFS volume.
+MIN_UPDATER_BUILD = 16299
+VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+WINDOWS_RESERVED = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                              *(f"lpt{i}" for i in range(1, 10))})
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+class LauncherError(Exception):
+    exit_code = EXIT_ERROR
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class Refused(LauncherError):
+    exit_code = EXIT_REFUSED
+
+
+# ---------------------------------------------------------------------------
+# Versions, strict JSON, paths
+# ---------------------------------------------------------------------------
+
+def canonical_version(text: Any) -> tuple[int, int, int]:
+    """``major.minor.patch`` with no leading zeros, no pre-release and no build suffix."""
+    if not isinstance(text, str) or not VERSION_RE.fullmatch(text):
+        hint = ""
+        if isinstance(text, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+[-+].*", text):
+            hint = (" (a pre-release or build tag cannot be an updater pin: version folders and pins use the "
+                    "three numbers only; map the tag to its own numeric version)")
+        raise Refused("version_invalid", f"version {text!r} is not canonical major.minor.patch{hint}")
+    major, minor, patch = (int(part) for part in text.split("."))
+    return major, minor, patch
+
+
+def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name}")
+
+
+def _reject_float(text: str) -> Any:
+    raise ValueError(f"fractional number {text}")
+
+
+def read_strict_json(path: Path, label: str) -> dict[str, Any]:
+    """Size is checked before the read; then strict UTF-8, no BOM, no duplicates, one object."""
+    try:
+        if path.stat().st_size > MAX_JSON_BYTES:
+            raise Refused("json_invalid", f"{label} is too large")
+        with open(path, "rb") as handle:
+            raw = handle.read(MAX_JSON_BYTES + 1)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise LauncherError("read_failed", f"cannot read {label} ({exc.strerror or exc})") from exc
+    if len(raw) > MAX_JSON_BYTES or raw.startswith(b"\xef\xbb\xbf"):
+        raise Refused("json_invalid", f"{label} is too large or starts with a byte order mark")
+    try:
+        text = raw.decode("utf-8")
+        decoder = json.JSONDecoder(object_pairs_hook=_no_duplicates, parse_constant=_reject_constant,
+                                   parse_float=_reject_float)
+        value, end = decoder.raw_decode(text)
+        if text[end:].strip():
+            raise ValueError("data after the JSON value")
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise Refused("json_invalid", f"{label} is not strict JSON ({exc})") from exc
+    if not isinstance(value, dict):
+        raise Refused("json_invalid", f"{label} must be a JSON object")
+    return value
+
+
+def _exact_keys(obj: Any, keys: frozenset[str], label: str) -> None:
+    if not isinstance(obj, dict) or set(obj) != keys:
+        raise Refused("descriptor_invalid", f"{label} must hold exactly {sorted(keys)}")
+
+
+def safe_relative(name: Any) -> PurePosixPath:
+    """A relative POSIX path with no traversal, drive, stream, reserved or trailing-dot part."""
+    if not isinstance(name, str) or not name or "\\" in name or name.startswith("/") or ":" in name \
+            or "\x00" in name:
+        raise Refused("descriptor_invalid", f"unsafe payload path {name!r}")
+    path = PurePosixPath(name)
+    for part in path.parts:
+        if part in ("", ".", "..") or part != part.rstrip(" .") or part.lower().split(".")[0] in WINDOWS_RESERVED:
+            raise Refused("descriptor_invalid", f"unsafe payload path {name!r}")
+    return path
+
+
+def is_link(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
+
+
+def check_no_links(path: Path) -> None:
+    current = Path(os.path.abspath(str(path)))
+    for part in (current, *current.parents):
+        if os.path.lexists(part) and is_link(part):
+            raise Refused("link_refused", f"a link, junction or reparse point is on the way to {path}")
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def walk_files(root: Path) -> dict[str, Path]:
+    """Every regular file under root by POSIX relative path; links and special files refuse."""
+    files: dict[str, Path] = {}
+    folded: set[str] = set()
+    for current, dirs, names in os.walk(root, followlinks=False):
+        for name in dirs:
+            if is_link(Path(current) / name):
+                raise Refused("link_refused", f"payload holds a link or junction: {name}")
+        for name in names:
+            full = Path(current) / name
+            if is_link(full) or not stat.S_ISREG(os.lstat(full).st_mode):
+                raise Refused("link_refused", f"payload holds a link or special file: {name}")
+            rel = full.relative_to(root).as_posix()
+            if rel.casefold() in folded:
+                raise Refused("descriptor_invalid", f"payload holds two files named {rel!r} ignoring case")
+            folded.add(rel.casefold())
+            files[rel] = full
+    return files
+
+
+# ---------------------------------------------------------------------------
+# Descriptor and pointer
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Descriptor:
+    version: str
+    entry_point: str
+    smoke_args: tuple[str, ...]
+    health_args: tuple[str, ...]
+    inventory: dict[str, tuple[int, str]]
+
+
+def _args(value: Any, label: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or len(value) > MAX_ARGS or not all(
+            isinstance(a, str) and len(a) <= MAX_ARG_CHARS and "\x00" not in a for a in value):
+        raise Refused("descriptor_invalid", f"descriptor {label} must be a short list of strings")
+    return tuple(value)
+
+
+def parse_descriptor(obj: dict[str, Any]) -> Descriptor:
+    _exact_keys(obj, DESCRIPTOR_KEYS, "descriptor")
+    if obj["schema"] != DESCRIPTOR_SCHEMA:
+        raise Refused("descriptor_invalid", f"descriptor schema must be {DESCRIPTOR_SCHEMA!r}")
+    canonical_version(obj["version"])
+    inventory: dict[str, tuple[int, str]] = {}
+    folded: set[str] = set()
+    items = obj["inventory"]
+    if not isinstance(items, list) or not items:
+        raise Refused("descriptor_invalid", "descriptor inventory must be a non-empty list")
+    for item in items:
+        _exact_keys(item, INVENTORY_KEYS, "inventory item")
+        rel = safe_relative(item["path"]).as_posix()
+        if rel in (DESCRIPTOR_NAME, CATALOG_NAME) or rel.casefold() in folded:
+            raise Refused("descriptor_invalid", f"inventory path {rel!r} is reserved or listed twice")
+        size, digest = item["size"], item["sha256"]
+        if type(size) is not int or size < 0 or not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+            raise Refused("descriptor_invalid", f"inventory item {rel!r} has a bad size or sha256")
+        folded.add(rel.casefold())
+        inventory[rel] = (size, digest)
+    entry = obj["entry_point"]
+    if not isinstance(entry, str) or entry not in inventory or not entry.lower().endswith(ENTRY_SUFFIXES):
+        raise Refused("descriptor_invalid", "entry_point must be an inventoried .py, .pyw or .exe")
+    return Descriptor(obj["version"], entry, _args(obj["smoke_args"], "smoke_args"),
+                      _args(obj["health_args"], "health_args"), inventory)
+
+
+@dataclass(frozen=True)
+class Pointer:
+    version: str
+    catalog_sha256: str
+
+    def as_json(self) -> dict[str, str]:
+        return {"version": self.version, "catalog_sha256": self.catalog_sha256}
+
+
+def parse_pointer(obj: dict[str, Any]) -> Pointer:
+    if set(obj) != POINTER_KEYS:
+        raise Refused("pointer_invalid", "current.json must hold exactly version and catalog_sha256")
+    canonical_version(obj["version"])
+    if not isinstance(obj["catalog_sha256"], str) or not SHA256_RE.fullmatch(obj["catalog_sha256"]):
+        raise Refused("pointer_invalid", "current.json catalog_sha256 must be lowercase 64-hex")
+    return Pointer(obj["version"], obj["catalog_sha256"])
+
+
+@dataclass(frozen=True)
+class Layout:
+    root: Path
+
+    @property
+    def versions(self) -> Path:
+        return self.root / VERSIONS_DIR
+
+    @property
+    def staging(self) -> Path:
+        return self.root / STAGING_DIR
+
+    @property
+    def updater(self) -> Path:
+        return self.root / "State" / "updater"
+
+    @property
+    def current(self) -> Path:
+        return self.updater / "current.json"
+
+    @property
+    def lock(self) -> Path:
+        return self.updater / "updater.lock"
+
+
+def read_pointer(layout: Layout) -> Pointer | None:
+    if is_link(layout.current):
+        raise Refused("link_refused", "current.json is a link or reparse point")
+    try:
+        return parse_pointer(read_strict_json(layout.current, "current.json"))
+    except FileNotFoundError:
+        return None
+
+
+def verify_payload(payload: Path, *, expected_version: str | None = None,
+                   expected_catalog_sha256: str | None = None) -> tuple[Descriptor, str]:
+    """Exact inventory (no extra, no missing file), sizes and SHA-256; returns (descriptor, catalog SHA-256)."""
+    check_no_links(payload)
+    if not payload.is_dir():
+        raise Refused("payload_missing", f"payload folder not found: {payload}")
+    files = walk_files(payload)
+    if DESCRIPTOR_NAME not in files or CATALOG_NAME not in files:
+        raise Refused("descriptor_invalid", f"payload must hold {DESCRIPTOR_NAME} and {CATALOG_NAME}")
+    descriptor = parse_descriptor(read_strict_json(files[DESCRIPTOR_NAME], DESCRIPTOR_NAME))
+    if expected_version is not None and descriptor.version != expected_version:
+        raise Refused("version_mismatch", f"payload is {descriptor.version}, expected {expected_version}")
+    expected = set(descriptor.inventory) | {DESCRIPTOR_NAME, CATALOG_NAME}
+    if set(files) != expected:
+        extra, missing = sorted(set(files) - expected), sorted(expected - set(files))
+        raise Refused("inventory_mismatch", f"payload files differ from the inventory (extra={extra[:5]}, "
+                                            f"missing={missing[:5]})")
+    for rel, (size, digest) in descriptor.inventory.items():
+        path = files[rel]
+        if path.stat().st_size != size or not hmac.compare_digest(sha256_file(path), digest):
+            raise Refused("inventory_mismatch", f"{rel} does not match its size or SHA-256")
+    catalog_sha = sha256_file(files[CATALOG_NAME])
+    if expected_catalog_sha256 is not None and not hmac.compare_digest(catalog_sha, expected_catalog_sha256):
+        raise Refused("catalog_mismatch", "helen-suite.cat does not match the pinned catalog SHA-256")
+    return descriptor, catalog_sha
+
+
+def _trust_path() -> Path | None:
+    """helen_trust.py next to this file (source tree, portable bundle), else in the installed
+    layout: Suite\\wizard\\helen_trust.py (setup) or Suite\\helen_trust.py (portable)."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "helen_trust.py", here.parent / "wizard" / "helen_trust.py",
+                      here.parent / "helen_trust.py"):
+        if candidate.is_file() and not is_link(candidate):
+            return candidate
+    return None
+
+
+def _load_trust() -> Any:
+    path = _trust_path()
+    if path is None:
+        raise Refused("trust_unavailable", "helen_trust.py is missing next to the launcher")
+    loaded = sys.modules.get("helen_trust")
+    if loaded is not None and os.path.normcase(str(getattr(loaded, "__file__", ""))) == os.path.normcase(str(path)):
+        return loaded
+    spec = importlib.util.spec_from_file_location("helen_trust", path)
+    if spec is None or spec.loader is None:
+        raise Refused("trust_unavailable", "helen_trust.py cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["helen_trust"] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop("helen_trust", None)
+        raise
+    return module
+
+
+def verify_signed_payload(payload: Path, publisher_pins: Sequence[str], *, trust: Any = None,
+                          now: int | None = None) -> tuple[Descriptor, str]:
+    """Catalog membership and signer first (descriptor.json authenticated before it is parsed),
+    then the exact inventory."""
+    trust = trust or _load_trust()
+    verdict = trust.verify_catalog_bundle(payload / CATALOG_NAME, payload, publisher_pins, now=now,
+                                          descriptor=DESCRIPTOR_NAME)
+    if not verdict.accepted:
+        raise Refused(f"signature_{verdict.code}", f"payload signature refused: {verdict.message}")
+    return verify_payload(payload)
+
+
+# ---------------------------------------------------------------------------
+# Lock, atomic pointer write, platform floor
+# ---------------------------------------------------------------------------
+
+class InstallLock:
+    """The updater's per-install lock: State\\updater\\updater.lock opened with share mode 0."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._handle: Any = None
+
+    def __enter__(self) -> "InstallLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        check_no_links(self.path)
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                             wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            # GENERIC_READ|GENERIC_WRITE, share mode 0, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL
+            handle = kernel32.CreateFileW(str(self.path), 0xC0000000, 0, None, 4, 0x80, None)
+            if not handle or handle == ctypes.c_void_p(-1).value:
+                raise LauncherError("locked", "another Helen update or install is running (updater.lock is held)")
+            self._handle = (kernel32, handle)
+        else:
+            self._handle = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._handle is None:
+            return
+        if os.name == "nt":
+            kernel32, handle = self._handle
+            kernel32.CloseHandle.argtypes = [ctypes_handle_type()]
+            kernel32.CloseHandle(handle)
+        else:
+            os.close(self._handle)
+        self._handle = None
+
+
+def ctypes_handle_type() -> Any:
+    from ctypes import wintypes
+    return wintypes.HANDLE
+
+
+def write_pointer_atomic(layout: Layout, pointer: Pointer) -> None:
+    """Write a sibling temp file, flush it to disk, then replace current.json in one rename."""
+    layout.updater.mkdir(parents=True, exist_ok=True)
+    check_no_links(layout.updater)
+    temp = layout.updater / f".current.{secrets.token_hex(6)}.tmp"
+    data = (json.dumps(pointer.as_json(), separators=(",", ":")) + "\n").encode("ascii")
+    try:
+        with open(temp, "xb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, layout.current)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def updater_platform(root: Path) -> dict[str, Any]:
+    """Whether this host supports the updater's POSIX-semantics pointer swap (Windows 10 1709+, NTFS)."""
+    if os.name != "nt":
+        return {"supported": False, "reason": "not_windows"}
+    build = sys.getwindowsversion().build
+    if build < MIN_UPDATER_BUILD:
+        return {"supported": False, "reason": f"windows_build_{build}_below_{MIN_UPDATER_BUILD}"}
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetVolumePathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetVolumePathNameW.restype = wintypes.BOOL
+    kernel32.GetVolumeInformationW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+                                               ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                                               ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD]
+    kernel32.GetVolumeInformationW.restype = wintypes.BOOL
+    existing = Path(os.path.abspath(str(root)))
+    while not existing.exists() and existing.parent != existing:
+        existing = existing.parent
+    volume = ctypes.create_unicode_buffer(261)
+    fs_name = ctypes.create_unicode_buffer(32)
+    if not kernel32.GetVolumePathNameW(str(existing), volume, 261) or not kernel32.GetVolumeInformationW(
+            volume.value, None, 0, None, None, None, fs_name, 32):
+        return {"supported": False, "reason": "volume_unreadable"}
+    if fs_name.value.upper() != "NTFS":
+        return {"supported": False, "reason": f"filesystem_{fs_name.value or 'unknown'}_not_ntfs"}
+    return {"supported": True, "reason": "ok", "build": build}
+
+
+# ---------------------------------------------------------------------------
+# Seeding
+# ---------------------------------------------------------------------------
+
+def _same_tree(installed: Path, descriptor: Descriptor, catalog_sha: str) -> bool:
+    try:
+        have, have_cat = verify_payload(installed, expected_version=descriptor.version)
+    except LauncherError:
+        return False
+    return have.inventory == descriptor.inventory and hmac.compare_digest(have_cat, catalog_sha)
+
+
+def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (), trust: Any = None,
+         now: int | None = None, consume_payload: bool = False) -> dict[str, Any]:
+    """Install versions\\<version> from a verified payload and seed current.json (never downgrading
+    a valid newer pointer)."""
+    layout = Layout(Path(os.path.abspath(str(install_root))))
+    payload = Path(os.path.abspath(str(payload)))
+    check_no_links(layout.root)
+    if not payload.exists():
+        return {"status": "no_payload", "payload": str(payload), "platform": updater_platform(layout.root)}
+    if publisher_pins:
+        descriptor, catalog_sha = verify_signed_payload(payload, publisher_pins, trust=trust, now=now)
+    else:
+        descriptor, catalog_sha = verify_payload(payload)
+    candidate = Pointer(descriptor.version, catalog_sha)
+    target = layout.versions / descriptor.version
+    with InstallLock(layout.lock):
+        check_no_links(layout.versions)
+        if os.path.lexists(target):
+            if not _same_tree(target, descriptor, catalog_sha):
+                raise Refused("version_conflict", f"versions\\{descriptor.version} already exists with different "
+                                                  "bytes; an installed version is never overwritten")
+            installed = "reused"
+        else:
+            layout.versions.mkdir(parents=True, exist_ok=True)
+            layout.staging.mkdir(parents=True, exist_ok=True)
+            staged = layout.staging / f"seed-{secrets.token_hex(6)}"
+            try:
+                shutil.copytree(payload, staged, symlinks=True)
+                verify_payload(staged, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
+                os.rename(staged, target)  # same volume; fails rather than replace an existing folder
+            finally:
+                if staged.exists():
+                    shutil.rmtree(staged, ignore_errors=True)
+            installed = "installed"
+        verify_payload(target, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
+        status = "seeded"
+        try:
+            existing = read_pointer(layout)
+        except Refused:
+            existing = None  # a damaged pointer is repaired with the installed version
+        if existing is not None:
+            existing_dir = layout.versions / existing.version
+            existing_valid = existing_dir.is_dir() and _pointer_target_ok(existing_dir, existing)
+            if existing == candidate:
+                status = "unchanged"
+            elif existing_valid and canonical_version(existing.version) > canonical_version(candidate.version):
+                status = "preserved_newer"
+        if status == "seeded":
+            write_pointer_atomic(layout, candidate)
+    if consume_payload:
+        shutil.rmtree(payload, ignore_errors=True)
+    active = read_pointer(layout)
+    return {"status": status, "installed": installed, "version": descriptor.version, "catalogSha256": catalog_sha,
+            "active": active.as_json() if active else None, "platform": updater_platform(layout.root)}
+
+
+def _pointer_target_ok(version_dir: Path, pointer: Pointer) -> bool:
+    try:
+        verify_payload(version_dir, expected_version=pointer.version, expected_catalog_sha256=pointer.catalog_sha256)
+    except LauncherError:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Stable entry point
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Active:
+    pointer: Pointer
+    version_dir: Path
+    descriptor: Descriptor
+    entry: Path
+
+
+def resolve_active(install_root: Path) -> Active | None:
+    """Follow current.json to the active version and verify it; None only when no pointer exists."""
+    layout = Layout(Path(os.path.abspath(str(install_root))))
+    check_no_links(layout.root)
+    pointer = read_pointer(layout)
+    if pointer is None:
+        return None
+    version_dir = layout.versions / pointer.version
+    if not version_dir.is_dir():
+        raise Refused("version_missing", f"current.json names {pointer.version}, which is not installed")
+    descriptor, _ = verify_payload(version_dir, expected_version=pointer.version,
+                                   expected_catalog_sha256=pointer.catalog_sha256)
+    entry = version_dir.joinpath(*PurePosixPath(descriptor.entry_point).parts)
+    return Active(pointer, version_dir, descriptor, entry)
+
+
+def entry_command(install_root: Path, entry: Path, args: Sequence[str], python: Path | None = None) -> list[str]:
+    suffix = entry.suffix.lower()
+    if suffix == ".exe":
+        return [str(entry), *args]
+    runtime = Path(os.path.abspath(str(install_root))) / "runtime" / "python"
+    interpreter = python or runtime / ("pythonw.exe" if suffix == ".pyw" else "python.exe")
+    if suffix == ".pyw" and python is None and not interpreter.is_file():
+        interpreter = runtime / "python.exe"
+    if not Path(interpreter).is_file():
+        # No bare "python" from PATH: only the bundled runtime runs Helen code.
+        raise LauncherError("runtime_missing", f"the bundled Python runtime is missing: {interpreter}")
+    return [str(interpreter), "-I", "-B", str(entry), *args]
+
+
+def launch(install_root: Path, args: Sequence[str] = (), *, base_entry: str | None = None,
+           python: Path | None = None) -> int:
+    root = Path(os.path.abspath(str(install_root)))
+    active = resolve_active(root)
+    if active is None:
+        if base_entry is None:
+            raise LauncherError("not_installed", "no State\\updater\\current.json and no --base-entry")
+        entry = root.joinpath(*safe_relative(base_entry).parts)
+        check_no_links(entry)
+        if not entry.is_file() or not entry.name.lower().endswith(ENTRY_SUFFIXES):
+            raise LauncherError("not_installed", f"base entry {base_entry!r} is not installed")
+        cwd = entry.parent
+    else:
+        entry, cwd = active.entry, active.version_dir
+    return subprocess.call(entry_command(root, entry, args, python), cwd=str(cwd))
+
+
+def health(install_root: Path, *, python: Path | None = None, timeout: float = HEALTH_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Run the active version's health check through current.json; the reported version must match."""
+    root = Path(os.path.abspath(str(install_root)))
+    active = resolve_active(root)
+    if active is None:
+        raise LauncherError("not_installed", "no State\\updater\\current.json; nothing to check")
+    try:
+        proc = subprocess.run(entry_command(root, active.entry, active.descriptor.health_args, python),
+                              cwd=str(active.version_dir), capture_output=True, timeout=min(timeout, 30),
+                              check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return {"healthy": False, "reason": "timeout", "version": active.pointer.version}
+    lines = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    try:
+        reported = json.loads(lines[-1]).get("version") if lines else None
+    except (ValueError, AttributeError):
+        reported = None
+    healthy = proc.returncode == 0 and reported == active.pointer.version
+    reason = "ok" if healthy else (f"exit_{proc.returncode}" if proc.returncode else f"reported_{reported!r}")
+    return {"healthy": healthy, "reason": reason, "version": active.pointer.version,
+            "catalog_sha256": active.pointer.catalog_sha256, "via": "stable-launcher"}
+
+
+# ---------------------------------------------------------------------------
+# Release helper
+# ---------------------------------------------------------------------------
+
+def make_descriptor(payload: Path, version: str, entry_point: str, smoke_args: Sequence[str] = (),
+                    health_args: Sequence[str] = ()) -> dict[str, Any]:
+    """Write descriptor.json for a payload folder (run before the catalog is built and signed)."""
+    canonical_version(version)
+    payload = Path(os.path.abspath(str(payload)))
+    check_no_links(payload)
+    files = walk_files(payload)
+    inventory = [{"path": rel, "size": path.stat().st_size, "sha256": sha256_file(path)}
+                 for rel, path in sorted(files.items()) if rel not in (DESCRIPTOR_NAME, CATALOG_NAME)]
+    doc = {"schema": DESCRIPTOR_SCHEMA, "version": version, "entry_point": entry_point,
+           "smoke_args": list(smoke_args), "health_args": list(health_args), "inventory": inventory}
+    parse_descriptor(doc)
+    (payload / DESCRIPTOR_NAME).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        self.print_usage(sys.stderr)
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(EXIT_ERROR)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog=TOOL, description="Helen Suite stable launcher (exit 0 ok, 2 refused, 1 error).")
+    sub = parser.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("seed", help="Install versions\\<version> from a payload and seed current.json.")
+    s.add_argument("--install-root", required=True)
+    s.add_argument("--payload", required=True)
+    s.add_argument("--publisher-pin", action="append", default=[], metavar="HEX")
+    s.add_argument("--consume-payload", action="store_true", help="Delete the payload folder after seeding.")
+    lch = sub.add_parser("launch", help="Start the active version through current.json.")
+    lch.add_argument("--install-root", required=True)
+    lch.add_argument("--base-entry", help="Install-root-relative entry used only when no current.json exists.")
+    lch.add_argument("args", nargs=argparse.REMAINDER)
+    h = sub.add_parser("health", help="Health-check the active version through current.json.")
+    h.add_argument("--install-root", required=True)
+    m = sub.add_parser("make-descriptor", help="Write descriptor.json for a payload folder.")
+    m.add_argument("--payload", required=True)
+    m.add_argument("--version", required=True)
+    m.add_argument("--entry-point", required=True)
+    m.add_argument("--smoke-arg", action="append", default=[])
+    m.add_argument("--health-arg", action="append", default=[])
+    c = sub.add_parser("check-version", help="Is this a valid updater version?")
+    c.add_argument("text")
+    p = sub.add_parser("platform", help="Does this host support automatic updates?")
+    p.add_argument("--install-root", required=True)
+    return parser
+
+
+def installed_root(script: Path | None = None) -> Path | None:
+    """The Suite root when this file is the installed stable launcher
+    (``launcher/helen_suite_launcher.py`` under the Suite root, next to its ``Helen-Suite.cmd``),
+    else None."""
+    here = Path(os.path.abspath(str(script or __file__))).parent
+    if here.name.lower() != LAUNCHER_DIR or not (here.parent / STABLE_CMD_NAME).is_file():
+        return None
+    return here.parent
+
+
+def _launcher_failure(code: str, message: str) -> int:
+    sys.stderr.write(json.dumps({"launcher": "helen-suite", "error": code, "message": message}) + "\n")
+    return LAUNCHER_FAILURE
+
+
+def stable_entry(argv: Sequence[str], *, root: Path | None = None, python: Path | None = None) -> int:
+    """``Helen-Suite.cmd [ARGS...]``: follow current.json now and run the active entry point with
+    ARGS, returning its exit code. ``--health`` alone runs the pointer-following health check.
+    Launcher failures print one JSON line on stderr and exit 70, as in the W2 reference launcher."""
+    root = root or installed_root()
+    if root is None:
+        return _launcher_failure("not_installed", f"{STABLE_CMD_NAME} is not next to the {LAUNCHER_DIR} folder")
+    args = list(argv)
+    try:
+        if args == ["--health"]:
+            report = health(root, python=python)
+            print(json.dumps(report))
+            return EXIT_OK if report["healthy"] else EXIT_UNHEALTHY
+        if args[:1] == ["--"]:
+            args = args[1:]  # "Helen-Suite.cmd -- seed" passes "seed" through to the application
+        active = resolve_active(root)
+        if active is None:
+            return _launcher_failure("not_installed", "State\\updater\\current.json does not exist")
+        command = entry_command(root, active.entry, args, python)
+    except LauncherError as exc:
+        return _launcher_failure(exc.code, str(exc))
+    except (OSError, ValueError) as exc:
+        return _launcher_failure("io_error", str(exc))
+    return subprocess.run(command, check=False).returncode
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--health"] and "--install-root" in argv:
+        argv[0] = "health"  # explicit form: --health --install-root DIR
+    elif not argv or argv[0] not in SUBCOMMANDS:
+        return stable_entry(argv)  # Helen-Suite.cmd and shortcuts: pass-through to the active version
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "seed":
+            print(json.dumps(seed(Path(args.install_root), Path(args.payload), publisher_pins=args.publisher_pin,
+                                  consume_payload=args.consume_payload), indent=2))
+        elif args.command == "launch":
+            extra = list(args.args)
+            if extra[:1] == ["--"]:
+                extra = extra[1:]
+            return launch(Path(args.install_root), extra, base_entry=args.base_entry)
+        elif args.command == "health":
+            report = health(Path(args.install_root))
+            print(json.dumps(report))
+            return EXIT_OK if report["healthy"] else EXIT_UNHEALTHY
+        elif args.command == "make-descriptor":
+            make_descriptor(Path(args.payload), args.version, args.entry_point, args.smoke_arg, args.health_arg)
+        elif args.command == "check-version":
+            canonical_version(args.text)
+            print(f"{args.text} is a valid updater version")
+        else:
+            report = updater_platform(Path(args.install_root))
+            print(json.dumps(report))
+            return EXIT_OK if report["supported"] else EXIT_REFUSED
+    except LauncherError as exc:
+        print(json.dumps({"error": exc.code, "message": str(exc)}), file=sys.stderr)
+        return exc.exit_code
+    except OSError as exc:
+        print(json.dumps({"error": "io_error", "message": str(exc)}), file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

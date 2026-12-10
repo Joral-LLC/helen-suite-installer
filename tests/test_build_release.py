@@ -256,7 +256,8 @@ class TempCase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class LayoutParityTests(TempCase):
-    CORE_FOLDERS = ["runtime/python", "launcher", "ui", "operating-layer", "mnemonic-vault", "gut-layer"]
+    CORE_FOLDERS = ["runtime/python", "launcher", "ui", "operating-layer", "mnemonic-vault", "gut-layer",
+                    "suite-payload"]
 
     def iss_text(self) -> str:
         return ISS.read_text(encoding="utf-8-sig")
@@ -283,6 +284,12 @@ class LayoutParityTests(TempCase):
     def test_required_files_cover_runtime_launcher_and_mcp_entrypoints(self):
         required = set(LAYOUT.required_files)
         self.assertIn("runtime/python/python.exe", required)
+        # The shortcuts start the stable launcher with the windowless runtime, and setup seeds the
+        # versioned payload from its descriptor and signed catalog.
+        self.assertIn("runtime/python/pythonw.exe", required)
+        self.assertIn("runtime\python\pythonw.exe", self.iss_text())
+        self.assertIn("suite-payload/descriptor.json", required)
+        self.assertIn("suite-payload/helen-suite.cat", required)
         self.assertIn("runtime\\python\\python.exe", WIZARD_CMD.read_text(encoding="utf-8"))
         launcher = re.search(r'#define LauncherExe "([^"]+)"', self.iss_text()).group(1)
         self.assertEqual(LAYOUT.launcher_exe, launcher)
@@ -294,6 +301,8 @@ class LayoutParityTests(TempCase):
 
     def test_packaged_local_files_exist(self):
         self.assertEqual(list(LAYOUT.local_files), ["first_run_wizard.py", "Run-First-Run-Wizard.cmd",
+                                                    "helen_entitlements.py", "loopback_relay.py", "helen_trust.py",
+                                                    "helen_suite_launcher.py", "Helen-Suite.cmd",
                                                     "module_manager.py"])
         for name in LAYOUT.local_files:
             self.assertTrue((support.WINDOWS_DIR / name).is_file(), name)

@@ -179,15 +179,20 @@ _PE_SCN_CNT_CODE = 0x00000020
 _PE_SCN_MEM_EXECUTE = 0x20000000
 
 # Files the installed suite needs inside the payload beyond "the folder is not empty": the embedded
-# runtime (Run-First-Run-Wizard.cmd), the launcher (helen-suite.iss LauncherExe) and the three MCP
-# entry points (first_run_wizard.py MCP_ENTRYPOINTS). tests/test_build_release.py checks this table
-# against all three sources.
+# runtime (Run-First-Run-Wizard.cmd) and its windowless twin (the helen-suite.iss shortcuts start
+# helen_suite_launcher.py with pythonw.exe), the launcher (helen-suite.iss LauncherExe), the three
+# MCP entry points (first_run_wizard.py MCP_ENTRYPOINTS), and the versioned payload's descriptor
+# and signed catalog (helen.suite.descriptor/1, seeded into versions\<version> by setup).
+# tests/test_build_release.py checks this table against all of those sources.
 REQUIRED_STAGE_FILES = (
     "runtime/python/python.exe",
+    "runtime/python/pythonw.exe",
     "launcher/{launcher_exe}",
     "launcher/mcp_server.py",
     "mnemonic-vault/mcp_server.py",
     "gut-layer/mcp_server.py",
+    "suite-payload/descriptor.json",
+    "suite-payload/helen-suite.cat",
 )
 
 # Left out silently: build and editor litter that must never ship.

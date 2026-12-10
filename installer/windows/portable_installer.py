@@ -10,12 +10,33 @@ registration, and clean uninstall preserving ``State`` by default).
 
 Commands:
     python -I -B portable_installer.py install --source <bundle-dir> [--install-root <dir>]
+                                               [--catalog <payload.cat> --publisher-pin <hex>]
     python -I -B portable_installer.py uninstall --install-root <dir> [--purge-user-data]
     python -I -B portable_installer.py pack --stage <dir> --out <bundle.zip>
+
+The public portable bundle never carries an organization's private Org Pack: a folder or file
+named ``org-pack`` (or ``org-pack.*``) or an ``entitlements.json`` anywhere in the bundle refuses
+install and pack. A private pack reaches a workstation only through the First-Run Wizard, which
+applies it after the private-access check (``helen_entitlements.py``) allows this Windows user.
+
+Versioned layout (the same one helen-suite.iss seeds, shared with the Monday updater): the bundle
+carries ``suite-payload`` (``descriptor.json`` in ``helen.suite.descriptor/1``, the signed catalog
+``helen-suite.cat`` and the inventoried files). Install verifies it before anything is copied, then
+``helen_suite_launcher.py`` installs it as ``versions\\<version>`` and atomically writes
+``State\\updater\\current.json``; a valid pointer to a newer installed version is kept. With
+``--catalog`` the payload's own catalog must also be signed by a pinned publisher. The stable
+launcher is installed as ``launcher\\helen_suite_launcher.py`` next to ``Helen-Suite.cmd`` (the
+entry point the Monday updater's health check uses), and the shortcuts start
+``launcher\\helen_suite_launcher.py launch``, which follows ``current.json`` on every start. Install
+refuses Windows builds older than 16299 (version 1709, the same floor as setup's MinVersion) and
+reports whether this install folder supports automatic updates (NTFS). The portable installer
+never writes the machine-wide updater enrollment (``%ProgramData%\\Helen\\Suite``), which an
+administrator or MDM owns.
 """
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import ctypes
 import datetime
 import hashlib
@@ -57,10 +78,16 @@ REQUIRED_SOURCE_FILES = (
     "runtime/python/python.exe",
     "first_run_wizard.py",
     "module_manager.py",
+    "helen_suite_launcher.py",
+    "Helen-Suite.cmd",
 )
+SUITE_PAYLOAD = "suite-payload"
+SUITE_PAYLOAD_FILES = ("descriptor.json", "helen-suite.cat")
+# Windows 10 version 1709 (build 16299): helen-suite.iss MinVersion and the updater's
+# FileRenameInfoEx floor (helen_suite_launcher.py MIN_UPDATER_BUILD).
+MIN_WINDOWS_BUILD = 16299
 OPTIONAL_SOURCE_FOLDERS = (
     "modules",
-    "org-pack",
 )
 ROOT_SCRIPTS = (
     "first_run_wizard.py",
@@ -69,7 +96,22 @@ ROOT_SCRIPTS = (
     "portable_installer.py",
     "Uninstall-Helen-Suite.cmd",
     "manifest.json",
+    "helen_entitlements.py",
+    "loopback_relay.py",
+    "helen_trust.py",
+    "helen_suite_launcher.py",
+    "Helen-Suite.cmd",
 )
+# Where a root script lands when it is not copied to the install root itself. The stable launcher
+# sits at launcher/helen_suite_launcher.py next to Helen-Suite.cmd, the same layout as helen-suite.iss
+# and the W2 reference (StagingControl tools/Helen-Suite.cmd); its seeding finds helen_trust.py
+# in the install root.
+INSTALLED_AT = {
+    "helen_suite_launcher.py": "launcher/helen_suite_launcher.py",
+}
+# Private organization material that a public bundle must never carry (compared case-folded).
+PRIVATE_PACK_NAMES = frozenset({"org-pack", "entitlements.json"})
+PRIVATE_PACK_PREFIX = "org-pack."
 TRANSIENT_DIRS = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache"})
 TRANSIENT_SUFFIXES = (".pyc", ".pyo", ".tmp", ".helen-tmp")
 
@@ -184,6 +226,23 @@ def default_install_root() -> Path:
     return Path.home() / ".local" / "share" / "helen" / "suite"
 
 
+def _is_private_pack_name(name: str) -> bool:
+    folded = name.casefold()
+    return folded in PRIVATE_PACK_NAMES or folded.startswith(PRIVATE_PACK_PREFIX)
+
+
+def check_public_bundle(source_dir: Path) -> None:
+    """Refuse a bundle that holds a private Org Pack folder, pack file or entitlements.json."""
+    for root, dirs, files in os.walk(source_dir, followlinks=False):
+        for name in (*dirs, *files):
+            if _is_private_pack_name(name):
+                rel = (Path(root) / name).relative_to(source_dir).as_posix()
+                raise RefusedError(
+                    f"Refusing public bundle that carries private Org Pack material: {rel}. Deliver an Org Pack "
+                    "only through the First-Run Wizard (--org-pack and --org-pack-sha256)."
+                )
+
+
 def validate_source_bundle(source_dir: Path) -> None:
     if not source_dir.is_dir():
         raise RefusedError(f"Source bundle folder not found: {source_dir}")
@@ -197,6 +256,76 @@ def validate_source_bundle(source_dir: Path) -> None:
         p = source_dir / Path(rel)
         if not p.is_file():
             raise RefusedError(f"Source bundle missing required file: {rel}")
+    for name in SUITE_PAYLOAD_FILES:
+        if not (source_dir / SUITE_PAYLOAD / name).is_file():
+            raise RefusedError(f"Source bundle missing required file: {SUITE_PAYLOAD}/{name}")
+    check_public_bundle(source_dir)
+
+
+def check_windows_floor(build: int | None = None) -> None:
+    """Refuse Windows builds below 16299, matching helen-suite.iss MinVersion=10.0.16299."""
+    if build is None:
+        if os.name != "nt":
+            return
+        build = sys.getwindowsversion().build
+    if build < MIN_WINDOWS_BUILD:
+        raise RefusedError(f"Helen Suite needs Windows 10 version 1709 (build {MIN_WINDOWS_BUILD}) or later; "
+                           f"this is build {build}")
+
+
+def _launcher_module() -> Any:
+    return _load_sibling("helen_suite_launcher")
+
+
+def verify_suite_payload(source_dir: Path, publisher_pins: Sequence[str] = ()) -> Any:
+    """Check suite-payload against its descriptor (and its signed catalog when pins are given)
+    before anything is copied. Returns the parsed descriptor."""
+    launcher = _launcher_module()
+    payload = source_dir / SUITE_PAYLOAD
+    try:
+        if publisher_pins:
+            descriptor, _ = launcher.verify_signed_payload(payload, publisher_pins)
+        else:
+            descriptor, _ = launcher.verify_payload(payload)
+    except launcher.LauncherError as exc:
+        raise RefusedError(f"{SUITE_PAYLOAD} refused ({exc.code}): {exc}") from exc
+    return descriptor
+
+
+def seed_versions(source_dir: Path, install_root: Path, publisher_pins: Sequence[str] = ()) -> dict[str, Any]:
+    """Install suite-payload as versions\\<version> and seed State\\updater\\current.json."""
+    launcher = _launcher_module()
+    try:
+        return launcher.seed(install_root, source_dir / SUITE_PAYLOAD, publisher_pins=publisher_pins)
+    except launcher.LauncherError as exc:
+        raise RefusedError(f"Could not seed versions from {SUITE_PAYLOAD} ({exc.code}): {exc}") from exc
+
+
+def _load_sibling(module_name: str) -> Any:
+    path = Path(__file__).resolve().with_name(f"{module_name}.py")
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    if not path.is_file() or spec is None or spec.loader is None:
+        raise RefusedError(f"{path.name} is missing next to portable_installer.py; refusing")
+    loaded = sys.modules.get(module_name)
+    if loaded is not None and os.path.normcase(str(getattr(loaded, "__file__", ""))) == os.path.normcase(str(path)):
+        return loaded
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module  # dataclasses resolve their module while loading
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+def verify_bundle_signature(source_dir: Path, catalog: Path, publisher_pins: Sequence[str]) -> dict[str, Any]:
+    """Accept the bundle only when its signed catalog covers every file (helen_trust.py)."""
+    trust = _load_sibling("helen_trust")
+    verdict = trust.verify_catalog_bundle(catalog, source_dir, publisher_pins)
+    if not verdict.accepted:
+        raise RefusedError(f"Bundle signature refused ({verdict.code}): {verdict.message}")
+    return verdict.as_report()
 
 
 def _retry_fs(fn, *args, **kwargs):
@@ -418,11 +547,21 @@ def install_portable(
     register_uninstall: bool = True,
     run_wizard: bool = True,
     wizard_args: Sequence[str] = (),
+    catalog: Path | None = None,
+    publisher_pins: Sequence[str] = (),
 ) -> dict[str, Any]:
     source_dir = Path(os.path.abspath(str(source_dir)))
     install_root = Path(os.path.abspath(str(install_root)))
 
+    check_windows_floor()
     validate_source_bundle(source_dir)
+    signature: dict[str, Any] | None = None
+    if catalog is not None:
+        signature = verify_bundle_signature(source_dir, catalog, publisher_pins)
+    elif publisher_pins:
+        raise PortableError("--publisher-pin needs --catalog")
+    payload_pins = tuple(publisher_pins) if catalog is not None else ()
+    verify_suite_payload(source_dir, payload_pins)
     check_elevation_allowed(install_root)
     check_launcher_collision_guard(install_root)
 
@@ -437,6 +576,11 @@ def install_portable(
     owned_files: list[str] = []
     copied_files = 0
 
+    seeded = seed_versions(source_dir, install_root, payload_pins)
+    for folder in ("versions", ".staging"):
+        if (install_root / folder).is_dir():
+            owned_folders.append(folder)
+
     for folder in (*REQUIRED_SOURCE_FOLDERS, *OPTIONAL_SOURCE_FOLDERS):
         src_folder = source_dir / folder
         if src_folder.is_dir():
@@ -446,8 +590,11 @@ def install_portable(
     for fname in ROOT_SCRIPTS:
         src_file = source_dir / fname
         if src_file.is_file() and not _is_reparse_or_link(src_file):
-            _retry_fs(shutil.copy2, src_file, install_root / fname)
-            owned_files.append(fname)
+            rel = INSTALLED_AT.get(fname, fname)
+            dst_file = install_root / Path(rel)
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            _retry_fs(shutil.copy2, src_file, dst_file)
+            owned_files.append(rel)
             copied_files += 1
 
     # Also ensure portable_installer.py itself is present in install_root for uninstall.
@@ -479,14 +626,14 @@ def install_portable(
         if not icon_file.is_file():
             icon_file = None
 
+        # Every Helen shortcut starts the stable launcher, which follows State\updater\current.json
+        # on each start; launcher\helen_launcher.pyw is only the fallback before a pointer exists.
+        stable = install_root / Path(INSTALLED_AT["helen_suite_launcher.py"])
+        target_exe = gui_python
+        target_args = f'-I -B "{stable}" launch --install-root "{install_root}"'
         if launcher_pyw.is_file():
-            target_exe = gui_python
-            target_args = f'-I -B "{launcher_pyw}"'
-            work_dir = install_root / "launcher"
-        else:
-            target_exe = python_exe
-            target_args = f'-I -B "{install_root / "first_run_wizard.py"}" --install-root "{install_root}"'
-            work_dir = install_root
+            target_args += " --base-entry launcher/helen_launcher.pyw"
+        work_dir = install_root
 
         appdata = os.environ.get("APPDATA")
         if appdata:
@@ -518,15 +665,9 @@ def install_portable(
         installed_python = install_root / "runtime" / "python" / "python.exe"
         installed_wizard = install_root / "first_run_wizard.py"
         cmd = [str(installed_python), "-I", "-B", str(installed_wizard), "--install-root", str(install_root)]
-        extra = list(wizard_args)
-        # Auto-attach bundled org-pack if present and caller did not override org-pack or mode.
-        bundled_pack = install_root / "org-pack" / "org-pack.zip"
-        bundled_sha = install_root / "org-pack" / "org-pack.zip.sha256"
-        has_pack_arg = any(a in ("--org-pack", "--mode") for a in extra)
-        if not has_pack_arg and bundled_pack.is_file() and bundled_sha.is_file():
-            digest = bundled_sha.read_text(encoding="utf-8").strip().split()[0].lower()
-            cmd.extend(["--mode", "server", "--org-pack", str(bundled_pack), "--org-pack-sha256", digest])
-        cmd.extend(extra)
+        # A private Org Pack is never auto-attached; the wizard applies one only when the user passes
+        # it and the private-access check allows this Windows user.
+        cmd.extend(wizard_args)
         proc = subprocess.run(cmd, cwd=str(install_root), check=False)
         wizard_rc = proc.returncode
 
@@ -539,6 +680,9 @@ def install_portable(
         "shortcutsCreated": created_shortcuts,
         "registryRegistered": reg_written,
         "wizardExitCode": wizard_rc,
+        "signature": signature,
+        "seed": seeded,
+        "updatesSupported": bool((seeded.get("platform") or {}).get("supported")),
     }
 
 
@@ -714,6 +858,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--no-shortcuts", action="store_true", help="Skip Start Menu and Desktop shortcuts")
     p_in.add_argument("--no-registry", action="store_true", help="Skip HKCU Installed Apps registration")
     p_in.add_argument("--skip-wizard", action="store_true", help="Copy files only; do not launch First-Run Wizard")
+    p_in.add_argument("--catalog", default=None, help="Signed Windows catalog that must cover every bundle file")
+    p_in.add_argument("--publisher-pin", action="append", default=[], metavar="HEX",
+                      help="SHA-256 of the catalog signer's SubjectPublicKeyInfo (repeatable; needs --catalog)")
     p_in.add_argument("--json", action="store_true", help="Emit JSON result")
     p_in.add_argument("wizard_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to first_run_wizard.py")
 
@@ -750,6 +897,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 register_uninstall=not args.no_registry,
                 run_wizard=not args.skip_wizard,
                 wizard_args=wiz_extra,
+                catalog=Path(args.catalog) if args.catalog else None,
+                publisher_pins=args.publisher_pin,
             )
             rc = res["wizardExitCode"] if isinstance(res.get("wizardExitCode"), int) else EXIT_OK
         elif args.command == "uninstall":
