@@ -1600,7 +1600,8 @@ PYTHON_EXE = BS.join([APP, "runtime", "python", "python.exe"])
 MANAGER_SCRIPT = BS.join([APP, "wizard", "module_manager.py"])
 MODULES_DEST = BS.join([APP, "modules"]) + BS
 # The ISPP directives helen-suite.iss may use. Add one here only when the script needs it.
-ISPP_DIRECTIVES = frozenset({"define", "ifdef", "ifndef", "else", "endif", "include", "pragma"})
+# "error" stops a compile on purpose: helen-suite.iss refuses a /DReleaseBuild without /DPublisherPin.
+ISPP_DIRECTIVES = frozenset({"define", "ifdef", "ifndef", "else", "endif", "include", "pragma", "error"})
 
 
 def ispp_directive_problems(text: str) -> list[tuple[int, str]]:

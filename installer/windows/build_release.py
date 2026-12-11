@@ -179,15 +179,20 @@ _PE_SCN_CNT_CODE = 0x00000020
 _PE_SCN_MEM_EXECUTE = 0x20000000
 
 # Files the installed suite needs inside the payload beyond "the folder is not empty": the embedded
-# runtime (Run-First-Run-Wizard.cmd), the launcher (helen-suite.iss LauncherExe) and the three MCP
-# entry points (first_run_wizard.py MCP_ENTRYPOINTS). tests/test_build_release.py checks this table
-# against all three sources.
+# runtime (Run-First-Run-Wizard.cmd) and its windowless twin (the helen-suite.iss shortcuts start
+# helen_suite_launcher.py with pythonw.exe), the launcher (helen-suite.iss LauncherExe), the three
+# MCP entry points (first_run_wizard.py MCP_ENTRYPOINTS), and the versioned payload's descriptor
+# and signed catalog (helen.suite.descriptor/1, seeded into versions\<version> by setup).
+# tests/test_build_release.py checks this table against all of those sources.
 REQUIRED_STAGE_FILES = (
     "runtime/python/python.exe",
+    "runtime/python/pythonw.exe",
     "launcher/{launcher_exe}",
     "launcher/mcp_server.py",
     "mnemonic-vault/mcp_server.py",
     "gut-layer/mcp_server.py",
+    "suite-payload/descriptor.json",
+    "suite-payload/helen-suite.cat",
 )
 
 # Left out silently: build and editor litter that must never ship.
@@ -201,6 +206,18 @@ SECRET_FILE_NAMES = frozenset({".env", ".netrc", "_netrc", ".pypirc", ".npmrc", 
                                "credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"})
 SECRET_SUFFIXES = (".env", ".pfx", ".p12", ".key", ".kdbx", ".ppk", ".jks", ".keystore")
 ENV_TEMPLATES = frozenset({".env.example"})  # documented templates with safe defaults are kept
+# Private organization material a public build never carries, at any depth of any stage folder
+# (core, modules, launcher, wizard, suite-payload, the stage root): a private access file (*.hope),
+# an Org Pack folder or file (org-pack, org-pack.*) or an entitlements.json. Compared case-folded.
+PRIVATE_MATERIAL_NAMES = frozenset({"org-pack", "entitlements.json"})
+PRIVATE_MATERIAL_PREFIXES = ("org-pack.",)
+PRIVATE_MATERIAL_SUFFIXES = (".hope",)
+# Stage folders helen-suite.iss installs somewhere other than {app}\<same folder>: the versioned
+# payload is staged in an installer-owned folder and deleted after install (deleteafterinstall).
+STAGED_ELSEWHERE = {"suite-payload": "{app}\\.staging\\setup-payload"}
+# dontcopy entries PrepareToInstall extracts to Setup's private {tmp} folder for the pre-commit
+# payload check; they mirror a stage folder or a packaged local file and are never installed.
+VERIFY_DEST_PREFIX = "{tmp}\\helen-verify\\"
 
 _PRIVATE_KEY_RE = re.compile(rb"-{5}BEGIN[ A-Z0-9]{0,24}PRIVATE KE[Y](?: BLOCK)?-{5}")
 _PRIVATE_KEY_OVERLAP = 64
@@ -567,7 +584,7 @@ def read_manifest(path: Path) -> dict[str, Any]:
         raise IOFailure(f"manifest {path}: {exc}") from exc
     except v.ManifestFormatError as exc:
         raise ManifestError(f"manifest {path}: {exc}") from exc
-    result = v.validate(doc)
+    result = v.validate(doc, public=True)  # this public build never names or requires a private Org Pack
     if result.issues:
         raise ManifestError(f"manifest {path} is invalid: {_issues_text(result.issues)}")
     return doc
@@ -923,20 +940,46 @@ def load_layout(iss_path: Path, module_ids: Sequence[str]) -> Layout:
         raise LayoutError(f"{iss_path}: #define LauncherExe must name the launcher program")
     stage_dirs: list[str] = []
     local_files: list[str] = []
+    verify_dirs: list[str] = []
+    verify_files: list[str] = []
     for line in _iss_section_lines(text, "files"):
         params = _iss_params(line)
         source, dest = params.get("Source", ""), params.get("DestDir", "")
+        flags = params.get("Flags", "").split()
         if source == _MANIFEST_SOURCE:
             continue
+        if dest.startswith(VERIFY_DEST_PREFIX):
+            # Pre-commit check copy: extracted to {tmp} only, never installed, so it must be dontcopy.
+            if "dontcopy" not in flags or "Components" in params:
+                raise LayoutError(f"{iss_path}: {source!r} goes to {dest!r} and must be Flags: dontcopy with no "
+                                  "Components (it is extracted for the pre-install check only)")
+            if source.startswith(_STAGE_SOURCE) and source.endswith("\\*"):
+                folder = source[len(_STAGE_SOURCE):-2]
+                if dest != VERIFY_DEST_PREFIX + folder or "recursesubdirs" not in flags:
+                    raise LayoutError(f"{iss_path}: check copy of {folder!r} must go to {VERIFY_DEST_PREFIX}{folder} "
+                                      "with Flags: recursesubdirs")
+                verify_dirs.append(check_relpath(folder.replace("\\", "/"), f"{iss_path} [Files]"))
+            elif source and "{" not in source and "\\" not in source and "/" not in source:
+                verify_files.append(source)
+            else:
+                raise LayoutError(f"{iss_path}: check copy {source!r} is not a stage folder or a local file")
+            continue
+        if "dontcopy" in flags:
+            raise LayoutError(f"{iss_path}: {source!r} is dontcopy but not a {VERIFY_DEST_PREFIX} check copy")
         if source.startswith(_STAGE_SOURCE):
             rest = source[len(_STAGE_SOURCE):]
             if not rest.endswith("\\*"):
                 raise LayoutError(f"{iss_path}: payload entry {source!r} must copy a whole folder (\\*)")
             folder = check_relpath(rest[:-2], f"{iss_path} [Files]")
-            if dest != "{app}\\" + rest[:-2]:
+            elsewhere = STAGED_ELSEWHERE.get(folder)
+            if elsewhere is not None:
+                if dest != elsewhere or "deleteafterinstall" not in flags:
+                    raise LayoutError(f"{iss_path}: payload folder {folder!r} must be staged only in {elsewhere} "
+                                      "with Flags: deleteafterinstall (never kept as a permanent copy)")
+            elif dest != "{app}\\" + rest[:-2]:
                 raise LayoutError(f"{iss_path}: payload folder {folder!r} is installed to {dest!r}; the payload "
                                   "layout must mirror the install layout ({app}\\<same folder>)")
-            if "recursesubdirs" not in params.get("Flags", "").split():
+            if "recursesubdirs" not in flags:
                 raise LayoutError(f"{iss_path}: payload folder {folder!r} needs Flags: recursesubdirs")
             if folder in stage_dirs:
                 raise LayoutError(f"{iss_path}: payload folder {folder!r} is listed twice")
@@ -947,6 +990,12 @@ def load_layout(iss_path: Path, module_ids: Sequence[str]) -> Layout:
             local_files.append(source)
         else:
             raise LayoutError(f"{iss_path}: [Files] source {source!r} is not one build_release knows how to stage")
+    for folder in verify_dirs:
+        if folder not in stage_dirs:
+            raise LayoutError(f"{iss_path}: check copy of {folder!r} is not a payload folder the installer stages")
+    for name in verify_files:
+        if name not in local_files:
+            raise LayoutError(f"{iss_path}: check copy of {name!r} is not a file the installer packages")
     for folder in stage_dirs:
         for other in stage_dirs:
             if other != folder and other.startswith(folder + "/"):
@@ -995,6 +1044,28 @@ class Tree:
         return files, dirs
 
 
+def is_private_material(name: str) -> bool:
+    """A file or folder name a public build must never carry, at any depth."""
+    folded = unicodedata.normalize("NFC", name).casefold().rstrip(" .")
+    return (folded in PRIVATE_MATERIAL_NAMES or folded.startswith(PRIVATE_MATERIAL_PREFIXES)
+            or folded.endswith(PRIVATE_MATERIAL_SUFFIXES))
+
+
+def refuse_private_material(root: Path, label: str, onerror: Callable[[OSError], None]) -> None:
+    """Refuse private organization material anywhere under root, before anything is pruned: the
+    walk enters transient folders (__pycache__, .git and the rest) too, so a *.hope file, Org Pack
+    or entitlements.json hidden in one fails the build instead of being dropped without a word.
+    It does not enter links or junctions; collect_tree refuses those itself."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            if is_private_material(name):
+                raise UnsafeInputError(f"{label}: {shown_name((base / name).relative_to(root).as_posix())} is private "
+                                       "organization material (*.hope, org-pack, org-pack.*, entitlements.json); a "
+                                       "public build never carries it")
+        dirnames[:] = [name for name in dirnames if not _is_link(base / name)]
+
+
 def collect_tree(root: Path, label: str) -> Tree:
     """Walk root without following links. Refuses links, junctions, special files, names Windows
     cannot store, case-insensitive duplicates and private keys; drops transient and secret files.
@@ -1018,6 +1089,7 @@ def collect_tree(root: Path, label: str) -> Tree:
         raise IOFailure(f"cannot list a {label} folder ({where}): {os_reason(exc)}; the build "
                         "stops instead of leaving its files out") from exc
 
+    refuse_private_material(root, label, unreadable)
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
         base = Path(dirpath)
         keep: list[str] = []
@@ -1808,7 +1880,7 @@ def _build_in(work: Path, out: Path, opts: Options, doc: dict[str, Any], layout:
 
     release_doc = inject_digests(doc, digests)
     v = validator()
-    result = v.validate(release_doc, strict_release=opts.release)
+    result = v.validate(release_doc, strict_release=opts.release, public=True)
     if result.issues:
         mode = "--strict-release" if opts.release else "default"
         hint = "; pass --pins-file with the release pins" if opts.release and pins is None else ""

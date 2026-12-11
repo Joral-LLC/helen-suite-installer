@@ -69,6 +69,7 @@ import datetime as _dt
 import errno
 import hashlib
 import hmac
+import importlib.util
 import io
 import ipaddress
 import json
@@ -123,6 +124,13 @@ MAX_ORG_PACK_ENTRIES = 5000
 MAX_LINK_HOPS = 8
 DOWNLOAD_TIMEOUT_SECONDS = 60
 ORG_PACK_MANIFEST = "org-pack.json"
+# A private Org Pack carries signed helen.entitlements/1 claims at its root. The verifier lives
+# next to this file and decides, fail closed, whether this Windows user may apply the pack.
+ENTITLEMENTS_FILENAME = "entitlements.json"
+ENTITLEMENTS_MODULE = "helen_entitlements.py"
+# An encrypted Org Pack (helen.orgpack.enc/1, .hope) starts with this magic. Its SHA-256 pin is
+# checked on the ciphertext; it is decrypted only by the private-access check, as this user.
+HOPE_MAGIC = b"HOPE1\x00"
 
 # MCP server keys this wizard owns, and the entry point each Wave 1 component stages under the
 # install root (layout contract shared with helen-suite.iss). The server keys are short; the
@@ -219,6 +227,12 @@ class UnsafePathError(RefusedError):
 
 class LifecycleError(RefusedError):
     code = "lifecycle"
+
+
+class PrivateAccessError(RefusedError):
+    """The private-access boundary (helen.entitlements/1) denied this Windows user."""
+
+    code = "private-access"
 
 
 # ---------------------------------------------------------------------------
@@ -637,12 +651,15 @@ def json_bytes(value: Any, bom: bool = False) -> bytes:
 @dataclass
 class OrgPack:
     sha256: str
-    payload: str  # "zip" or "json"
+    payload: str  # "zip", "json", or "hope" (encrypted helen.orgpack.enc/1, opened after the access check)
     source: str  # "url" or "file"
     data: bytes
     manifest: dict[str, Any] | None
     members: list[tuple[zipfile.ZipInfo, str]] = field(default_factory=list)
     lifecycle: bytes | None = None  # raw mcp-lifecycle.json at the root of a zip pack
+    entitlements: bytes | None = None  # raw entitlements.json at the root of a zip pack
+    key_name: str | None = None  # this user's Org Pack key in the Software KSP (a .hope pack only)
+    encrypted: bool = False  # True once a .hope pack has been decrypted into data/members
 
     @property
     def file_count(self) -> int:
@@ -820,12 +837,14 @@ def read_org_pack_source(source: str, opener: Any = None) -> tuple[bytes, str, s
         canonical_https_url(text)
         data = _download(text, opener)
         suffix = PurePosixPath(urlsplit(text).path).suffix.lower()
-        if suffix in (".zip", ".json"):
+        if suffix in (".zip", ".json", ".hope"):
             return data, suffix[1:], "url"
+        if data.startswith(HOPE_MAGIC):
+            return data, "hope", "url"
         return data, "zip" if data.startswith(b"PK\x03\x04") else "json", "url"
     suffix = Path(text).suffix.lower()
-    if suffix not in (".zip", ".json"):
-        raise OrgPackError("Org Pack file must be a .zip or .json file")
+    if suffix not in (".zip", ".json", ".hope"):
+        raise OrgPackError("Org Pack file must be a .zip, .json or .hope file")
     path = check_local_pack_path(text)  # before the first access to the file itself
     try:
         if not path.is_file():
@@ -860,7 +879,7 @@ def safe_member_name(name: str) -> str:
 
 
 def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]], dict[str, Any] | None,
-                                               bytes | None]:
+                                               bytes | None, bytes | None]:
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except (zipfile.BadZipFile, ValueError) as exc:
@@ -898,6 +917,7 @@ def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]]
             raise OrgPackError("Org Pack zip uses one name for both a file and a folder; refused")
         manifest = None
         lifecycle = None
+        entitlements = None
         for info, rel in members:
             if info.is_dir():
                 continue
@@ -908,7 +928,9 @@ def inspect_org_pack_zip(data: bytes) -> tuple[list[tuple[zipfile.ZipInfo, str]]
                 manifest = parse_json_object(raw, "Org Pack " + ORG_PACK_MANIFEST, OrgPackError)
             elif rel.casefold() == LIFECYCLE_FILENAME:
                 lifecycle = raw
-    return members, manifest, lifecycle
+            elif rel.casefold() == ENTITLEMENTS_FILENAME:
+                entitlements = raw
+    return members, manifest, lifecycle, entitlements
 
 
 _ZIP_READ_ERRORS = (zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError, RuntimeError,
@@ -947,8 +969,137 @@ def load_org_pack(source: str, expected_sha256: str | None, opener: Any = None) 
     if payload == "json":
         manifest = parse_json_object(data, "Org Pack JSON", OrgPackError)
         return OrgPack(expected, "json", origin, data, manifest)
-    members, manifest, lifecycle = inspect_org_pack_zip(data)
-    return OrgPack(expected, "zip", origin, data, manifest, members, lifecycle)
+    if payload == "hope" or data.startswith(HOPE_MAGIC):
+        if not data.startswith(HOPE_MAGIC):
+            raise OrgPackError("a .hope Org Pack must start with HOPE1\\0; refused")
+        return OrgPack(expected, "hope", origin, data, None)  # opened only by the private-access check
+    members, manifest, lifecycle, entitlements = inspect_org_pack_zip(data)
+    return OrgPack(expected, "zip", origin, data, manifest, members, lifecycle, entitlements)
+
+
+# ---------------------------------------------------------------------------
+# Private-access boundary (helen.entitlements/1)
+# ---------------------------------------------------------------------------
+
+_ENTITLEMENTS: Any = None
+
+# access(pack) returns None for a public pack (no entitlements.json and no machine enrollment), or
+# an authorization decision with .allowed, .code, .message, .recheck() and .as_report().
+AccessCheck = Callable[[OrgPack], Any]
+
+
+def load_entitlements_module() -> Any:
+    """Load helen_entitlements.py from this file's own folder (python -I does not put the script
+    folder on sys.path). A missing or broken verifier refuses private access."""
+    global _ENTITLEMENTS
+    if _ENTITLEMENTS is not None:
+        return _ENTITLEMENTS
+    path = Path(__file__).resolve().with_name(ENTITLEMENTS_MODULE)
+    loaded = sys.modules.get("helen_entitlements")
+    if loaded is not None and path.is_file() and getattr(loaded, "__file__", None) and \
+            os.path.normcase(str(Path(loaded.__file__).resolve())) == os.path.normcase(str(path)):
+        _ENTITLEMENTS = loaded  # the same file, already loaded in this process (relay or tests)
+        return loaded
+    try:
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        spec = importlib.util.spec_from_file_location("helen_entitlements", path)
+        if spec is None or spec.loader is None:
+            raise ImportError(str(path))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["helen_entitlements"] = module  # dataclasses resolve their module while loading
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop("helen_entitlements", None)
+            raise
+    except Exception as exc:  # any failure to load the verifier is a refusal, never a bypass
+        raise PrivateAccessError(f"the private-access verifier {ENTITLEMENTS_MODULE} is missing or broken "
+                                 f"({type(exc).__name__}); private Org Packs are refused") from exc
+    _ENTITLEMENTS = module
+    return module
+
+
+class HopeAccess:
+    """An allowed decision for an encrypted (.hope) Org Pack, carrying the verified plaintext ZIP."""
+
+    def __init__(self, decision: Any, plaintext: bytes | None, plaintext_sha256: str | None) -> None:
+        self.decision = decision
+        self.plaintext = plaintext
+        self.plaintext_sha256 = plaintext_sha256
+
+    @property
+    def allowed(self) -> bool:
+        return bool(getattr(self.decision, "allowed", False)) and self.plaintext is not None
+
+    @property
+    def code(self) -> str:
+        return getattr(self.decision, "code", "denied")
+
+    @property
+    def message(self) -> str:
+        return getattr(self.decision, "message", "")
+
+    def recheck(self) -> Any:
+        return self.decision.recheck()
+
+    def as_report(self) -> dict[str, Any]:
+        report = dict(self.decision.as_report())
+        if self.allowed:
+            report.update({"format": "hope", "plaintextSha256": self.plaintext_sha256})
+        return report
+
+
+def default_private_access(pack: OrgPack, platform: Any = None, clock: Any = None, *,
+                           expected_nonce: str | None = None, nonces: Any = None) -> Any:
+    """Gate a pack that carries entitlements.json, every encrypted pack, and every pack on an
+    enrolled machine.
+
+    Remote mode and nonces: the command-line wizard issues no challenge, so it passes no
+    ``expected_nonce`` and a remote-mode pack is authorized by a live fetch with a fresh
+    single-use nonce (entitlements carried in the pack are never a fallback for the endpoint). A
+    caller that ran an interactive challenge (``helen_entitlements.issue_nonce`` or its own
+    ``NonceLedger``) and received a pack whose remote claims echo that nonce passes it here as
+    ``expected_nonce`` (with the same ``nonces`` ledger); it is checked and consumed exactly once,
+    so a replay of the same pack is refused."""
+    ent = load_entitlements_module()
+    platform = platform or ent.default_platform()
+    if pack.payload == "hope":
+        if not pack.key_name:
+            return ent.deny("key_missing", "an encrypted .hope Org Pack needs --org-pack-key-name (this user's key "
+                                           "in the Software Key Storage Provider)")
+        decision, hope = ent.authorize_hope(pack.data, expected_sha256=pack.sha256, key_name=pack.key_name,
+                                            platform=platform, clock=clock, expected_nonce=expected_nonce,
+                                            nonces=nonces)
+        if hope is None:
+            return decision
+        return HopeAccess(decision, hope.plaintext, hope.plaintext_sha256)
+    if pack.entitlements is None and not ent.enrollment_present(platform):
+        return None
+    return ent.authorize_private_access(pack_sha256=pack.sha256, pack_entitlements=pack.entitlements,
+                                        platform=platform, clock=clock, expected_nonce=expected_nonce,
+                                        nonces=nonces)
+
+
+def open_encrypted_pack(pack: OrgPack, access: Any) -> OrgPack:
+    """After an allowed .hope decision, read the decrypted ZIP with the same guards as any zip pack."""
+    plaintext = getattr(access, "plaintext", None)
+    if not isinstance(plaintext, (bytes, bytearray)) or not getattr(access, "allowed", False):
+        raise PrivateAccessError("an encrypted .hope Org Pack is opened only by an allowed private-access check")
+    members, manifest, lifecycle, entitlements = inspect_org_pack_zip(bytes(plaintext))
+    return OrgPack(pack.sha256, "zip", pack.source, bytes(plaintext), manifest, members, lifecycle, entitlements,
+                   key_name=pack.key_name, encrypted=True)
+
+
+def require_private_access(decision: Any, opts: "Options") -> None:
+    if decision is None:
+        return
+    if not getattr(decision, "allowed", False):
+        raise PrivateAccessError(f"private access denied ({getattr(decision, 'code', 'denied')}): "
+                                 f"{getattr(decision, 'message', '')}")
+    if opts.allow_insecure_local:
+        raise PrivateAccessError("--allow-insecure-local is a test exception for a public localhost server and "
+                                 "never applies to a private Org Pack; use an https:// server")
 
 
 def org_pack_dir(state_dir: Path, pack: OrgPack) -> Path:
@@ -2350,6 +2501,7 @@ class Options:
     allow_insecure_local: bool = False
     org_pack: str | None = None
     org_pack_sha256: str | None = None
+    org_pack_key_name: str | None = None  # Software KSP key that opens an encrypted .hope Org Pack
     providers: list[str] | None = None  # None means "the detected ones"
     replace_existing: bool = False
     dry_run: bool = False
@@ -2496,7 +2648,7 @@ def _lifecycle_report(rules: LifecycleRules | None, seats: Sequence[SeatPlan], a
     }
 
 
-def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict:
+def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None, access: AccessCheck | None = None) -> dict:
     root = validate_install_root(opts.install_root)
     state_dir = root / STATE_DIRNAME
     if opts.mode not in MODES:
@@ -2506,6 +2658,14 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
     check_confined(root, state_dir)
     source, digest = resolve_org_pack(load_org_pack_policy(root), opts.org_pack, opts.org_pack_sha256)
     pack = load_org_pack(source, digest, opener) if source else None
+    if pack is not None:
+        pack.key_name = opts.org_pack_key_name
+    private = None if pack is None else (access or default_private_access)(pack)
+    if pack is not None and pack.payload == "hope" and private is None:
+        raise PrivateAccessError("an encrypted .hope Org Pack is always private; the access check gave no decision")
+    require_private_access(private, opts)
+    if pack is not None and pack.payload == "hope":
+        pack = open_encrypted_pack(pack, private)
     lifecycle = resolve_lifecycle(opts, pack)
     server_url = None
     if opts.mode == "server":
@@ -2548,6 +2708,9 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
         txn = Transaction(stamp)
 
         def prepare() -> None:
+            # The private-access window is checked again right before the first write.
+            if private is not None:
+                require_private_access(private.recheck(), opts)
             # Checked again right before the first write: no link or junction may have appeared
             # between the install root and any State or Org Pack target since planning.
             for target in targets:
@@ -2587,6 +2750,7 @@ def run_setup(opts: Options, env: Mapping[str, str], opener: Any = None) -> dict
             "sha256": pack.sha256, "format": pack.payload, "source": pack.source, "files": pack.file_count,
             "path": str(org_pack_dir(state_dir, pack)),
         },
+        "privateAccess": None if private is None else private.as_report(),
         "detection": _detection_report(detected),
         "seats": _seat_report(seats, txn),
         "stateFiles": [{"path": str(w.path), "status": w.status,
@@ -3013,7 +3177,8 @@ def _interactive(args: argparse.Namespace, env: Mapping[str, str], ask: Callable
     if ask("Apply these changes now? [y/N]: ").strip().lower() not in ("y", "yes"):
         raise CancelledError("cancelled; nothing was changed")
     return Options(install_root=root, mode=mode, server_url=server_url, allow_insecure_local=args.allow_insecure_local,
-                   org_pack=org_pack, org_pack_sha256=sha, providers=providers,
+                   org_pack=org_pack, org_pack_sha256=sha, org_pack_key_name=args.org_pack_key_name,
+                   providers=providers,
                    replace_existing=args.replace_existing, dry_run=args.dry_run,
                    claude_config_dirs=args.claude_config_dir, lifecycle_rules=args.lifecycle_rules,
                    apply_lifecycle=args.apply_lifecycle)
@@ -3134,6 +3299,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--org-pack", metavar="URL_OR_FILE", help="Org Pack: https:// URL or local .zip/.json file.")
     parser.add_argument("--org-pack-sha256", metavar="HEX",
                         help="Expected Org Pack SHA-256 (64 hexadecimal characters, either case).")
+    parser.add_argument("--org-pack-key-name", metavar="NAME",
+                        help="Your Org Pack key in the Software Key Storage Provider; opens an encrypted .hope pack.")
     parser.add_argument("--providers", type=_providers_arg, metavar="LIST",
                         help="AI seats to wire: claude,codex,gemini (comma list), all, none, or detected (default).")
     parser.add_argument("--claude-config-dir", action="append", default=None, metavar="DIR",
@@ -3160,7 +3327,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = None,
-         ask: Callable[[str], str] | None = None, opener: Any = None) -> int:
+         ask: Callable[[str], str] | None = None, opener: Any = None, access: AccessCheck | None = None) -> int:
     _utf8_stdio()
     args = build_parser().parse_args(argv)
     environ: Mapping[str, str] = os.environ if env is None else env
@@ -3188,7 +3355,8 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
                         args.install_root if args.install_root is not None else default_install_root(environ)),
                     mode=args.mode or "local-only", server_url=args.server_url,
                     allow_insecure_local=args.allow_insecure_local, org_pack=args.org_pack,
-                    org_pack_sha256=args.org_pack_sha256, providers=args.providers,
+                    org_pack_sha256=args.org_pack_sha256, org_pack_key_name=args.org_pack_key_name,
+                    providers=args.providers,
                     replace_existing=args.replace_existing, dry_run=args.dry_run,
                     claude_config_dirs=args.claude_config_dir, lifecycle_rules=args.lifecycle_rules,
                     apply_lifecycle=args.apply_lifecycle)
@@ -3200,7 +3368,7 @@ def main(argv: Sequence[str] | None = None, *, env: Mapping[str, str] | None = N
                                          "you need")
                     prompt = _terminal_ask(args.json)
                 opts = interactive_options(args, environ, prompt, say)
-            report = run_setup(opts, environ, opener)
+            report = run_setup(opts, environ, opener, access)
     except WizardError as exc:
         report = failure_report(exc)
         code = exc.exit_code

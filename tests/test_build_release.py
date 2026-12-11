@@ -16,6 +16,8 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -256,7 +258,8 @@ class TempCase(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class LayoutParityTests(TempCase):
-    CORE_FOLDERS = ["runtime/python", "launcher", "ui", "operating-layer", "mnemonic-vault", "gut-layer"]
+    CORE_FOLDERS = ["runtime/python", "launcher", "ui", "operating-layer", "mnemonic-vault", "gut-layer",
+                    "suite-payload"]
 
     def iss_text(self) -> str:
         return ISS.read_text(encoding="utf-8-sig")
@@ -278,11 +281,105 @@ class LayoutParityTests(TempCase):
         section = self.iss_text().split("[UninstallDelete]", 1)[1].split("[Code]", 1)[0]
         removed = set(re.findall(r'Name: "\{app\}\\([^"\\]+)"', section))
         for folder in LAYOUT.stage_dirs:
-            self.assertIn(folder.split("/", 1)[0], removed, folder)
+            top = folder.split("/", 1)[0]
+            staged = BR.STAGED_ELSEWHERE.get(folder)
+            if staged is not None:  # staged copy: its installer-owned top folder is removed instead
+                top = staged[len("{app}\\"):].split("\\", 1)[0]
+            self.assertIn(top, removed, folder)
+
+    def test_suite_payload_is_staged_only_and_never_kept_flat(self):
+        """Elder Ruling 3: no permanent {app}\\suite-payload beside versions\\<version>."""
+        text = self.iss_text()
+        self.assertNotIn('DestDir: "{app}\\suite-payload"', text)
+        self.assertNotIn('Name: "{app}\\suite-payload"', text)
+        line = next(ln for ln in text.splitlines() if ln.startswith('Source: "{#StageDir}\\suite-payload\\*"')
+                    and "{app}" in ln)
+        self.assertIn('DestDir: "{app}\\.staging\\setup-payload"', line)
+        self.assertIn("deleteafterinstall", line)
+        code = text.split("[Code]", 1)[1]
+        self.assertIn("DeleteInstallerFolder(ExpandConstant('{app}\\') + SetupPayloadDir)", code)
+        self.assertNotIn("9: Result := 'suite-payload'", code)
+
+    def test_staged_payload_without_deleteafterinstall_is_refused(self):
+        line = next(ln for ln in self.iss_text().splitlines()
+                    if ln.startswith("Source:") and "{app}\\.staging\\setup-payload" in ln)
+        text = self.iss_text().replace(line, line.replace(" deleteafterinstall", ""))
+        with self.assertRaisesRegex(BR.LayoutError, "deleteafterinstall"):
+            BR.load_layout(self.iss_copy(text), MODULE_IDS)
+        flat = self.iss_text().replace('DestDir: "{app}\\.staging\\setup-payload"', 'DestDir: "{app}\\suite-payload"')
+        with self.assertRaisesRegex(BR.LayoutError, "staged only"):
+            BR.load_layout(self.iss_copy(flat), MODULE_IDS)
+
+    def test_pre_install_check_copies_are_dontcopy_and_mirror_the_stage(self):
+        lines = [ln for ln in self.iss_text().splitlines() if BR.VERIFY_DEST_PREFIX in ln and ln.startswith("Source:")]
+        self.assertEqual(len(lines), 4)
+        for ln in lines:
+            self.assertIn("dontcopy", ln)
+            self.assertNotIn("Components:", ln)
+        line = lines[0]
+        text = self.iss_text().replace(line, line.replace("dontcopy ", ""))
+        with self.assertRaisesRegex(BR.LayoutError, "dontcopy"):
+            BR.load_layout(self.iss_copy(text), MODULE_IDS)
+
+    def test_release_builds_require_a_publisher_pin(self):
+        """Elder Ruling 4: a release compile refuses without /DPublisherPin; CI passes both."""
+        text = self.iss_text()
+        self.assertRegex(text, r"#ifdef ReleaseBuild\s+#ifndef PublisherPin\s+#error")
+        self.assertIn("' --release --publisher-pin {#PublisherPin}'", text)
+        workflow = support.WORKFLOW_FILE.read_text(encoding="utf-8")
+        iscc_release = [ln for ln in workflow.splitlines() if "helen-suite.iss" in ln and "/DReleaseBuild" in ln]
+        self.assertEqual(len(iscc_release), 2)  # unsigned draft and signed compile
+        for ln in iscc_release:
+            self.assertIn("/DPublisherPin=", ln)
+        self.assertIn("HELEN_SUITE_PUBLISHER_PIN", workflow)
+        self.assertNotIn("grep -Eqx '[0-9a-f]{64}'", workflow)  # line-oriented: passes a multi-line value
+        self.assertIn(r"re.fullmatch(r'\A[0-9a-f]{64}\Z'", self.publisher_pin_check())
+
+    def publisher_pin_check(self) -> str:
+        """The Python program the 'Check suite publisher pin' step runs with python -I -B -c."""
+        workflow = support.WORKFLOW_FILE.read_text(encoding="utf-8")
+        step = workflow[workflow.index("- name: Check suite publisher pin"):]
+        step = step[:step.index("\n      - name:")]
+        self.assertIn("PUBLISHER_PIN: ${{ vars.HELEN_SUITE_PUBLISHER_PIN }}", step)
+        programs = re.findall(r'python -I -B -c "([^"]*)"', step)
+        self.assertEqual(len(programs), 1, step)
+        # Inside bash double quotes only $, `, " and \ followed by one of those (or a newline) are
+        # special; the program uses none, so bash hands it to Python unchanged.
+        self.assertIsNone(re.search(r'[$`]|\\[$`"\\\n]', programs[0]), programs[0])
+        return programs[0]
+
+    def test_publisher_pin_check_validates_the_whole_string(self):
+        """Item 4a: a multi-line pin holding one valid 64-hex line is refused, as is any newline."""
+        program = self.publisher_pin_check()
+        good = "0123456789abcdef" * 4
+
+        def accepted(pin: str) -> bool:
+            env = {k: v for k, v in os.environ.items() if k != "PUBLISHER_PIN"}
+            env["PUBLISHER_PIN"] = pin
+            proc = subprocess.run([sys.executable, "-I", "-B", "-c", program], env=env, capture_output=True,
+                                  timeout=60, check=False)
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
+            return proc.returncode == 0
+
+        self.assertTrue(accepted(good))
+        for label, pin in (("multi-line, one valid line first", good + "\nnot-a-pin"),
+                           ("multi-line, one valid line last", "junk\n" + good),
+                           ("two valid lines", good + "\n" + good), ("trailing newline", good + "\n"),
+                           ("trailing CRLF", good + "\r\n"), ("leading newline", "\n" + good),
+                           ("uppercase", good.upper()), ("63 hex", good[:-1]), ("65 hex", good + "0"),
+                           ("spaces", f" {good} "), ("empty", ""), ("non-ASCII digit", good[:-1] + "١")):
+            with self.subTest(label):
+                self.assertFalse(accepted(pin))
 
     def test_required_files_cover_runtime_launcher_and_mcp_entrypoints(self):
         required = set(LAYOUT.required_files)
         self.assertIn("runtime/python/python.exe", required)
+        # The shortcuts start the stable launcher with the windowless runtime, and setup seeds the
+        # versioned payload from its descriptor and signed catalog.
+        self.assertIn("runtime/python/pythonw.exe", required)
+        self.assertIn(r"runtime\python\pythonw.exe", self.iss_text())
+        self.assertIn("suite-payload/descriptor.json", required)
+        self.assertIn("suite-payload/helen-suite.cat", required)
         self.assertIn("runtime\\python\\python.exe", WIZARD_CMD.read_text(encoding="utf-8"))
         launcher = re.search(r'#define LauncherExe "([^"]+)"', self.iss_text()).group(1)
         self.assertEqual(LAYOUT.launcher_exe, launcher)
@@ -294,7 +391,9 @@ class LayoutParityTests(TempCase):
 
     def test_packaged_local_files_exist(self):
         self.assertEqual(list(LAYOUT.local_files), ["first_run_wizard.py", "Run-First-Run-Wizard.cmd",
-                                                    "module_manager.py"])
+                                                    "helen_entitlements.py", "loopback_relay.py", "helen_trust.py",
+                                                    "helen_suite_launcher.py", "module_manager.py",
+                                                    "Helen-Suite.cmd"])
         for name in LAYOUT.local_files:
             self.assertTrue((support.WINDOWS_DIR / name).is_file(), name)
 
@@ -370,6 +469,58 @@ class PayloadCheckTests(TempCase):
         put(payload, "extras/notes.txt", "x\n")
         code, report = self.build(payload, self.tmp / "out")
         self.assert_refused(code, report, "layout")
+
+    def test_private_material_anywhere_in_any_stage_folder_is_refused(self):
+        """Elder Ruling 4: *.hope, org-pack, org-pack.* and entitlements.json at any depth."""
+        cases = ["launcher/deep/nested/team.hope", "modules/3d-engine/x/ANY-NAME.HOPE", "suite-payload/app/a.hope",
+                 "ui/org-pack/readme.txt", "operating-layer/a/b/Org-Pack.zip", "gut-layer/entitlements.json",
+                 "mnemonic-vault/q/Entitlements.JSON", "stray.hope", "org-pack.json"]
+        for rel in cases:
+            with self.subTest(rel=rel):
+                payload = self.payload(f"p-{len(list(self.tmp.iterdir()))}")
+                put(payload, rel, "private\n")
+                out = self.tmp / f"out-{len(list(self.tmp.iterdir()))}"
+                code, report = self.build(payload, out)
+                self.assert_refused(code, report, "unsafe-input")
+                self.assertIn("private organization material", report["error"]["message"])
+                self.assert_out_clean(out)
+        for name in ("a.hope", "ORG-PACK", "org-pack.tar.gz", "entitlements.json", "x.Hope "):
+            self.assertTrue(BR.is_private_material(name), name)
+        for name in ("hope.txt", "my-org-pack", "entitlements.json.example", "hopeful.py"):
+            self.assertFalse(BR.is_private_material(name), name)
+
+    def test_private_material_inside_a_transient_folder_is_refused(self):
+        """Item 4c: transient folders are pruned from the stage, but only after the private
+        material scan has looked inside them; a hidden *.hope or entitlements.json fails the build."""
+        cases = ["launcher/__pycache__/team.hope", "modules/3d-engine/__pycache__/entitlements.json",
+                 "ui/.git/objects/Entitlements.JSON", "suite-payload/app/.pytest_cache/v/org-pack.zip",
+                 "gut-layer/.vscode/deep/er/x.HOPE", "__pycache__/org-pack/readme.txt"]
+        for rel in cases:
+            with self.subTest(rel=rel):
+                payload = self.payload(f"p-{len(list(self.tmp.iterdir()))}")
+                put(payload, rel, "private\n")
+                out = self.tmp / f"out-{len(list(self.tmp.iterdir()))}"
+                code, report = self.build(payload, out)
+                self.assert_refused(code, report, "unsafe-input")
+                self.assertIn("private organization material", report["error"]["message"])
+                self.assert_out_clean(out)
+        payload = self.payload("both")
+        put(payload, "launcher/__pycache__/team.hope", "private\n")
+        put(payload, "launcher/__pycache__/entitlements.json", "{}\n")
+        with self.assertRaisesRegex(BR.UnsafeInputError, "private organization material"):
+            BR.collect_tree(payload, "payload")
+        # The same transient folder without private material is still dropped quietly.
+        shutil.rmtree(payload / "launcher" / "__pycache__")
+        put(payload, "launcher/__pycache__/cache.pyc", "x")
+        code, report = self.build(payload, self.tmp / "out-clean")
+        self.assertEqual(code, 0, report)
+
+    def test_manifest_naming_a_private_org_pack_is_refused(self):
+        doc = manifest_doc()
+        doc["orgPack"] = {"required": True, "sourceUrl": None, "sha256": "a" * 64}
+        code, report = self.build(self.payload(), self.tmp / "out", manifest=write_json(self.tmp / "m.json", doc))
+        self.assertNotEqual(code, 0, report)
+        self.assertIn("$.orgPack", report["error"]["message"])
 
     def test_empty_stage_folder_is_refused(self):
         payload = self.payload()

@@ -24,6 +24,14 @@
 #   secrets.HELEN_LEAKSCAN_DENYLIST             private denylist for the leak scanner; tag builds run
 #                                               every scan with --require-denylist, so a missing or
 #                                               empty secret fails the release
+#   vars.HELEN_SUITE_PUBLISHER_PIN              SHA-256 (64 lowercase hex) of the SubjectPublicKeyInfo
+#                                               of the certificate that signs suite-payload\helen-suite.cat.
+#                                               Every v* tag compile passes it to ISCC as /DPublisherPin
+#                                               with /DReleaseBuild, so Setup's pre-install check and
+#                                               seeding require the catalog signer, membership and pin
+#                                               and fail closed; helen-suite.iss refuses to compile a
+#                                               release build without it. Smoke builds (no tag) seed
+#                                               hash-only and never pass it.
 # Optional:
 #   vars.HELEN_VENDOR_BASELINE                  vendor baseline JSON (schema helen.vendor-baseline/1) for
 #                                               the stock embedded Python, made by privacy_leak_scan.py
@@ -174,6 +182,19 @@ jobs:
           printf '%s\n' "$RELEASE_PINS" > "$pins"
           sha256sum "$pins"
 
+      - name: Check suite publisher pin
+        if: env.RELEASE_BUILD == 'true'
+        shell: bash
+        env:
+          PUBLISHER_PIN: ${{ vars.HELEN_SUITE_PUBLISHER_PIN }}
+        run: |
+          # Whole-string check: grep matches line by line, so a multi-line value holding one
+          # valid line would pass it. fullmatch over \A...\Z refuses any newline or extra text.
+          if ! python -I -B -c "import os, re, sys; sys.exit(0 if re.fullmatch(r'\A[0-9a-f]{64}\Z', os.environ.get('PUBLISHER_PIN', '')) else 1)"; then
+            echo "::error::Set the repository variable HELEN_SUITE_PUBLISHER_PIN (64 lowercase hex SPKI SHA-256 of the suite catalog signer) before tagging a release. Public Setup never seeds hash-only."
+            exit 1
+          fi
+
       - name: Write vendor baseline
         if: env.RELEASE_BUILD == 'true'
         shell: bash
@@ -235,7 +256,7 @@ jobs:
         run: |
           python -I -B tools/validate_manifest.py build/ci/out/dist/manifest.json
           if [ "$RELEASE_BUILD" = "true" ]; then
-            python -I -B tools/validate_manifest.py --strict-release build/ci/out/dist/manifest.json
+            python -I -B tools/validate_manifest.py --strict-release build/ci/out/dist/manifest.json --public
           fi
 
       - name: Download pinned Inno Setup
@@ -295,8 +316,17 @@ jobs:
         env:
           ISCC: ${{ steps.find-iscc.outputs.iscc }}
           HELEN_VERSION: ${{ steps.build.outputs.version }}
+          PUBLISHER_PIN: ${{ vars.HELEN_SUITE_PUBLISHER_PIN }}
         run: |
-          "%ISCC%" /Q "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+          @echo off
+          rem A v* tag build (an unsigned draft too) is a release payload: pin the catalog signer.
+          rem Only the smoke build (no tag) compiles without /DPublisherPin and seeds hash-only.
+          if "%RELEASE_BUILD%"=="true" (
+            "%ISCC%" /Q "/DReleaseBuild" "/DPublisherPin=%PUBLISHER_PIN%" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+          ) else (
+            "%ISCC%" /Q "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+          )
+          exit /b %ERRORLEVEL%
 
       - name: Prepare signing certificate
         id: cert
@@ -337,6 +367,7 @@ jobs:
           SIGN_PFX: ${{ steps.cert.outputs.pfx }}
           SIGN_PASSWORD: ${{ secrets.HELEN_SIGNING_PFX_PASSWORD }}
           INTERNAL_CER: ${{ steps.cert.outputs.internal_cer }}
+          PUBLISHER_PIN: ${{ vars.HELEN_SUITE_PUBLISHER_PIN }}
           TIMESTAMP_URL: ${{ vars.HELEN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
         run: |
           @echo off
@@ -346,7 +377,7 @@ jobs:
           if not defined SIGNTOOL goto :no_signtool
           rem Delayed expansion inserts the password after cmd has parsed the line, so no character in it
           rem is read as cmd syntax. ISCC reads $ as an escape inside /S, so each $ is doubled on the way in.
-          "%ISCC%" /Q "/Shelensign=$q!SIGNTOOL!$q sign /fd sha256 /td sha256 /tr $q!TIMESTAMP_URL!$q /f $q!SIGN_PFX!$q /p $q!SIGN_PASSWORD:$=$$!$q $f" "/DSignToolName=helensign" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
+          "%ISCC%" /Q "/Shelensign=$q!SIGNTOOL!$q sign /fd sha256 /td sha256 /tr $q!TIMESTAMP_URL!$q /f $q!SIGN_PFX!$q /p $q!SIGN_PASSWORD:$=$$!$q $f" "/DSignToolName=helensign" "/DReleaseBuild" "/DPublisherPin=!PUBLISHER_PIN!" "/DAppVersion=%HELEN_VERSION%" "/DStageDir=%HELEN_STAGE%" "/DManifestFile=%HELEN_MANIFEST%" "/DOutputDir=%HELEN_DIST%" installer\windows\helen-suite.iss
           if errorlevel 1 exit /b 1
           if defined INTERNAL_CER (
             certutil.exe -addstore Root "!INTERNAL_CER!" >nul
@@ -457,7 +488,7 @@ jobs:
         run: |
           test -f release/dist/Helen-Suite-Setup.exe
           python -I -B installer/windows/build_release.py verify --dist release/dist
-          python -I -B tools/validate_manifest.py --strict-release release/dist/manifest.json
+          python -I -B tools/validate_manifest.py --strict-release release/dist/manifest.json --public
 
       - name: Create draft release
         shell: bash

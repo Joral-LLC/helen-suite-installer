@@ -2897,7 +2897,9 @@ class StaticInstallerTests(unittest.TestCase):
         cls.manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
     def file_for(self, dest: str) -> dict:
-        matches = [f for f in self.files if f["DestDir"] == dest]
+        # Staged folder payloads only; single files copied next to them (the stable launcher in
+        # {app}\launcher, Helen-Suite.cmd in {app}) are checked by their own tests.
+        matches = [f for f in self.files if f["DestDir"] == dest and f["Source"].startswith("{#StageDir}")]
         self.assertEqual(len(matches), 1, dest)
         return matches[0]
 
@@ -2949,6 +2951,9 @@ class StaticInstallerTests(unittest.TestCase):
         wizard_files = {f["Source"]: f["Components"] for f in self.files if f["DestDir"] == win("{app}", "wizard")}
         self.assertEqual(wizard_files, {"first_run_wizard.py": win("core", "first_run_wizard"),
                                         "Run-First-Run-Wizard.cmd": win("core", "first_run_wizard"),
+                                        "helen_entitlements.py": win("core", "first_run_wizard"),
+                                        "loopback_relay.py": win("core", "first_run_wizard"),
+                                        "helen_trust.py": win("core", "first_run_wizard"),
                                         "module_manager.py": win("core", "module_manager")})
         self.assertIn(win("%~dp0..", "runtime", "python", "python.exe"), self.cmd)
         for folder, script in WIZ.MCP_ENTRYPOINTS.values():

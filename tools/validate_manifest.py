@@ -6,6 +6,7 @@ Standard library only. Run it in isolated mode from anywhere:
     python -I -B tools/validate_manifest.py                          # this repository's manifest.json
     python -I -B tools/validate_manifest.py PATH                     # another manifest file
     python -I -B tools/validate_manifest.py --strict-release PATH    # release gate: no placeholders
+    python -I -B tools/validate_manifest.py --public PATH            # public build: no private Org Pack
 
 Schema ``helen.installer.manifest/1`` (see manifest.example.json). Every check fails closed:
 unknown keys, duplicate JSON keys, wrong types, non-finite numbers, invisible characters and
@@ -68,6 +69,8 @@ MODULE_KEYS = ("id", "name", "defaultSelected")
 MODULE_OPTIONAL_KEYS = ("sha256",)
 SERVER_KEYS = ("profiles",)
 ORG_PACK_KEYS = ("required", "sourceUrl", "sha256")
+# A public manifest never names or requires a private Org Pack (G4 public/private split).
+PUBLIC_ORG_PACK = {"required": False, "sourceUrl": None, "sha256": None}
 
 INSTALL_ROOT_PATH = "$.runtime.windowsInstallRoot"
 ORG_PACK_URL_PATH = "$.orgPack.sourceUrl"
@@ -219,8 +222,9 @@ def _has_hidden_characters(text: str) -> bool:
 # ---------------------------------------------------------------------------
 
 class _Checker:
-    def __init__(self, strict_release: bool) -> None:
+    def __init__(self, strict_release: bool, public: bool = False) -> None:
         self.strict = strict_release
+        self.public = public
         self.result = Result()
 
     # -- primitives ----------------------------------------------------------
@@ -339,6 +343,13 @@ class _Checker:
             self.wave3(data["wave3Server"], "$.wave3Server")
         if "orgPack" in data:
             self.org_pack(data["orgPack"], "$.orgPack")
+        if self.public:
+            block = data.get("orgPack")
+            if not isinstance(block, dict) or set(block) != set(PUBLIC_ORG_PACK) or any(
+                    type(block[key]) is not type(value) or block[key] != value
+                    for key, value in PUBLIC_ORG_PACK.items()):
+                self.error("$.orgPack", 'a public manifest must hold exactly {"required": false, "sourceUrl": null, '
+                                        '"sha256": null}; a private Org Pack is delivered outside the public build')
         for path, value in _walk_strings(data):
             if path in (INSTALL_ROOT_PATH, ORG_PACK_URL_PATH):
                 continue  # checked by their own rules
@@ -570,15 +581,16 @@ class _Checker:
             self.error(path, "must not embed credentials in the URL (CONSTRAINTS.md section 3)")
 
 
-def validate(data: Any, *, strict_release: bool = False) -> Result:
-    """Validate a parsed manifest. ``strict_release`` turns every placeholder into an error."""
-    checker = _Checker(strict_release)
+def validate(data: Any, *, strict_release: bool = False, public: bool = False) -> Result:
+    """Validate a parsed manifest. ``strict_release`` turns every placeholder into an error;
+    ``public`` requires the orgPack block of a public build (no private pack named or required)."""
+    checker = _Checker(strict_release, public)
     checker.manifest(data)
     return checker.result
 
 
-def validate_file(path: Path, *, strict_release: bool = False) -> Result:
-    return validate(load_manifest(path), strict_release=strict_release)
+def validate_file(path: Path, *, strict_release: bool = False, public: bool = False) -> Result:
+    return validate(load_manifest(path), strict_release=strict_release, public=public)
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +618,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("manifest", nargs="?", help="Manifest file (default: manifest.json in this repository).")
     parser.add_argument("--strict-release", action="store_true",
                         help="Release gate: reject every placeholder and require real commit SHAs and digests.")
+    parser.add_argument("--public", action="store_true",
+                        help="Public build: orgPack must be exactly {required: false, sourceUrl: null, sha256: null}. "
+                             "Implied when no manifest path is given (this public repository's manifest.json).")
     return parser
 
 
@@ -614,9 +629,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     path = Path(args.manifest) if args.manifest else DEFAULT_MANIFEST
     label = args.manifest or "manifest.json"
-    mode = "strict-release" if args.strict_release else "default"
+    public = args.public or not args.manifest
+    mode = ("strict-release" if args.strict_release else "default") + (", public" if public else "")
     try:
-        result = validate_file(path, strict_release=args.strict_release)
+        result = validate_file(path, strict_release=args.strict_release, public=public)
     except ManifestReadError as exc:
         print(f"{TOOL}: error: {label}: {exc}", file=sys.stderr)
         return EXIT_ERROR
