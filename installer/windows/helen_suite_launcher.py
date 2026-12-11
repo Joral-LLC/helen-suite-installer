@@ -79,6 +79,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
@@ -113,6 +114,10 @@ RELEASE_HEALTH_ARGS = ("--health",)
 # Windows 10 version 1709 (build 16299) added FileRenameInfoEx with POSIX semantics, which the
 # updater uses to swap current.json; that also needs an NTFS volume.
 MIN_UPDATER_BUILD = 16299
+# A folder rename refused by a brief lock (a virus scanner reading files just copied) is retried
+# after these pauses: ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+RENAME_RETRY_DELAYS = (0.1, 0.2, 0.4)
+LOCKED_WINERRORS = frozenset({5, 32, 33})
 VERSION_RE = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 WINDOWS_RESERVED = frozenset({"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
@@ -619,15 +624,42 @@ def _verify_before_activation(target: Path, descriptor: Descriptor, catalog_sha:
                                             "descriptor; current.json was not changed")
 
 
+def _rename_retrying(src: Path, dst: Path) -> None:
+    """os.rename that rides out a brief lock (a virus scanner or indexer holding a file just
+    copied): Windows errors 5, 32 and 33 are retried after 100, 200 and 400 ms, then refused as
+    ``file_locked``. Any other error is raised at once."""
+    for delay in (*RENAME_RETRY_DELAYS, None):
+        try:
+            os.rename(src, dst)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in LOCKED_WINERRORS:
+                raise
+            if delay is None:
+                raise LauncherError("file_locked", f"{src.name} is still locked after {len(RENAME_RETRY_DELAYS)} "
+                                                   f"retries ({exc.strerror or exc})") from exc
+            time.sleep(delay)
+
+
 def _discard_promoted(layout: Layout, target: Path) -> None:
     """Remove a versions\\<version> folder this seed promoted. It is moved into .staging first, so a
-    partly deleted folder never stays under versions\\ looking like an installed version."""
+    partly deleted folder never stays under versions\\ looking like an installed version. Fails
+    closed: if versions\\<version> still exists afterwards, ``rollback_failed`` is raised."""
     doomed = layout.staging / f"rollback-{secrets.token_hex(6)}"
+    errors: list[str] = []
     try:
-        os.rename(target, doomed)
-    except OSError:
-        doomed = target
-    shutil.rmtree(doomed, ignore_errors=True)
+        _rename_retrying(target, doomed)
+    except (OSError, LauncherError) as exc:
+        errors.append(f"move: {getattr(exc, 'strerror', None) or exc}")
+        doomed = target  # delete it in place instead
+
+    def note(_func: Any, _path: Any, exc: BaseException) -> None:
+        errors.append(f"delete: {getattr(exc, 'strerror', None) or exc}")
+
+    shutil.rmtree(doomed, onexc=note)  # a leftover under .staging is never launched; versions\ is checked below
+    if os.path.lexists(target):
+        raise LauncherError("rollback_failed", f"the seed failed and versions\\{target.name}, which it promoted, "
+                                               f"could not be removed ({'; '.join(errors) or 'still present'})")
 
 
 def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (), trust: Any = None,
@@ -670,7 +702,9 @@ def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (
                 if smoke:  # pre-activation smoke on the candidate's own staged copy
                     smoked = run_smoke(staged, descriptor, install_root=layout.root, python=python)
                     verify_payload(staged, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
-                os.rename(staged, target)  # same volume; fails rather than replace an existing folder
+                # Same volume; fails rather than replace an existing folder. A brief scanner lock is
+                # retried; a lasting one is file_locked, with nothing promoted and current.json untouched.
+                _rename_retrying(staged, target)
                 promoted = True
             finally:
                 if staged.exists():
@@ -694,6 +728,9 @@ def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (
             # matches the authenticated descriptor and, for a signed seed, its signed catalog.
             _verify_before_activation(target, descriptor, catalog_sha, publisher_pins, release=release,
                                       trust=trust, now=now)
+            # The active pointer is fixed here, under the lock: the candidate (just written and read
+            # back, or already current) or the verified newer pointer that was kept.
+            active = existing if status == "preserved_newer" else candidate
             if status == "seeded":
                 prior = _snapshot_pointer(layout)
                 try:
@@ -713,12 +750,16 @@ def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (
             if promoted and not keep_promoted:
                 _discard_promoted(layout, target)
             raise
+    # Activation is committed. Nothing below reads current.json again, and nothing below can turn
+    # this seed into a reported failure: a leftover payload or an unreadable volume is only reported.
     if consume_payload:
         shutil.rmtree(payload, ignore_errors=True)
-    active = read_pointer(layout)
+    try:
+        platform = updater_platform(layout.root)
+    except OSError:
+        platform = {"supported": False, "reason": "volume_unreadable"}
     return {"status": status, "installed": installed, "version": descriptor.version, "catalogSha256": catalog_sha,
-            "active": active.as_json() if active else None, "signed": signed, "smoke": smoked,
-            "platform": updater_platform(layout.root)}
+            "active": active.as_json(), "signed": signed, "smoke": smoked, "platform": platform}
 
 
 # ---------------------------------------------------------------------------

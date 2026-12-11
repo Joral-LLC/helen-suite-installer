@@ -613,7 +613,82 @@ class RelayResourceLimitTests(RelayCase):
         self.assertLess(elapsed, self.request_deadline + 0.45)
         self.assertIn("request_timeout", relay.refusals)
 
-    def test_busy_drain_has_an_absolute_deadline(self):
+    def test_busy_answer_reads_zero_bytes_from_the_socket(self):
+        """Item 5: with every worker busy, a client that sends headers and a 4096-byte body in one
+        sendall still gets HTTP/1.0 503 relay_busy, and the relay never calls recv on its socket."""
+        staller = self.connect()
+        staller.sendall(b"GET /v1/status HTTP/1.1\r\n")  # holds the only worker
+        time.sleep(0.2)
+        staller_port = staller.getsockname()[1]
+        port = self.port
+        lock = threading.Lock()
+        calls: list[int] = []
+        real_recv = socket.socket.recv
+
+        def counting_recv(sock, *args):
+            # Counted before the real call returns, so a read that is still waiting is seen too.
+            try:
+                mine = sock.getsockname()[1] == port and sock.getpeername()[1] != staller_port
+            except OSError:
+                mine = False
+            if mine:
+                with lock:
+                    calls.append(-1)
+            data = real_recv(sock, *args)
+            if mine:
+                with lock:
+                    calls.append(len(data))
+            return data
+
+        body = b"B" * 4096
+        head = (f"POST /v1/run HTTP/1.1\r\nHost: {self.host}\r\nAuthorization: {self.auth}\r\n"
+                f"Content-Length: {len(body)}\r\n\r\n").encode("ascii")
+        with mock.patch.object(socket.socket, "recv", counting_recv):  # in place before the busy accept
+            busy = self.connect()
+            busy.sendall(head + body)
+            raw = b""
+            while True:
+                try:
+                    chunk = busy.recv(65536)
+                except (ConnectionResetError, ConnectionAbortedError):
+                    break
+                if not chunk:
+                    break
+                raw += chunk
+            # The busy socket is held open (never read), then closed by the accept loop.
+            server = self.relay._server
+            deadline = time.monotonic() + R._BUSY_LINGER_SECONDS + 3
+            while time.monotonic() < deadline:
+                with server._accepted_lock:
+                    if not server._lingering:
+                        break
+                time.sleep(0.05)
+        self.assertTrue(raw.startswith(b"HTTP/1.0 503 "), raw)
+        self.assertIn(b"relay_busy", raw)
+        with server._accepted_lock:
+            self.assertEqual(len(server._lingering), 0, "busy socket still open")
+        with lock:
+            self.assertEqual(calls, [], "recv calls on the busy socket")
+        self.assertIn("relay_busy", self.relay.refusals)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.relay.body_bytes_read, 0)
+
+    def test_lingering_busy_sockets_are_capped(self):
+        """At most _BUSY_LINGER_MAX busy sockets wait to be closed; past that the oldest closes now."""
+        server = self.relay._server
+        pairs = [socket.socketpair() for _ in range(R._BUSY_LINGER_MAX + 2)]
+        for a, b in pairs:
+            self.addCleanup(a.close)
+            self.addCleanup(b.close)
+            server._close_later(a)
+        with server._accepted_lock:
+            self.assertEqual(len(server._lingering), R._BUSY_LINGER_MAX)
+        self.assertEqual([a.fileno() for a, _ in pairs[:2]], [-1, -1])
+        self.assertNotEqual(pairs[2][0].fileno(), -1)
+        server._close_lingering(everything=True)
+        self.assertTrue(all(a.fileno() == -1 for a, _ in pairs))
+
+    def test_busy_answer_has_an_absolute_deadline(self):
         """Ruling 5: a client trickling bytes into the busy path cannot hold the accept loop."""
         stop = threading.Event()
         self.addCleanup(stop.set)

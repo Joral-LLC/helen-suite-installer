@@ -61,6 +61,14 @@ def accept_all(*a, **k):
 TRUST_OK = SimpleNamespace(verify_catalog_bundle=accept_all)
 
 
+def win_error(code: int) -> OSError:
+    """A synthetic Windows OSError carrying ``winerror`` (set by hand off Windows)."""
+    exc = OSError(None, f"synthetic WinError {code}", None, code)
+    if getattr(exc, "winerror", None) != code:
+        exc.winerror = code
+    return exc
+
+
 class TempCase(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -309,6 +317,118 @@ class SeedTests(TempCase):
                         L.seed(self.root, self.payload(version))
                 self.assertEqual(caught.exception.code, "rollback_failed")
                 self.assertTrue((self.root / "versions" / version).is_dir())
+
+    def test_promoted_folder_that_cannot_be_removed_fails_closed(self):
+        """Item 2: a rollback that cannot move or delete the folder it promoted raises
+        rollback_failed instead of reporting a clean refusal."""
+        L.seed(self.root, self.payload("1.0.0"))
+        prior = self.current().read_bytes()
+        target = self.root / "versions" / "2.0.0"
+        real_rename, real_rmtree = L._rename_retrying, L.shutil.rmtree
+
+        def rename(src, dst):
+            if Path(dst).name.startswith("rollback-"):
+                raise win_error(5)
+            return real_rename(src, dst)
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path) == target:
+                kwargs["onexc"](os.rmdir, path, win_error(32))  # a scanner holds a file in it
+                return None
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")), \
+                mock.patch.object(L, "_rename_retrying", rename), mock.patch.object(L.shutil, "rmtree", rmtree):
+            with self.assertRaises(L.LauncherError) as caught:
+                L.seed(self.root, self.payload("2.0.0"))
+        self.assertEqual(caught.exception.code, "rollback_failed")
+        self.assertIn("could not be removed", str(caught.exception))
+        self.assertTrue(target.is_dir())
+        self.assertEqual(self.current().read_bytes(), prior)  # the pointer was still put back
+
+    def lock_promotion(self, failures: int):
+        """os.rename refuses moving a staged seed copy with WinError 5 for the first ``failures``
+        tries; the pauses are recorded instead of slept."""
+        real = os.rename
+        tries: list[str] = []
+        delays: list[float] = []
+
+        def rename(src, dst, *a, **k):
+            if Path(src).name.startswith("seed-"):
+                tries.append(Path(src).name)
+                if len(tries) <= failures:
+                    raise win_error(5)
+            return real(src, dst, *a, **k)
+
+        patches = (mock.patch.object(L.os, "rename", rename), mock.patch.object(L.time, "sleep", delays.append))
+        return patches, tries, delays
+
+    def test_transient_lock_on_promotion_is_retried(self):
+        """Item 2: a scanner briefly holding the staged copy (WinError 5) does not fail the seed."""
+        (p1, p2), tries, delays = self.lock_promotion(failures=2)
+        with p1, p2:
+            report = L.seed(self.root, self.payload("1.0.0"))
+        self.assertEqual((report["status"], report["installed"]), ("seeded", "installed"))
+        self.assertEqual(len(tries), 3)
+        self.assertEqual(delays, [0.1, 0.2])
+        self.assertEqual(self.pointer()["version"], "1.0.0")
+        self.assertEqual(list((self.root / ".staging").iterdir()), [])
+
+    def test_persistent_lock_on_promotion_is_file_locked(self):
+        """Item 2: still locked after 100, 200 and 400 ms: file_locked, nothing promoted, current.json
+        untouched, staging cleaned."""
+        L.seed(self.root, self.payload("1.0.0"))
+        prior = self.current().read_bytes()
+        (p1, p2), tries, delays = self.lock_promotion(failures=99)
+        with p1, p2:
+            with self.assertRaises(L.LauncherError) as caught:
+                L.seed(self.root, self.payload("2.0.0"))
+        self.assertEqual(caught.exception.code, "file_locked")
+        self.assertEqual(len(tries), 4)
+        self.assertEqual(delays, [0.1, 0.2, 0.4])
+        self.assertFalse((self.root / "versions" / "2.0.0").exists())
+        self.assertEqual(self.current().read_bytes(), prior)
+        self.assertEqual(list((self.root / ".staging").iterdir()), [])
+
+    def test_other_rename_errors_are_not_retried(self):
+        delays: list[float] = []
+        with mock.patch.object(L.os, "rename", side_effect=win_error(3)), \
+                mock.patch.object(L.time, "sleep", delays.append):
+            with self.assertRaises(OSError) as caught:
+                L._rename_retrying(self.tmp / "a", self.tmp / "b")
+        self.assertNotIsInstance(caught.exception, L.LauncherError)
+        self.assertEqual(delays, [])
+
+    def test_seed_reports_the_pointer_fixed_under_the_lock(self):
+        """Item 2: once the lock is released, current.json is never read again, so an I/O error
+        there cannot report a failure after activation was committed."""
+        released: list[bool] = []
+        real_exit, real_read = L.InstallLock.__exit__, L.read_pointer
+
+        def exit_lock(lock, *exc):
+            released.append(True)
+            return real_exit(lock, *exc)
+
+        def read(layout):
+            if released:
+                raise OSError("volume gone (synthetic)")
+            return real_read(layout)
+
+        with mock.patch.object(L.InstallLock, "__exit__", exit_lock), mock.patch.object(L, "read_pointer", read):
+            first = L.seed(self.root, self.payload("1.0.0"))
+            released.clear()
+            newer = L.seed(self.root, self.payload("2.0.0"))
+            released.clear()
+            kept = L.seed(self.root, self.payload("1.0.0"))
+            released.clear()
+            with mock.patch.object(L, "updater_platform", side_effect=OSError("volume gone (synthetic)")):
+                same = L.seed(self.root, self.payload("2.0.0"))
+        self.assertEqual((first["status"], first["active"]["version"]), ("seeded", "1.0.0"))
+        self.assertEqual((newer["status"], newer["active"]["version"]), ("seeded", "2.0.0"))
+        self.assertEqual((kept["status"], kept["active"]["version"]), ("preserved_newer", "2.0.0"))
+        self.assertEqual((same["status"], same["active"]["version"]), ("unchanged", "2.0.0"))
+        self.assertEqual(same["platform"], {"supported": False, "reason": "volume_unreadable"})
+        self.assertEqual(self.pointer(), newer["active"])
 
     def tamper_after_smoke(self, tamper):
         """run_smoke that passes for real, then lets tamper(folder) change the smoked folder: the

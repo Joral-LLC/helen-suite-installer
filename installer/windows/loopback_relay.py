@@ -22,10 +22,11 @@ Activation (``activate_relay``) refuses to bind at all unless private access is 
 Resource limits, so a stalled or hostile local client cannot wedge the relay:
 
 - At most ``MAX_ACTIVE_WORKERS`` requests are handled at once (a bounded semaphore). A connection
-  that arrives while every worker is busy gets ``503 relay_busy`` and is closed; no thread starts.
-  Sending that answer and draining what the client already sent end by the connection's accept-time
-  deadline, cut to ``_BUSY_DRAIN_SECONDS`` after accept, so a trickling client cannot hold the
-  accept loop.
+  that arrives while every worker is busy gets ``503 relay_busy``; no thread starts and nothing is
+  read from that socket. Sending the answer ends by the connection's accept-time deadline, cut to
+  ``_BUSY_SEND_SECONDS`` after accept, so a client that stops reading cannot hold the accept loop.
+  Our side is then shut and the socket is closed by the accept loop about ``_BUSY_LINGER_SECONDS``
+  later (at most ``_BUSY_LINGER_MAX`` wait), so the close does not reset the 503 away.
 - Every accepted socket has a ``SOCKET_TIMEOUT_SECONDS`` read timeout, and one end-to-end deadline,
   ``REQUEST_DEADLINE_SECONDS`` counted from the moment the connection is accepted, covers the
   request line, headers, body, the upstream call and the response write. It is never cancelled or
@@ -72,8 +73,9 @@ _BUSY_BODY = b'{"error":"relay_busy"}'
 _BUSY_RESPONSE = (b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n"
                   b"Connection: close\r\nContent-Length: " + str(len(_BUSY_BODY)).encode("ascii") + b"\r\n\r\n"
                   + _BUSY_BODY)
-_BUSY_DRAIN_BYTES = 64 * 1024
-_BUSY_DRAIN_SECONDS = 0.05
+_BUSY_SEND_SECONDS = 0.05
+_BUSY_LINGER_SECONDS = 1.0  # a busy socket stays open (our side shut, never read) this long
+_BUSY_LINGER_MAX = 64
 FORWARDING_HEADERS = frozenset({
     "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
     "x-forwarded-server", "x-forwarded-prefix", "x-original-host", "x-host", "x-original-url",
@@ -212,6 +214,7 @@ class _RelayServer(http.server.ThreadingHTTPServer):
         self.slots = threading.BoundedSemaphore(max_workers)
         self._accepted: dict[Any, float] = {}  # accepted socket -> monotonic accept time
         self._accepted_lock = threading.Lock()
+        self._lingering: deque[tuple[float, Any]] = deque()  # (close at, busy socket), oldest first
         super().__init__((LOOPBACK, port), _RelayHandler)
 
     def get_request(self) -> tuple[socket.socket, Any]:
@@ -238,36 +241,54 @@ class _RelayServer(http.server.ThreadingHTTPServer):
         """Start a worker only while one of the bounded slots is free; otherwise answer 503."""
         if not self.slots.acquire(blocking=False):
             self.relay._record_refusal("relay_busy")
-            # The busy path (answer, shutdown, drain) ends by the accept-time deadline, cut to
-            # _BUSY_DRAIN_SECONDS after accept: this runs on the accept thread, so a client that
-            # trickles bytes must not be able to hold it.
-            deadline = min(self.deadline_at(request), self.accepted_at(request) + _BUSY_DRAIN_SECONDS)
+            # Answer and shut our side, then close: not one byte is read from this socket, headers
+            # included. Sending ends by the accept-time deadline, cut to _BUSY_SEND_SECONDS after
+            # accept: this runs on the accept thread, so a client that stops reading cannot hold it.
+            deadline = min(self.deadline_at(request), self.accepted_at(request) + _BUSY_SEND_SECONDS)
             try:
                 # sendall: the timeout bounds the whole call, and never past the deadline.
                 request.settimeout(max(0.001, deadline - time.monotonic()))
                 request.sendall(_BUSY_RESPONSE)
                 request.shutdown(socket.SHUT_WR)
-                # Drain a little of what the client already sent (bounded in bytes and absolute
-                # time), so closing does not reset the connection and discard the 503.
-                drained = 0
-                while drained < _BUSY_DRAIN_BYTES:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    request.settimeout(remaining)
-                    chunk = request.recv(4096)
-                    if not chunk:
-                        break
-                    drained += len(chunk)
             except OSError:
                 pass
-            self.close_request(request)
+            self._close_later(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
             self.slots.release()
             raise
+
+    def _close_later(self, request: Any) -> None:
+        """Hold a busy socket (our side already shut) open for ``_BUSY_LINGER_SECONDS`` instead of
+        reading from it. Closing a socket with unread input resets the connection, and Windows
+        then drops the 503 the client has not read yet; by the time this one is closed the client
+        has had the 503 and the end of stream. No thread and no read: the accept loop closes it in
+        ``service_actions``. At most ``_BUSY_LINGER_MAX`` sockets wait; past that the oldest closes now."""
+        with self._accepted_lock:
+            self._accepted.pop(request, None)
+            self._lingering.append((time.monotonic() + _BUSY_LINGER_SECONDS, request))
+            overflow = [self._lingering.popleft()[1] for _ in range(len(self._lingering) - _BUSY_LINGER_MAX)]
+        for sock in overflow:
+            self.shutdown_request(sock)
+
+    def _close_lingering(self, everything: bool = False) -> None:
+        now = time.monotonic()
+        due = []
+        with self._accepted_lock:
+            while self._lingering and (everything or self._lingering[0][0] <= now):
+                due.append(self._lingering.popleft()[1])
+        for sock in due:
+            self.shutdown_request(sock)
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        self._close_lingering()
+
+    def server_close(self) -> None:
+        super().server_close()
+        self._close_lingering(everything=True)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # A client that goes away mid-response is recorded, not printed with a traceback.
