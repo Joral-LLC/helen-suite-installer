@@ -364,6 +364,54 @@ class HopeReaderTests(unittest.TestCase):
         self.assertFalse(decision.allowed)
         self.assertEqual(decision.code, "nonce_mismatch")
 
+    def test_wizard_caller_passes_the_issued_nonce_and_it_is_used_once(self):
+        """Item 6: the nonce-bound remote .hope path works through first_run_wizard's own
+        default_private_access (the caller that opens .hope packs), and a replay is refused."""
+        from unittest import mock
+        wiz = support.wizard()
+        ledger = E.NonceLedger()
+        nonce = ledger.issue()
+        blob = self.remote_pack(nonce)
+        pack = wiz.OrgPack(sha(blob), "hope", "file", blob, None, key_name=KEY_NAME)
+        with mock.patch.object(wiz, "load_entitlements_module", return_value=E):
+            access = wiz.default_private_access(pack, self.remote_platform(), F.FixedClock(NOW),
+                                                expected_nonce=nonce, nonces=ledger)
+            self.assertTrue(access.allowed, getattr(access, "message", access))
+            self.assertEqual(access.decision.mode, "remote")
+            replay = wiz.default_private_access(pack, self.remote_platform(), F.FixedClock(NOW),
+                                                expected_nonce=nonce, nonces=ledger)
+            self.assertFalse(replay.allowed)
+            self.assertEqual(replay.code, "nonce_replayed")
+            # Without a challenge the wizard never trusts pack-carried remote claims: it fetches live.
+            fetched = []
+
+            def offline(endpoint, issued, **kw):
+                fetched.append(issued)
+                raise E.EntitlementError("endpoint_unreachable", "synthetic: offline")
+
+            with mock.patch.object(E, "fetch_remote", offline):
+                live = wiz.default_private_access(pack, self.remote_platform(), F.FixedClock(NOW), nonces=ledger)
+            self.assertFalse(live.allowed)
+            self.assertEqual(len(fetched), 1)
+            self.assertNotEqual(fetched[0], nonce)
+
+    def test_wizard_caller_refuses_a_nonce_for_a_static_pack(self):
+        """Item 6: g5a-static takes a null nonce, also through first_run_wizard's own caller. With
+        no challenge the static pack is allowed; passing an issued nonce refuses it."""
+        from unittest import mock
+        wiz = support.wizard()
+        zipped, blob = self.static_pack()
+        pack = wiz.OrgPack(sha(blob), "hope", "file", blob, None, key_name=KEY_NAME)
+        ledger = E.NonceLedger()
+        with mock.patch.object(wiz, "load_entitlements_module", return_value=E):
+            plain = wiz.default_private_access(pack, self.platform(pack_sha=sha(zipped)), F.FixedClock(NOW),
+                                               nonces=ledger)
+            self.assertTrue(plain.allowed, getattr(plain, "message", plain))
+            refused = wiz.default_private_access(pack, self.platform(pack_sha=sha(zipped)), F.FixedClock(NOW),
+                                                 expected_nonce=ledger.issue(), nonces=ledger)
+        self.assertFalse(refused.allowed)
+        self.assertEqual(refused.code, "claims_invalid")
+
     def test_remote_nonce_never_issued_here_is_refused(self):
         ledger = E.NonceLedger()
         forged = F.b64url(secrets.token_bytes(32))

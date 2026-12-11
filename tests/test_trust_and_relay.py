@@ -267,7 +267,12 @@ class RelayCase(unittest.TestCase):
         data = b"".join(chunks)
         if not data:
             return 0, b""
-        status = int(data.split(b" ", 2)[1])
+        # Every relay answer, the busy 503 included, uses one HTTP version: HTTP/1.0.
+        version, code = data.split(b" ", 2)[:2]
+        if version != b"HTTP/1.0":
+            status_line = data.split(b"\r\n", 1)[0]
+            raise AssertionError(f"relay status line is not HTTP/1.0: {status_line!r}")
+        status = int(code)
         return status, data.split(b"\r\n\r\n", 1)[-1]
 
     def request(self, method: str = "GET", target: str = "/v1/status", headers: list[tuple[str, str]] | None = None,
@@ -371,6 +376,59 @@ class RelayBoundaryTests(RelayCase):
         status, _ = self.request("POST", "/v1/run", body=b'{"x":1}')
         self.assertEqual(status, 200)
         self.assertEqual(self.calls[0].body, b'{"x":1}')
+        self.assertEqual(self.relay.body_bytes_read, len(b'{"x":1}'))
+
+    def test_header_reader_takes_no_byte_past_the_blank_line(self):
+        """Ruling 5: headers and body arrive in ONE sendall; the reader stops exactly at CRLFCRLF
+        and every body byte is still in the socket."""
+        server, client = socket.socketpair()
+        self.addCleanup(server.close)
+        self.addCleanup(client.close)
+        head = (f"POST /v1/run HTTP/1.1\r\nHost: {self.host}\r\nAuthorization: Bearer wrong\r\n"
+                "Content-Length: 11\r\n\r\n").encode("ascii")
+        client.sendall(head + b"SECRET-BODY")
+        reader = R._HeaderReader(server, time.monotonic() + 5, 2.0)
+        lines = []
+        while True:
+            line = reader.readline(65537)
+            lines.append(line)
+            if line in (b"\r\n", b"\n", b""):
+                break
+        self.assertEqual(b"".join(lines), head)
+        self.assertEqual(reader.consumed, len(head))
+        server.settimeout(2)
+        self.assertEqual(server.recv(64), b"SECRET-BODY")
+
+    def test_refused_body_sent_with_the_headers_is_never_read(self):
+        """Ruling 5: unauthorized, cross-origin, wrong-host and oversized requests whose body is in
+        the same sendall as the headers are refused without reading one body byte."""
+        body = b"B" * 4096
+        cases = {
+            "unauthorized": ([("Host", self.host), ("Authorization", "Bearer wrong")], len(body), 401),
+            "cross origin": ([("Host", self.host), ("Authorization", self.auth), ("Origin", "http://example.test"),
+                              ("Sec-Fetch-Site", "cross-site")], len(body), 403),
+            "wrong host": ([("Host", f"localhost:{self.port}"), ("Authorization", self.auth)], len(body), 421),
+            "oversized": ([("Host", self.host), ("Authorization", self.auth)], R.MAX_BODY_BYTES + 1, 413),
+            "oversized, unauthorized": ([("Host", self.host)], R.MAX_BODY_BYTES + 1, 413),
+        }
+        for label, (headers, length, expected) in cases.items():
+            with self.subTest(label):
+                lines = ["POST /v1/run HTTP/1.1"] + [f"{k}: {v}" for k, v in headers] + [f"Content-Length: {length}"]
+                status, _ = self.raw(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body)
+                self.assertEqual(status, expected)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.relay.body_bytes_read, 0)
+        self.decision.next = Decision(False, "revoked")  # access recheck refuses too, body unread
+        status, _ = self.request("POST", "/v1/run", body=body)
+        self.assertEqual(status, 403)
+        self.assertEqual(self.relay.body_bytes_read, 0)
+
+    def test_header_block_is_capped(self):
+        filler = [(f"X-Fill-{i}", "a" * 600) for i in range(40)]  # about 24 KiB, under 64 header lines
+        status, body = self.request(headers=[("Host", self.host), ("Authorization", self.auth), *filler])
+        self.assertEqual(status, 431)
+        self.assertIn(b"headers_too_large", body)
+        self.assertEqual(self.calls, [])
 
     def test_content_length_must_be_ascii_digits_within_the_cap(self):
         base = [("Host", self.host), ("Authorization", self.auth)]
@@ -431,6 +489,98 @@ class RelayResourceLimitTests(RelayCase):
         self.assertNotEqual(status, 200)
         time.sleep(0.2)
         self.assertEqual(self.request()[0], 200)  # the single worker is free again
+
+    def test_one_deadline_covers_the_upstream_call_and_the_response(self):
+        """Ruling 5: the deadline is not cancelled before the upstream; a late answer is dropped."""
+        release = threading.Event()
+
+        def slow(request: R.RelayRequest) -> R.RelayResponse:
+            release.wait(self.request_deadline + 1.5)
+            return R.RelayResponse(200, [("Content-Type", "text/plain")], b"too late")
+
+        relay = R.LoopbackRelay(slow, Decision(), max_workers=1, socket_timeout=self.socket_timeout,
+                                request_deadline=self.request_deadline).serve_in_background()
+        self.addCleanup(relay.close)
+        self.addCleanup(release.set)
+        sock = socket.create_connection(("127.0.0.1", relay.port), timeout=10)
+        self.addCleanup(sock.close)
+        started = time.monotonic()
+        sock.sendall(f"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{relay.port}\r\n"
+                     f"Authorization: Bearer {relay.session_token}\r\n\r\n".encode("ascii"))
+        status, body = self.read_response(sock)  # the relay shuts the socket at the deadline
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(status, 200)
+        self.assertNotIn(b"too late", body)
+        self.assertGreaterEqual(elapsed, self.request_deadline - 0.2)
+        self.assertLess(elapsed, self.request_deadline + 1.2)
+        self.assertIn("request_timeout", relay.refusals)
+        release.set()
+        deadline = time.monotonic() + 3
+        while "upstream_late" not in relay.refusals and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn("upstream_late", relay.refusals)
+
+    def test_deadline_is_counted_from_accept_not_from_the_worker_start(self):
+        """Ruling 5: the single deadline starts when the connection is accepted. A worker that
+        starts late gets only what is left of it, through the upstream call and the response."""
+        release = threading.Event()
+
+        def slow(request: R.RelayRequest) -> R.RelayResponse:
+            release.wait(5)
+            return R.RelayResponse(200, [("Content-Type", "text/plain")], b"too late")
+
+        relay = R.LoopbackRelay(slow, Decision(), max_workers=1, socket_timeout=self.socket_timeout,
+                                request_deadline=self.request_deadline)
+        server = relay._server
+        original = server.process_request
+
+        def late_worker(request: socket.socket, client_address: object) -> None:
+            time.sleep(0.8)  # the worker starts late; the deadline clock started at accept
+            original(request, client_address)
+
+        server.process_request = late_worker
+        relay.serve_in_background()
+        self.addCleanup(relay.close)
+        self.addCleanup(release.set)
+        started = time.monotonic()
+        sock = socket.create_connection(("127.0.0.1", relay.port), timeout=10)
+        self.addCleanup(sock.close)
+        sock.sendall(f"GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:{relay.port}\r\n"
+                     f"Authorization: Bearer {relay.session_token}\r\n\r\n".encode("ascii"))
+        status, body = self.read_response(sock)
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(status, 200)
+        self.assertNotIn(b"too late", body)
+        # Counted from the worker start it would end near 0.8 + 1.5 = 2.3 s.
+        self.assertGreaterEqual(elapsed, self.request_deadline - 0.2)
+        self.assertLess(elapsed, self.request_deadline + 0.45)
+        self.assertIn("request_timeout", relay.refusals)
+
+    def test_busy_drain_has_an_absolute_deadline(self):
+        """Ruling 5: a client trickling bytes into the busy path cannot hold the accept loop."""
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def drip(sock: socket.socket, every: float) -> None:
+            sock.sendall(b"GET /v1/status HTTP/1.1\r\nX-Slow: ")
+            while not stop.is_set():
+                try:
+                    sock.sendall(b"x")
+                except OSError:
+                    return
+                time.sleep(every)
+
+        staller = self.connect()  # holds the only worker: a byte every 0.2 s, under its 0.5 s read timeout
+        threading.Thread(target=drip, args=(staller, 0.2), daemon=True).start()
+        time.sleep(0.15)
+        trickler = self.connect()  # busy path: a byte every 20 ms, under the 50 ms per-read drain timeout
+        threading.Thread(target=drip, args=(trickler, 0.02), daemon=True).start()
+        time.sleep(0.25)
+        started = time.monotonic()
+        status, _ = self.raw(b"GET /v1/status HTTP/1.1\r\n\r\n")  # the accept loop must still answer
+        self.assertEqual(status, 503)
+        self.assertLess(time.monotonic() - started, 1.0)
+        stop.set()
 
     def test_trickling_client_hits_the_request_deadline(self):
         sock = self.connect()

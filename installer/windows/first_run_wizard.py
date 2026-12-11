@@ -1050,9 +1050,18 @@ class HopeAccess:
         return report
 
 
-def default_private_access(pack: OrgPack, platform: Any = None, clock: Any = None) -> Any:
+def default_private_access(pack: OrgPack, platform: Any = None, clock: Any = None, *,
+                           expected_nonce: str | None = None, nonces: Any = None) -> Any:
     """Gate a pack that carries entitlements.json, every encrypted pack, and every pack on an
-    enrolled machine."""
+    enrolled machine.
+
+    Remote mode and nonces: the command-line wizard issues no challenge, so it passes no
+    ``expected_nonce`` and a remote-mode pack is authorized by a live fetch with a fresh
+    single-use nonce (entitlements carried in the pack are never a fallback for the endpoint). A
+    caller that ran an interactive challenge (``helen_entitlements.issue_nonce`` or its own
+    ``NonceLedger``) and received a pack whose remote claims echo that nonce passes it here as
+    ``expected_nonce`` (with the same ``nonces`` ledger); it is checked and consumed exactly once,
+    so a replay of the same pack is refused."""
     ent = load_entitlements_module()
     platform = platform or ent.default_platform()
     if pack.payload == "hope":
@@ -1060,14 +1069,16 @@ def default_private_access(pack: OrgPack, platform: Any = None, clock: Any = Non
             return ent.deny("key_missing", "an encrypted .hope Org Pack needs --org-pack-key-name (this user's key "
                                            "in the Software Key Storage Provider)")
         decision, hope = ent.authorize_hope(pack.data, expected_sha256=pack.sha256, key_name=pack.key_name,
-                                            platform=platform, clock=clock)
+                                            platform=platform, clock=clock, expected_nonce=expected_nonce,
+                                            nonces=nonces)
         if hope is None:
             return decision
         return HopeAccess(decision, hope.plaintext, hope.plaintext_sha256)
     if pack.entitlements is None and not ent.enrollment_present(platform):
         return None
     return ent.authorize_private_access(pack_sha256=pack.sha256, pack_entitlements=pack.entitlements,
-                                        platform=platform, clock=clock)
+                                        platform=platform, clock=clock, expected_nonce=expected_nonce,
+                                        nonces=nonces)
 
 
 def open_encrypted_pack(pack: OrgPack, access: Any) -> OrgPack:

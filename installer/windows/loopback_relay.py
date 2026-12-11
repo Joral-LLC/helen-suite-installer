@@ -23,12 +23,19 @@ Resource limits, so a stalled or hostile local client cannot wedge the relay:
 
 - At most ``MAX_ACTIVE_WORKERS`` requests are handled at once (a bounded semaphore). A connection
   that arrives while every worker is busy gets ``503 relay_busy`` and is closed; no thread starts.
-- Every accepted socket has a ``SOCKET_TIMEOUT_SECONDS`` read timeout, and the whole request
-  (request line, headers and body) must arrive within ``REQUEST_DEADLINE_SECONDS``; past that the
-  socket is shut down and the worker is freed.
-- The request line and headers are checked (bearer token, exact ``Host``, browser ``Origin`` and
-  ``Sec-Fetch-Site``) and the private-access decision is rechecked before one byte of the body is
-  read. A refused request's body is never read.
+  Sending that answer and draining what the client already sent end by the connection's accept-time
+  deadline, cut to ``_BUSY_DRAIN_SECONDS`` after accept, so a trickling client cannot hold the
+  accept loop.
+- Every accepted socket has a ``SOCKET_TIMEOUT_SECONDS`` read timeout, and one end-to-end deadline,
+  ``REQUEST_DEADLINE_SECONDS`` counted from the moment the connection is accepted, covers the
+  request line, headers, body, the upstream call and the response write. It is never cancelled or
+  restarted before the response is sent: past it the socket is shut down, a late upstream answer is
+  dropped and the worker is freed.
+- The request line and headers are read from the socket one byte at a time (no read-ahead buffer)
+  and capped at ``MAX_HEADER_BYTES``, so not one body byte leaves the socket before the headers are
+  checked (bearer token, exact ``Host``, browser ``Origin`` and ``Sec-Fetch-Site``) and the
+  private-access decision is rechecked. A refused request's body is never read, even when the
+  client sent it in the same packet as the headers.
 - Refusals are kept in a bounded ``deque`` (``MAX_REFUSAL_LOG``) plus a running total.
 """
 from __future__ import annotations
@@ -43,6 +50,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,6 +59,7 @@ from typing import Any, Callable, Iterable, Protocol
 LOOPBACK = "127.0.0.1"
 MAX_BODY_BYTES = 1024 * 1024
 MAX_HEADER_COUNT = 64
+MAX_HEADER_BYTES = 16 * 1024  # request line plus headers
 SESSION_TOKEN_BYTES = 32
 MAX_ACTIVE_WORKERS = 8
 SOCKET_TIMEOUT_SECONDS = 5.0
@@ -199,25 +208,51 @@ class _RelayServer(http.server.ThreadingHTTPServer):
     def __init__(self, relay: "LoopbackRelay", port: int, max_workers: int = MAX_ACTIVE_WORKERS) -> None:
         self.relay = relay
         self.slots = threading.BoundedSemaphore(max_workers)
+        self._accepted: dict[Any, float] = {}  # accepted socket -> monotonic accept time
+        self._accepted_lock = threading.Lock()
         super().__init__((LOOPBACK, port), _RelayHandler)
 
     def get_request(self) -> tuple[socket.socket, Any]:
         conn, addr = super().get_request()
+        with self._accepted_lock:
+            self._accepted[conn] = time.monotonic()  # the one deadline is counted from here
         conn.settimeout(self.relay.socket_timeout)  # a stalled read never blocks a worker forever
         return conn, addr
+
+    def accepted_at(self, request: Any) -> float:
+        with self._accepted_lock:
+            return self._accepted.get(request, time.monotonic())
+
+    def deadline_at(self, request: Any) -> float:
+        """The connection's single end-to-end deadline, fixed when it was accepted."""
+        return self.accepted_at(request) + self.relay.request_deadline
+
+    def close_request(self, request: Any) -> None:
+        with self._accepted_lock:
+            self._accepted.pop(request, None)
+        super().close_request(request)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         """Start a worker only while one of the bounded slots is free; otherwise answer 503."""
         if not self.slots.acquire(blocking=False):
             self.relay._record_refusal("relay_busy")
+            # The busy path (answer, shutdown, drain) ends by the accept-time deadline, cut to
+            # _BUSY_DRAIN_SECONDS after accept: this runs on the accept thread, so a client that
+            # trickles bytes must not be able to hold it.
+            deadline = min(self.deadline_at(request), self.accepted_at(request) + _BUSY_DRAIN_SECONDS)
             try:
+                # sendall: the timeout bounds the whole call, and never past the deadline.
+                request.settimeout(max(0.001, deadline - time.monotonic()))
                 request.sendall(_BUSY_RESPONSE)
                 request.shutdown(socket.SHUT_WR)
-                # Drain a little of what the client already sent (bounded in bytes and time), so
-                # closing does not reset the connection and discard the 503 on the client side.
-                request.settimeout(_BUSY_DRAIN_SECONDS)
+                # Drain a little of what the client already sent (bounded in bytes and absolute
+                # time), so closing does not reset the connection and discard the 503.
                 drained = 0
                 while drained < _BUSY_DRAIN_BYTES:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    request.settimeout(remaining)
                     chunk = request.recv(4096)
                     if not chunk:
                         break
@@ -261,6 +296,74 @@ class _RelayServer(http.server.ThreadingHTTPServer):
         return verdict.ok
 
 
+class _HeaderReader:
+    """The handler's ``rfile``: reads the request line and headers straight from the socket one
+    byte at a time, so nothing past the blank line that ends the headers is taken from the socket
+    (no read-ahead buffer can hold body bytes before the checks pass). Every read waits at most
+    the per-read timeout and never past the request's single deadline. Past ``MAX_HEADER_BYTES``
+    it returns no more data and sets ``overflow``; the handler then refuses with 431."""
+
+    def __init__(self, sock: socket.socket, deadline_at: float, read_timeout: float,
+                 limit: int = MAX_HEADER_BYTES, on_deadline: Callable[[], None] | None = None) -> None:
+        self._sock = sock
+        self._deadline_at = deadline_at
+        self._read_timeout = read_timeout
+        self._limit = limit
+        self._on_deadline = on_deadline
+        self.consumed = 0
+        self.overflow = False
+        self.closed = False
+
+    def _deadline_passed(self) -> TimeoutError:
+        if self._on_deadline is not None:
+            self._on_deadline()
+        return TimeoutError("request deadline passed")
+
+    def _recv(self, count: int) -> bytes:
+        """One socket read that waits at most the per-read timeout and never past the deadline."""
+        remaining = self._deadline_at - time.monotonic()
+        if remaining <= 0:
+            raise self._deadline_passed()
+        by_deadline = remaining < self._read_timeout
+        self._sock.settimeout(min(self._read_timeout, remaining))
+        try:
+            return self._sock.recv(count)
+        except TimeoutError:
+            if by_deadline:  # the wait ended at the request deadline, not at the per-read timeout
+                raise self._deadline_passed() from None
+            raise
+
+    def readline(self, size: int = -1) -> bytes:
+        line = bytearray()
+        while size < 0 or len(line) < size:
+            if self.consumed >= self._limit:
+                self.overflow = True
+                break
+            byte = self._recv(1)
+            if not byte:
+                break
+            self.consumed += 1
+            line += byte
+            if byte == b"\n":
+                break
+        return bytes(line)
+
+    def read_exact(self, length: int) -> bytes:
+        """The body, only after every check passed: exactly ``length`` bytes or fewer at EOF."""
+        chunks: list[bytes] = []
+        remaining = length
+        while remaining > 0:
+            chunk = self._recv(min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class _RelayHandler(http.server.BaseHTTPRequestHandler):
     server_version = "HelenRelay/1"
     sys_version = ""
@@ -271,14 +374,27 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
-        # One deadline for the whole request read (request line, headers, body). A client that
-        # trickles bytes under the per-read timeout is still cut off here.
         relay: LoopbackRelay = getattr(self.server, "relay")
-        self._deadline = threading.Timer(relay.request_deadline, self._expire)
+        # One end-to-end deadline, counted from accept: request line, headers, body, upstream call
+        # and response write. It is cancelled only in finish(); a client that trickles bytes under
+        # the per-read timeout, a slow upstream or a client that stops reading the response is cut
+        # off here.
+        self._deadline_at = getattr(self.server, "deadline_at")(self.request)
+        self._expired = threading.Event()
+        self._expire_lock = threading.Lock()
+        self._buffered_rfile = self.rfile  # never read: the byte-exact reader below replaces it
+        self.rfile = _HeaderReader(self.connection, self._deadline_at, relay.socket_timeout,
+                                   on_deadline=self._expire)
+        self._deadline = threading.Timer(max(0.0, self._deadline_at - time.monotonic()), self._expire)
         self._deadline.daemon = True
         self._deadline.start()
 
     def _expire(self) -> None:
+        """Deadline reached (timer or a read that found it passed): recorded once, socket shut."""
+        with self._expire_lock:
+            if self._expired.is_set():
+                return
+            self._expired.set()
         getattr(self.server, "relay")._record_refusal("request_timeout")
         try:
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -296,6 +412,9 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
             super().finish()
         except OSError:
             pass
+        buffered = getattr(self, "_buffered_rfile", None)
+        if buffered is not None:
+            buffered.close()
 
     def _send(self, status: int, body: bytes, headers: list[tuple[str, str]] | None = None) -> None:
         self.send_response(status)
@@ -312,9 +431,31 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
     def _refuse(self, verdict: Verdict) -> None:
         getattr(self.server, "relay")._record_refusal(verdict.code)
         self._send(verdict.status, json.dumps({"error": verdict.code}).encode("utf-8"))
+        self._discard_after_refusal()
+
+    def _discard_after_refusal(self) -> None:
+        """After the refusal is sent: end our side, then throw away (never parse or forward) what
+        the client had already sent, without waiting for more (non-blocking, bounded in bytes), so
+        closing does not reset the connection and lose the refusal."""
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.setblocking(False)
+            discarded = 0
+            while discarded < _BUSY_DRAIN_BYTES:
+                chunk = self.connection.recv(4096)
+                if not chunk:
+                    break
+                discarded += len(chunk)
+        except OSError:  # BlockingIOError: nothing more has arrived
+            pass
 
     def _dispatch(self) -> None:
         relay: LoopbackRelay = getattr(self.server, "relay")
+        reader: _HeaderReader = self.rfile
+        if reader.overflow:
+            self._refuse(_refuse(431, "headers_too_large"))
+            return
         confined = check_socket_confined(self.connection)
         if not confined.ok:
             self._refuse(confined)
@@ -331,19 +472,24 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
         # Only now, after authentication and the access recheck, is the body read.
         length = int(self.headers.get("Content-Length") or 0)
         try:
-            body = self.rfile.read(length) if length else b""
+            body = reader.read_exact(length) if length else b""
         except OSError:
             body = b""
+        relay._record_body_read(len(body))
         if len(body) != length:
             self._refuse(_refuse(400, "short_body"))
             return
-        self._stop_deadline()
+        # The deadline keeps running through the upstream call and the response write.
         forward = [(n, v) for n, v in headers if n.lower() not in _STRIP_UPSTREAM]
         try:
             response = relay.call_upstream(RelayRequest(self.command, self.path, forward, body))
         except Exception:  # an upstream failure never leaks details to the caller
             self._refuse(_refuse(502, "upstream_error"))
             return
+        if self._expired.is_set() or time.monotonic() >= self._deadline_at:
+            relay._record_refusal("upstream_late")  # the answer came after the deadline: dropped
+            return
+        self.connection.settimeout(max(0.001, min(relay.socket_timeout, self._deadline_at - time.monotonic())))
         self._send(response.status, response.body, response.headers)
 
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _dispatch
@@ -370,6 +516,7 @@ class LoopbackRelay:
         self.refusals: deque[str] = deque(maxlen=MAX_REFUSAL_LOG)
         self.refusal_count = 0
         self.upstream_calls = 0
+        self.body_bytes_read = 0  # body bytes taken from sockets, only ever after every check passed
         self._server = _RelayServer(self, port, max_workers)
         self.port: int = self._server.server_port
         self._thread: threading.Thread | None = None
@@ -383,6 +530,10 @@ class LoopbackRelay:
         with self._lock:
             self.refusals.append(code)
             self.refusal_count += 1
+
+    def _record_body_read(self, count: int) -> None:
+        with self._lock:
+            self.body_bytes_read += count
 
     def recheck_access(self) -> AccessDecision:
         with self._lock:
