@@ -35,7 +35,9 @@ Resource limits, so a stalled or hostile local client cannot wedge the relay:
   and capped at ``MAX_HEADER_BYTES``, so not one body byte leaves the socket before the headers are
   checked (bearer token, exact ``Host``, browser ``Origin`` and ``Sec-Fetch-Site``) and the
   private-access decision is rechecked. A refused request's body is never read, even when the
-  client sent it in the same packet as the headers.
+  client sent it in the same packet as the headers: the refusal is written, our side is shut
+  (``SHUT_WR``) and the socket is closed without draining, so no byte past the blank line that
+  ends the headers is ever taken from the socket.
 - Refusals are kept in a bounded ``deque`` (``MAX_REFUSAL_LOG``) plus a running total.
 """
 from __future__ import annotations
@@ -431,23 +433,18 @@ class _RelayHandler(http.server.BaseHTTPRequestHandler):
     def _refuse(self, verdict: Verdict) -> None:
         getattr(self.server, "relay")._record_refusal(verdict.code)
         self._send(verdict.status, json.dumps({"error": verdict.code}).encode("utf-8"))
-        self._discard_after_refusal()
+        self._end_after_refusal()
 
-    def _discard_after_refusal(self) -> None:
-        """After the refusal is sent: end our side, then throw away (never parse or forward) what
-        the client had already sent, without waiting for more (non-blocking, bounded in bytes), so
-        closing does not reset the connection and lose the refusal."""
+    def _end_after_refusal(self) -> None:
+        """After the refusal is written: flush it and end our side (FIN), then let the connection
+        close. Nothing more is read from the socket, so not one byte past the blank line that
+        ends the headers is ever taken from it. If the client still had unread bytes in flight,
+        closing may reset the connection; a client that sent a body it was not allowed to send
+        loses at most the refusal, never more."""
         try:
             self.wfile.flush()
             self.connection.shutdown(socket.SHUT_WR)
-            self.connection.setblocking(False)
-            discarded = 0
-            while discarded < _BUSY_DRAIN_BYTES:
-                chunk = self.connection.recv(4096)
-                if not chunk:
-                    break
-                discarded += len(chunk)
-        except OSError:  # BlockingIOError: nothing more has arrived
+        except OSError:
             pass
 
     def _dispatch(self) -> None:

@@ -188,7 +188,9 @@ jobs:
         env:
           PUBLISHER_PIN: ${{ vars.HELEN_SUITE_PUBLISHER_PIN }}
         run: |
-          if ! printf '%s' "$PUBLISHER_PIN" | grep -Eqx '[0-9a-f]{64}'; then
+          # Whole-string check: grep matches line by line, so a multi-line value holding one
+          # valid line would pass it. fullmatch over \A...\Z refuses any newline or extra text.
+          if ! python -I -B -c "import os, re, sys; sys.exit(0 if re.fullmatch(r'\A[0-9a-f]{64}\Z', os.environ.get('PUBLISHER_PIN', '')) else 1)"; then
             echo "::error::Set the repository variable HELEN_SUITE_PUBLISHER_PIN (64 lowercase hex SPKI SHA-256 of the suite catalog signer) before tagging a release. Public Setup never seeds hash-only."
             exit 1
           fi

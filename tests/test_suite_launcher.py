@@ -240,15 +240,168 @@ class SeedTests(TempCase):
         self.assertEqual(caught.exception.code, "descriptor_invalid")
         self.assertFalse((self.root / "versions").exists())
 
+    def current(self, root: Path | None = None) -> Path:
+        return (root or self.root) / "State" / "updater" / "current.json"
+
     def test_failed_pointer_write_fails_the_seed(self):
+        """Item 2: a failed first write leaves no current.json and removes the folder this seed promoted."""
         payload = self.payload("1.0.0")
         with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")):
             with self.assertRaises(OSError):
                 L.seed(self.root, payload)
-        self.assertFalse((self.root / "State" / "updater" / "current.json").exists())
+        self.assertFalse(self.current().exists())
+        self.assertFalse((self.root / "versions" / "1.0.0").exists())
+        self.assertEqual(list((self.root / ".staging").iterdir()), [])
+        cli = self.tmp / "cli"
         with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")):
-            self.assertEqual(L.main(["seed", "--install-root", str(self.tmp / "cli"), "--payload", str(payload)]),
-                             L.EXIT_ERROR)
+            self.assertEqual(L.main(["seed", "--install-root", str(cli), "--payload", str(payload)]), L.EXIT_ERROR)
+        self.assertFalse(self.current(cli).exists())
+        self.assertFalse((cli / "versions" / "1.0.0").exists())
+
+    def test_failed_repair_restores_the_prior_pointer_and_removes_only_the_new_folder(self):
+        """Item 2: a repair whose pointer write or read-back fails puts current.json back byte for
+        byte and removes the version folder it promoted; folders that existed before stay."""
+        L.seed(self.root, self.payload("1.0.0"))
+        prior = self.current().read_bytes()
+
+        def half_write_then_fail(layout, pointer):
+            layout.current.write_bytes(b'{"version":"2.0.0"')  # torn write, then the disk gives up
+            raise OSError("disk full (synthetic)")
+
+        def write_wrong_pointer(layout, pointer):
+            L._replace_current_bytes(layout, b'{"version":"9.9.9","catalog_sha256":"' + b"c" * 64 + b'"}\n')
+
+        for label, fake, error in (("write fails", half_write_then_fail, OSError),
+                                   ("read-back differs", write_wrong_pointer, L.LauncherError)):
+            with self.subTest(label):
+                with mock.patch.object(L, "write_pointer_atomic", fake):
+                    with self.assertRaises(error):
+                        L.seed(self.root, self.payload("2.0.0"))
+                self.assertEqual(self.current().read_bytes(), prior)
+                self.assertFalse((self.root / "versions" / "2.0.0").exists())
+                self.assertTrue((self.root / "versions" / "1.0.0" / "app" / "main.py").is_file())
+                self.assertEqual(sorted(p.name for p in (self.root / "versions").iterdir()), ["1.0.0"])
+                self.assertEqual(list((self.root / ".staging").iterdir()), [])
+        self.assertEqual(L.health(self.root, python=PYTHON)["version"], "1.0.0")
+
+    def test_failed_repair_never_deletes_a_folder_that_existed_before(self):
+        """Item 2: a reused versions\\<version> is not this seed's to remove; a damaged pointer
+        that could not be repaired is put back as it was."""
+        payload = self.payload("1.0.0")
+        L.seed(self.root, payload)
+        damaged = b'{"version":"9.9.9"}'
+        self.current().write_bytes(damaged)
+        with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")):
+            with self.assertRaises(OSError):
+                L.seed(self.root, payload)
+        self.assertEqual(self.current().read_bytes(), damaged)
+        L.verify_payload(self.root / "versions" / "1.0.0", expected_version="1.0.0")
+
+    def test_pointer_that_cannot_be_put_back_keeps_the_folder_it_names(self):
+        L.seed(self.root, self.payload("1.0.0"))
+        for label, failure in (("io", OSError("still full (synthetic)")),
+                               ("refused", L.Refused("link_refused", "synthetic"))):
+            with self.subTest(label):
+                version = "2.0.0" if label == "io" else "2.0.1"
+                with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")), \
+                        mock.patch.object(L, "_restore_pointer", side_effect=failure):
+                    with self.assertRaises(L.LauncherError) as caught:
+                        L.seed(self.root, self.payload(version))
+                self.assertEqual(caught.exception.code, "rollback_failed")
+                self.assertTrue((self.root / "versions" / version).is_dir())
+
+    def tamper_after_smoke(self, tamper):
+        """run_smoke that passes for real, then lets tamper(folder) change the smoked folder: the
+        window between the smoke run and activation."""
+        real = L.run_smoke
+
+        def smoke_then_tamper(folder, descriptor, **kw):
+            report = real(folder, descriptor, **kw)
+            tamper(Path(folder))
+            return report
+
+        return mock.patch.object(L, "run_smoke", smoke_then_tamper)
+
+    def test_descriptor_changed_after_smoke_is_never_activated(self):
+        """Item 4b: same inventory and catalog, different health_args written after the smoke run.
+        The last check compares the whole descriptor, so current.json is not touched."""
+        def rewrite_descriptor(folder):
+            doc = json.loads((folder / L.DESCRIPTOR_NAME).read_text(encoding="utf-8"))
+            doc["health_args"] = ["--health", "--deep"]
+            (folder / L.DESCRIPTOR_NAME).write_text(json.dumps(doc), encoding="utf-8")
+
+        L.seed(self.root, self.payload("1.0.0"))
+        prior = self.current().read_bytes()
+        with self.tamper_after_smoke(rewrite_descriptor):
+            with self.assertRaises(L.Refused) as caught:
+                L.seed(self.root, self.payload("2.0.0"), smoke=True, python=PYTHON)
+        self.assertEqual(caught.exception.code, "activation_refused")
+        self.assertEqual(self.current().read_bytes(), prior)
+        self.assertFalse((self.root / "versions" / "2.0.0").exists())
+
+    def test_signed_seed_checks_signer_and_membership_again_before_activation(self):
+        """Item 4b: a signed seed re-runs the catalog signer and membership check on the promoted
+        versions\\<version> tree. A stand-in trust module accepts only the bytes it first saw."""
+        seen: dict[str, tuple[str, str]] = {}
+        roots: list[Path] = []
+
+        def membership(catalog, root, pins, now=None, descriptor=None):
+            roots.append(Path(root))
+            got = (L.sha256_file(Path(catalog)), L.sha256_file(Path(root) / descriptor))
+            first = seen.setdefault("first", got)
+            return SimpleNamespace(accepted=got == first, code="not_in_catalog", message="member changed")
+
+        trust = SimpleNamespace(verify_catalog_bundle=membership)
+        report = L.seed(self.root, self.payload("1.0.0"), publisher_pins=["a" * 64], trust=trust)
+        self.assertEqual(report["status"], "seeded")
+        self.assertIn(self.root / "versions" / "1.0.0", roots)  # the promoted tree itself was checked
+        prior = self.current().read_bytes()
+
+        target = self.root / "versions" / "2.0.0"
+        for label, tamper in (
+                ("descriptor", lambda f: (f / L.DESCRIPTOR_NAME).write_bytes(
+                    (f / L.DESCRIPTOR_NAME).read_bytes().replace(b'"--health"', b'"--health-x"'))),
+                ("catalog", lambda f: (f / L.CATALOG_NAME).write_bytes(b"re-signed elsewhere"))):
+            with self.subTest(label):
+                seen.clear()
+                roots.clear()
+                real_read = L.read_pointer
+                done: list[bool] = []
+
+                def tamper_once_promoted(layout, tamper=tamper):
+                    # The first pointer read happens after promotion, before the last check.
+                    if not done and target.is_dir():
+                        done.append(True)
+                        tamper(target)
+                    return real_read(layout)
+
+                with mock.patch.object(L, "read_pointer", tamper_once_promoted):
+                    with self.assertRaises(L.Refused) as caught:
+                        L.seed(self.root, self.payload("2.0.0"), publisher_pins=["a" * 64], trust=trust)
+                self.assertEqual(done, [True])
+                self.assertEqual(caught.exception.code, "activation_refused")
+                self.assertIn(target, roots)
+                self.assertEqual(self.current().read_bytes(), prior)
+                self.assertFalse(target.exists())
+
+    def test_reused_tree_changed_after_smoke_is_never_activated(self):
+        """Item 4b: a reused versions\\<version> is checked again after its smoke run as well."""
+        payload = self.payload("1.0.0")
+        L.seed(self.root, payload)
+        L.write_pointer_atomic(L.Layout(self.root), L.Pointer("1.0.0", "d" * 64))  # needs repair
+        prior = self.current().read_bytes()
+
+        def swap_entry(folder):
+            doc = json.loads((folder / L.DESCRIPTOR_NAME).read_text(encoding="utf-8"))
+            doc["smoke_args"] = ["--smoke", "--other"]
+            (folder / L.DESCRIPTOR_NAME).write_text(json.dumps(doc), encoding="utf-8")
+
+        with self.tamper_after_smoke(swap_entry):
+            with self.assertRaises(L.Refused) as caught:
+                L.seed(self.root, payload, smoke=True, python=PYTHON)
+        self.assertEqual(caught.exception.code, "activation_refused")
+        self.assertEqual(self.current().read_bytes(), prior)
+        self.assertTrue((self.root / "versions" / "1.0.0").is_dir())  # existed before: never deleted
 
     def test_smoke_runs_on_the_staged_candidate_before_activation(self):
         report = L.seed(self.root, self.payload("1.0.0"), smoke=True, python=PYTHON)

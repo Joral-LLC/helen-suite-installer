@@ -56,8 +56,10 @@ line on stderr and exit 70.
 ``seed`` installs ``versions\\<version>`` from a verified payload and writes the first pointer. A
 valid pointer to a newer installed version is preserved on repair or reinstall, but only after its
 descriptor, hashes and (for a signed seed) signer verify again. ``seed`` fails closed: a missing
-payload, a refused check, a failed pre-activation smoke (``--smoke``) or a failed ``current.json``
-write exits non-zero and leaves the previous pointer as it was. ``verify`` checks a candidate
+payload, a refused check, a failed pre-activation smoke (``--smoke``), a failed last check of the
+version folder right before activation, or a failed ``current.json`` write or read-back exits
+non-zero, puts the previous ``current.json`` back byte for byte (or removes it when there was none)
+and removes a version folder that run promoted. ``verify`` checks a candidate
 payload (and smoke-runs it with ``--smoke``) without installing anything, so Setup can refuse a
 bad payload before it copies a file. ``launch`` and
 ``health`` follow ``current.json`` on every run, so shortcuts and the updater's post-switch health
@@ -498,10 +500,13 @@ def ctypes_handle_type() -> Any:
 
 def write_pointer_atomic(layout: Layout, pointer: Pointer) -> None:
     """Write a sibling temp file, flush it to disk, then replace current.json in one rename."""
+    _replace_current_bytes(layout, (json.dumps(pointer.as_json(), separators=(",", ":")) + "\n").encode("ascii"))
+
+
+def _replace_current_bytes(layout: Layout, data: bytes) -> None:
     layout.updater.mkdir(parents=True, exist_ok=True)
     check_no_links(layout.updater)
     temp = layout.updater / f".current.{secrets.token_hex(6)}.tmp"
-    data = (json.dumps(pointer.as_json(), separators=(",", ":")) + "\n").encode("ascii")
     try:
         with open(temp, "xb") as handle:
             handle.write(data)
@@ -511,6 +516,29 @@ def write_pointer_atomic(layout: Layout, pointer: Pointer) -> None:
     finally:
         if temp.exists():
             temp.unlink()
+
+
+def _snapshot_pointer(layout: Layout) -> bytes | None:
+    """current.json byte for byte as it is now (None when it does not exist), so a failed
+    activation can put it back exactly."""
+    if is_link(layout.current):
+        raise Refused("link_refused", "current.json is a link or reparse point")
+    try:
+        with open(layout.current, "rb") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _restore_pointer(layout: Layout, prior: bytes | None) -> None:
+    """Put current.json back as it was before this seed: the same bytes in one rename, or no file."""
+    if prior is not None:
+        _replace_current_bytes(layout, prior)
+        return
+    try:
+        os.unlink(layout.current)
+    except FileNotFoundError:
+        pass
 
 
 def updater_platform(root: Path) -> dict[str, Any]:
@@ -571,13 +599,46 @@ def _pointer_target_ok(version_dir: Path, pointer: Pointer, publisher_pins: Sequ
     return True
 
 
+def _verify_before_activation(target: Path, descriptor: Descriptor, catalog_sha: str,
+                              publisher_pins: Sequence[str] = (), *, release: bool = False, trust: Any = None,
+                              now: int | None = None) -> None:
+    """The last check before current.json may name versions\\<version>, promoted now or reused:
+    a real folder whose whole descriptor (entry point, smoke and health arguments, inventory)
+    equals the authenticated one, whose files and catalog match their SHA-256 and, for a signed
+    seed, whose catalog signer and membership verify again on this folder."""
+    if not target.is_dir() or is_link(target):
+        raise Refused("activation_refused", f"versions\\{descriptor.version} is missing or is a link")
+    try:
+        have, have_cat = check_payload(target, publisher_pins, release=release, trust=trust, now=now,
+                                       expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
+    except LauncherError as exc:
+        raise Refused("activation_refused", f"versions\\{descriptor.version} failed its last check before "
+                                            f"activation ({exc.code}: {exc})") from exc
+    if have != descriptor or not hmac.compare_digest(have_cat, catalog_sha):
+        raise Refused("activation_refused", f"versions\\{descriptor.version} no longer matches the authenticated "
+                                            "descriptor; current.json was not changed")
+
+
+def _discard_promoted(layout: Layout, target: Path) -> None:
+    """Remove a versions\\<version> folder this seed promoted. It is moved into .staging first, so a
+    partly deleted folder never stays under versions\\ looking like an installed version."""
+    doomed = layout.staging / f"rollback-{secrets.token_hex(6)}"
+    try:
+        os.rename(target, doomed)
+    except OSError:
+        doomed = target
+    shutil.rmtree(doomed, ignore_errors=True)
+
+
 def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (), trust: Any = None,
          now: int | None = None, consume_payload: bool = False, release: bool = False, smoke: bool = False,
          python: Path | None = None) -> dict[str, Any]:
     """Install versions\\<version> from a verified payload and seed current.json (never downgrading
-    a valid newer pointer). Fails closed: a missing payload, a refused check, a failed smoke or a
-    failed pointer write raises, and the previous pointer is left as it was. ``smoke`` runs the
-    candidate's smoke_args from its staged copy before the folder is promoted or activated."""
+    a valid newer pointer). Fails closed: a missing payload, a refused check, a failed smoke, a
+    failed last check before activation, or a failed pointer write or read-back raises. current.json
+    is then put back byte for byte (or removed when there was none), and a versions\\<version>
+    folder this call promoted is removed; a folder that existed before is never deleted. ``smoke``
+    runs the candidate's smoke_args from its staged copy before the folder is promoted or activated."""
     layout = Layout(Path(os.path.abspath(str(install_root))))
     payload = Path(os.path.abspath(str(payload)))
     check_no_links(layout.root)
@@ -590,6 +651,7 @@ def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (
     smoked: dict[str, Any] | None = None
     with InstallLock(layout.lock):
         check_no_links(layout.versions)
+        promoted = False  # True only once this call has renamed its staged copy to versions\<version>
         if os.path.lexists(target):
             if not _same_tree(target, descriptor, catalog_sha, publisher_pins, release=release, trust=trust, now=now):
                 raise Refused("version_conflict", f"versions\\{descriptor.version} already exists with different "
@@ -609,28 +671,48 @@ def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (
                     smoked = run_smoke(staged, descriptor, install_root=layout.root, python=python)
                     verify_payload(staged, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
                 os.rename(staged, target)  # same volume; fails rather than replace an existing folder
+                promoted = True
             finally:
                 if staged.exists():
                     shutil.rmtree(staged, ignore_errors=True)
             installed = "installed"
-        verify_payload(target, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha,
-                       release=signed)
-        status = "seeded"
+        keep_promoted = False  # set only when current.json could not be put back and may name target
         try:
-            existing = read_pointer(layout)
-        except Refused:
-            existing = None  # a damaged pointer is repaired with the installed version
-        if existing is not None:
-            if existing == candidate:
-                status = "unchanged"
-            elif canonical_version(existing.version) > canonical_version(candidate.version) and _pointer_target_ok(
-                    layout.versions / existing.version, existing, publisher_pins, release=release, trust=trust,
-                    now=now):
-                status = "preserved_newer"  # kept only after its descriptor, hashes and signer verify
-        if status == "seeded":
-            write_pointer_atomic(layout, candidate)
-            if read_pointer(layout) != candidate:
-                raise LauncherError("pointer_write_failed", "current.json does not hold the seeded version")
+            status = "seeded"
+            try:
+                existing = read_pointer(layout)
+            except Refused:
+                existing = None  # a damaged pointer is repaired with the installed version
+            if existing is not None:
+                if existing == candidate:
+                    status = "unchanged"
+                elif canonical_version(existing.version) > canonical_version(candidate.version) and \
+                        _pointer_target_ok(layout.versions / existing.version, existing, publisher_pins,
+                                           release=release, trust=trust, now=now):
+                    status = "preserved_newer"  # kept only after its descriptor, hashes and signer verify
+            # Last check, right before current.json can change: the tree that would go live still
+            # matches the authenticated descriptor and, for a signed seed, its signed catalog.
+            _verify_before_activation(target, descriptor, catalog_sha, publisher_pins, release=release,
+                                      trust=trust, now=now)
+            if status == "seeded":
+                prior = _snapshot_pointer(layout)
+                try:
+                    write_pointer_atomic(layout, candidate)
+                    if read_pointer(layout) != candidate:
+                        raise LauncherError("pointer_write_failed", "current.json does not hold the seeded version")
+                except BaseException:
+                    try:
+                        _restore_pointer(layout, prior)
+                    except (OSError, LauncherError) as exc:
+                        keep_promoted = True  # never leave current.json naming a folder that was removed
+                        reason = getattr(exc, "strerror", None) or exc
+                        raise LauncherError("rollback_failed", "the seed failed and current.json could not be "
+                                                               f"put back ({reason})") from exc
+                    raise
+        except BaseException:
+            if promoted and not keep_promoted:
+                _discard_promoted(layout, target)
+            raise
     if consume_payload:
         shutil.rmtree(payload, ignore_errors=True)
     active = read_pointer(layout)

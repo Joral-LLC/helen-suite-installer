@@ -16,6 +16,8 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -330,7 +332,44 @@ class LayoutParityTests(TempCase):
         for ln in iscc_release:
             self.assertIn("/DPublisherPin=", ln)
         self.assertIn("HELEN_SUITE_PUBLISHER_PIN", workflow)
-        self.assertIn("grep -Eqx '[0-9a-f]{64}'", workflow)
+        self.assertNotIn("grep -Eqx '[0-9a-f]{64}'", workflow)  # line-oriented: passes a multi-line value
+        self.assertIn(r"re.fullmatch(r'\A[0-9a-f]{64}\Z'", self.publisher_pin_check())
+
+    def publisher_pin_check(self) -> str:
+        """The Python program the 'Check suite publisher pin' step runs with python -I -B -c."""
+        workflow = support.WORKFLOW_FILE.read_text(encoding="utf-8")
+        step = workflow[workflow.index("- name: Check suite publisher pin"):]
+        step = step[:step.index("\n      - name:")]
+        self.assertIn("PUBLISHER_PIN: ${{ vars.HELEN_SUITE_PUBLISHER_PIN }}", step)
+        programs = re.findall(r'python -I -B -c "([^"]*)"', step)
+        self.assertEqual(len(programs), 1, step)
+        # Inside bash double quotes only $, `, " and \ followed by one of those (or a newline) are
+        # special; the program uses none, so bash hands it to Python unchanged.
+        self.assertIsNone(re.search(r'[$`]|\\[$`"\\\n]', programs[0]), programs[0])
+        return programs[0]
+
+    def test_publisher_pin_check_validates_the_whole_string(self):
+        """Item 4a: a multi-line pin holding one valid 64-hex line is refused, as is any newline."""
+        program = self.publisher_pin_check()
+        good = "0123456789abcdef" * 4
+
+        def accepted(pin: str) -> bool:
+            env = {k: v for k, v in os.environ.items() if k != "PUBLISHER_PIN"}
+            env["PUBLISHER_PIN"] = pin
+            proc = subprocess.run([sys.executable, "-I", "-B", "-c", program], env=env, capture_output=True,
+                                  timeout=60, check=False)
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
+            return proc.returncode == 0
+
+        self.assertTrue(accepted(good))
+        for label, pin in (("multi-line, one valid line first", good + "\nnot-a-pin"),
+                           ("multi-line, one valid line last", "junk\n" + good),
+                           ("two valid lines", good + "\n" + good), ("trailing newline", good + "\n"),
+                           ("trailing CRLF", good + "\r\n"), ("leading newline", "\n" + good),
+                           ("uppercase", good.upper()), ("63 hex", good[:-1]), ("65 hex", good + "0"),
+                           ("spaces", f" {good} "), ("empty", ""), ("non-ASCII digit", good[:-1] + "١")):
+            with self.subTest(label):
+                self.assertFalse(accepted(pin))
 
     def test_required_files_cover_runtime_launcher_and_mcp_entrypoints(self):
         required = set(LAYOUT.required_files)
@@ -449,6 +488,32 @@ class PayloadCheckTests(TempCase):
             self.assertTrue(BR.is_private_material(name), name)
         for name in ("hope.txt", "my-org-pack", "entitlements.json.example", "hopeful.py"):
             self.assertFalse(BR.is_private_material(name), name)
+
+    def test_private_material_inside_a_transient_folder_is_refused(self):
+        """Item 4c: transient folders are pruned from the stage, but only after the private
+        material scan has looked inside them; a hidden *.hope or entitlements.json fails the build."""
+        cases = ["launcher/__pycache__/team.hope", "modules/3d-engine/__pycache__/entitlements.json",
+                 "ui/.git/objects/Entitlements.JSON", "suite-payload/app/.pytest_cache/v/org-pack.zip",
+                 "gut-layer/.vscode/deep/er/x.HOPE", "__pycache__/org-pack/readme.txt"]
+        for rel in cases:
+            with self.subTest(rel=rel):
+                payload = self.payload(f"p-{len(list(self.tmp.iterdir()))}")
+                put(payload, rel, "private\n")
+                out = self.tmp / f"out-{len(list(self.tmp.iterdir()))}"
+                code, report = self.build(payload, out)
+                self.assert_refused(code, report, "unsafe-input")
+                self.assertIn("private organization material", report["error"]["message"])
+                self.assert_out_clean(out)
+        payload = self.payload("both")
+        put(payload, "launcher/__pycache__/team.hope", "private\n")
+        put(payload, "launcher/__pycache__/entitlements.json", "{}\n")
+        with self.assertRaisesRegex(BR.UnsafeInputError, "private organization material"):
+            BR.collect_tree(payload, "payload")
+        # The same transient folder without private material is still dropped quietly.
+        shutil.rmtree(payload / "launcher" / "__pycache__")
+        put(payload, "launcher/__pycache__/cache.pyc", "x")
+        code, report = self.build(payload, self.tmp / "out-clean")
+        self.assertEqual(code, 0, report)
 
     def test_manifest_naming_a_private_org_pack_is_refused(self):
         doc = manifest_doc()

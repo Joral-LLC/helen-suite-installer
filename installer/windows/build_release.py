@@ -1051,6 +1051,21 @@ def is_private_material(name: str) -> bool:
             or folded.endswith(PRIVATE_MATERIAL_SUFFIXES))
 
 
+def refuse_private_material(root: Path, label: str, onerror: Callable[[OSError], None]) -> None:
+    """Refuse private organization material anywhere under root, before anything is pruned: the
+    walk enters transient folders (__pycache__, .git and the rest) too, so a *.hope file, Org Pack
+    or entitlements.json hidden in one fails the build instead of being dropped without a word.
+    It does not enter links or junctions; collect_tree refuses those itself."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=False):
+        base = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            if is_private_material(name):
+                raise UnsafeInputError(f"{label}: {shown_name((base / name).relative_to(root).as_posix())} is private "
+                                       "organization material (*.hope, org-pack, org-pack.*, entitlements.json); a "
+                                       "public build never carries it")
+        dirnames[:] = [name for name in dirnames if not _is_link(base / name)]
+
+
 def collect_tree(root: Path, label: str) -> Tree:
     """Walk root without following links. Refuses links, junctions, special files, names Windows
     cannot store, case-insensitive duplicates and private keys; drops transient and secret files.
@@ -1074,14 +1089,10 @@ def collect_tree(root: Path, label: str) -> Tree:
         raise IOFailure(f"cannot list a {label} folder ({where}): {os_reason(exc)}; the build "
                         "stops instead of leaving its files out") from exc
 
+    refuse_private_material(root, label, unreadable)
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable, followlinks=False):
         base = Path(dirpath)
         keep: list[str] = []
-        for name in (*dirnames, *filenames):
-            if is_private_material(name):
-                raise UnsafeInputError(f"{label}: {shown_name((base / name).relative_to(root).as_posix())} is private "
-                                       "organization material (*.hope, org-pack, org-pack.*, entitlements.json); a "
-                                       "public build never carries it")
         for name in sorted(dirnames):
             path = base / name
             rel = check_relpath(path.relative_to(root).as_posix(), label)

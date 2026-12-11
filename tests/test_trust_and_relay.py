@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import entitlement_fixtures as F
 import support
@@ -421,6 +422,62 @@ class RelayBoundaryTests(RelayCase):
         self.decision.next = Decision(False, "revoked")  # access recheck refuses too, body unread
         status, _ = self.request("POST", "/v1/run", body=body)
         self.assertEqual(status, 403)
+        self.assertEqual(self.relay.body_bytes_read, 0)
+
+    def test_refusal_takes_zero_bytes_past_the_headers_from_the_socket(self):
+        """Item 5: every socket read on the relay's side of a refused connection is counted. Headers
+        and body go in ONE sendall; the relay must recv exactly the header block and nothing after
+        CRLFCRLF: no body read and no drain after the refusal."""
+        body = b"B" * 4096
+        cases = {
+            "unauthorized": ([("Host", self.host), ("Authorization", "Bearer wrong")], len(body), 401),
+            "no bearer": ([("Host", self.host)], len(body), 401),
+            "wrong host": ([("Host", f"localhost:{self.port}"), ("Authorization", self.auth)], len(body), 421),
+            "cross origin": ([("Host", self.host), ("Authorization", self.auth), ("Origin", "http://example.test"),
+                              ("Sec-Fetch-Site", "cross-site")], len(body), 403),
+            "oversized": ([("Host", self.host), ("Authorization", self.auth)], R.MAX_BODY_BYTES + 1, 413),
+            "access revoked": ([("Host", self.host), ("Authorization", self.auth)], len(body), 403),
+        }
+        port = self.port
+        lock = threading.Lock()
+        taken: list[int] = []
+        real_recv = socket.socket.recv
+
+        def counting_recv(sock, *args):
+            data = real_recv(sock, *args)
+            try:
+                relay_side = sock.getsockname()[1] == port
+            except OSError:
+                relay_side = False
+            if relay_side:
+                with lock:
+                    taken.append(len(data))
+            return data
+
+        server = self.relay._server
+        for label, (headers, length, expected) in cases.items():
+            with self.subTest(label):
+                if label == "access revoked":
+                    self.decision.next = Decision(False, "revoked")
+                lines = ["POST /v1/run HTTP/1.1"] + [f"{k}: {v}" for k, v in headers] + [f"Content-Length: {length}"]
+                head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+                with lock:
+                    taken.clear()
+                with mock.patch.object(socket.socket, "recv", counting_recv):
+                    status, _ = self.raw(head + body)
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:  # wait until the relay has closed the connection
+                        with server._accepted_lock:
+                            if not server._accepted:
+                                break
+                        time.sleep(0.01)
+                self.assertEqual(status, expected)
+                with server._accepted_lock:
+                    self.assertEqual(server._accepted, {})
+                with lock:
+                    self.assertEqual(sum(taken), len(head), f"{label}: bytes taken past CRLFCRLF")
+                    self.assertNotIn(0, taken[:-1])
+        self.assertEqual(self.calls, [])
         self.assertEqual(self.relay.body_bytes_read, 0)
 
     def test_header_block_is_capped(self):
