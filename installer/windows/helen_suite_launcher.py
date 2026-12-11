@@ -641,6 +641,28 @@ def _rename_retrying(src: Path, dst: Path) -> None:
             time.sleep(delay)
 
 
+def _remove_staged(staged: Path, primary: BaseException | None) -> None:
+    """Delete a seed's staged copy and say so when that fails. With a primary error already in
+    flight, its code and type are kept and ``; staging cleanup failed (<name>): <error>`` is added
+    to its message; with none, ``staging_cleanup_failed`` is raised."""
+    if not os.path.lexists(staged):
+        return
+    try:
+        shutil.rmtree(staged)
+    except OSError as exc:
+        if not os.path.lexists(staged):
+            return
+        note = f"staging cleanup failed ({staged.name}): {exc}"
+        if primary is None:
+            raise LauncherError("staging_cleanup_failed", note) from exc
+        if isinstance(primary, LauncherError):
+            primary.args = (f"{primary}; {note}", *primary.args[1:])
+        elif isinstance(primary, OSError) and primary.strerror is not None:
+            primary.strerror = f"{primary.strerror}; {note}"
+        else:
+            primary.add_note(note)
+
+
 def _discard_promoted(layout: Layout, target: Path) -> None:
     """Remove a versions\\<version> folder this seed promoted. It is moved into .staging first, so a
     partly deleted folder never stays under versions\\ looking like an installed version. Fails
@@ -706,9 +728,14 @@ def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (
                 # retried; a lasting one is file_locked, with nothing promoted and current.json untouched.
                 _rename_retrying(staged, target)
                 promoted = True
-            finally:
-                if staged.exists():
-                    shutil.rmtree(staged, ignore_errors=True)
+            except BaseException as primary:
+                _remove_staged(staged, primary)  # keeps primary's code and type; adds any cleanup failure
+                raise
+            try:
+                _remove_staged(staged, None)  # normally gone already: the rename moved it
+            except LauncherError:
+                _discard_promoted(layout, target)  # nothing activated; leave nothing half-installed
+                raise
             installed = "installed"
         keep_promoted = False  # set only when current.json could not be put back and may name target
         try:

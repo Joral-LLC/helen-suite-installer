@@ -403,6 +403,7 @@ class SeedTests(TempCase):
         """Item 2: once the lock is released, current.json is never read again, so an I/O error
         there cannot report a failure after activation was committed."""
         released: list[bool] = []
+        reads = {"locked": 0, "after": 0}
         real_exit, real_read = L.InstallLock.__exit__, L.read_pointer
 
         def exit_lock(lock, *exc):
@@ -411,24 +412,112 @@ class SeedTests(TempCase):
 
         def read(layout):
             if released:
+                reads["after"] += 1
                 raise OSError("volume gone (synthetic)")
+            reads["locked"] += 1
             return real_read(layout)
 
+        def seed_with_both_faults(version: str) -> dict:
+            """Both post-lock faults armed for this one seed: read_pointer fails once the lock is
+            released, and updater_platform raises."""
+            released.clear()
+            platform = mock.Mock(side_effect=OSError("volume gone (synthetic)"))
+            with mock.patch.object(L, "updater_platform", platform):
+                report = L.seed(self.root, self.payload(version))
+            self.assertEqual(released, [True])
+            self.assertEqual(platform.call_count, 1)
+            return report
+
+        def settled(version: str) -> dict:
+            return {"version": version,
+                    "catalog_sha256": L.sha256_file(self.root / "versions" / version / L.CATALOG_NAME)}
+
         with mock.patch.object(L.InstallLock, "__exit__", exit_lock), mock.patch.object(L, "read_pointer", read):
-            first = L.seed(self.root, self.payload("1.0.0"))
-            released.clear()
-            newer = L.seed(self.root, self.payload("2.0.0"))
-            released.clear()
-            kept = L.seed(self.root, self.payload("1.0.0"))
-            released.clear()
-            with mock.patch.object(L, "updater_platform", side_effect=OSError("volume gone (synthetic)")):
-                same = L.seed(self.root, self.payload("2.0.0"))
-        self.assertEqual((first["status"], first["active"]["version"]), ("seeded", "1.0.0"))
-        self.assertEqual((newer["status"], newer["active"]["version"]), ("seeded", "2.0.0"))
-        self.assertEqual((kept["status"], kept["active"]["version"]), ("preserved_newer", "2.0.0"))
-        self.assertEqual((same["status"], same["active"]["version"]), ("unchanged", "2.0.0"))
-        self.assertEqual(same["platform"], {"supported": False, "reason": "volume_unreadable"})
-        self.assertEqual(self.pointer(), newer["active"])
+            cases = [("seeded", seed_with_both_faults("1.0.0"), "1.0.0"),
+                     ("seeded", seed_with_both_faults("2.0.0"), "2.0.0"),
+                     ("preserved_newer", seed_with_both_faults("1.0.0"), "2.0.0"),
+                     ("unchanged", seed_with_both_faults("2.0.0"), "2.0.0")]
+        for status, report, active in cases:
+            with self.subTest(status=status, active=active):
+                self.assertEqual(report["status"], status)
+                self.assertEqual(report["active"], settled(active))
+                self.assertEqual(report["platform"], {"supported": False, "reason": "volume_unreadable"})
+        self.assertEqual(reads["after"], 0)  # current.json is never read once the lock is released
+        self.assertGreater(reads["locked"], 0)
+        self.assertEqual(self.pointer(), settled("2.0.0"))
+
+    def test_staging_cleanup_failure_is_added_to_the_primary_error(self):
+        """A lasting lock on promotion (file_locked) whose staged copy also cannot be deleted keeps
+        file_locked and names the cleanup failure in its message; nothing is promoted."""
+        L.seed(self.root, self.payload("1.0.0"))
+        prior = self.current().read_bytes()
+        real_rmtree = L.shutil.rmtree
+        refused: list[str] = []
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name.startswith("seed-") and not kwargs.get("ignore_errors"):
+                refused.append(Path(path).name)
+                raise PermissionError(13, "Access is denied (synthetic)", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        (p1, p2), tries, _ = self.lock_promotion(failures=99)
+        with p1, p2, mock.patch.object(L.shutil, "rmtree", rmtree):
+            with self.assertRaises(L.LauncherError) as caught:
+                L.seed(self.root, self.payload("2.0.0"))
+        self.assertEqual(caught.exception.code, "file_locked")
+        self.assertEqual(len(tries), 4)
+        self.assertEqual(len(refused), 1)
+        message = str(caught.exception)
+        self.assertIn("still locked after 3 retries", message)
+        self.assertIn(f"; staging cleanup failed ({refused[0]}): ", message)
+        self.assertIn("Access is denied (synthetic)", message)
+        self.assertEqual(self.current().read_bytes(), prior)
+        self.assertFalse((self.root / "versions" / "2.0.0").exists())
+        self.assertTrue((self.root / ".staging" / refused[0]).is_dir())  # the leftover is reported, not hidden
+
+    def test_staging_cleanup_failure_without_a_primary_error_is_its_own_refusal(self):
+        """With no error in flight, a staged copy that cannot be deleted is staging_cleanup_failed;
+        the version it promoted is removed again and current.json is untouched."""
+        L.seed(self.root, self.payload("1.0.0"))
+        prior = self.current().read_bytes()
+        real_rmtree, real_rename = L.shutil.rmtree, L._rename_retrying
+
+        def copy_instead(src, dst):  # promotion that leaves the staged copy behind; other moves are real
+            if not Path(src).name.startswith("seed-"):
+                return real_rename(src, dst)
+            L.shutil.copytree(src, dst)
+            return None
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name.startswith("seed-"):
+                raise PermissionError(13, "Access is denied (synthetic)", str(path))
+            return real_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(L, "_rename_retrying", copy_instead), mock.patch.object(L.shutil, "rmtree", rmtree):
+            with self.assertRaises(L.LauncherError) as caught:
+                L.seed(self.root, self.payload("2.0.0"))
+        self.assertEqual(caught.exception.code, "staging_cleanup_failed")
+        self.assertIn("staging cleanup failed (seed-", str(caught.exception))
+        self.assertEqual(self.current().read_bytes(), prior)
+        self.assertFalse((self.root / "versions" / "2.0.0").exists())
+
+    def test_staging_cleanup_note_on_other_primary_errors(self):
+        staged = self.tmp / "seed-x"
+        staged.mkdir()
+        failing = mock.patch.object(L.shutil, "rmtree", side_effect=PermissionError(13, "denied (synthetic)"))
+        with failing:
+            refused = L.Refused("smoke_failed", "candidate failed")
+            L._remove_staged(staged, refused)
+            io = OSError(28, "No space left (synthetic)")
+            L._remove_staged(staged, io)
+            other = KeyboardInterrupt()
+            L._remove_staged(staged, other)
+        self.assertEqual(refused.code, "smoke_failed")
+        self.assertIsInstance(refused, L.Refused)
+        self.assertEqual(str(refused), "candidate failed; staging cleanup failed (seed-x): [Errno 13] denied (synthetic)")
+        self.assertIn("; staging cleanup failed (seed-x)", str(io))
+        self.assertEqual(io.errno, 28)
+        self.assertEqual(other.__notes__, ["staging cleanup failed (seed-x): [Errno 13] denied (synthetic)"])
 
     def tamper_after_smoke(self, tamper):
         """run_smoke that passes for real, then lets tamper(folder) change the smoked folder: the
