@@ -32,20 +32,33 @@ VERSION = {version!r}
 if sys.argv[1:] == ["--health"]:
     print(json.dumps({{"version": {reported!r}}}))
     sys.exit({health_rc})
+if sys.argv[1:] == ["--smoke"]:
+    print(json.dumps({{"version": {smoke_reported!r}}}))
+    sys.exit({smoke_rc})
 sys.exit({launch_rc})
 """
 
 
 def make_payload(folder: Path, version: str, *, launch_rc: int = 0, reported: str | None = None,
-                 health_rc: int = 0, catalog: bytes | None = None) -> Path:
+                 health_rc: int = 0, catalog: bytes | None = None, smoke_rc: int = 0,
+                 smoke_reported: str | None = None, smoke_args: tuple[str, ...] = ("--smoke",),
+                 health_args: tuple[str, ...] = ("--health",)) -> Path:
     (folder / "app").mkdir(parents=True, exist_ok=True)
     (folder / "app" / "main.py").write_text(
-        ENTRY.format(version=version, reported=reported or version, health_rc=health_rc, launch_rc=launch_rc),
+        ENTRY.format(version=version, reported=reported or version, health_rc=health_rc, launch_rc=launch_rc,
+                     smoke_rc=smoke_rc, smoke_reported=smoke_reported or version),
         encoding="utf-8")
     (folder / "app" / "data.txt").write_text(f"payload {version}\n", encoding="utf-8")
     (folder / L.CATALOG_NAME).write_bytes(catalog or f"synthetic catalog {version}".encode("ascii"))
-    L.make_descriptor(folder, version, "app/main.py", health_args=["--health"])
+    L.make_descriptor(folder, version, "app/main.py", smoke_args=smoke_args, health_args=health_args)
     return folder
+
+
+def accept_all(*a, **k):
+    return SimpleNamespace(accepted=True)
+
+
+TRUST_OK = SimpleNamespace(verify_catalog_bundle=accept_all)
 
 
 class TempCase(unittest.TestCase):
@@ -102,6 +115,22 @@ class DescriptorTests(TempCase):
                 mutate(bad)
                 with self.assertRaises(L.Refused):
                     L.parse_descriptor(bad)
+
+    def test_smoke_and_health_args_are_non_empty_distinct_string_lists(self):
+        """Elder Ruling 1: descriptor validator for smoke_args and health_args."""
+        base = json.loads((self.payload("1.0.0") / L.DESCRIPTOR_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((base["smoke_args"], base["health_args"]), (["--smoke"], ["--health"]))
+        L.parse_descriptor(base, release=True)
+        bad = [([], ["--health"]), (["--smoke"], []), ([""], ["--health"]), (["--smoke"], [""]),
+               (["--x"], ["--x"]), ("--smoke", ["--health"]), ([1], ["--health"]), (None, ["--health"])]
+        for smoke, health in bad:
+            with self.subTest(smoke=smoke, health=health):
+                with self.assertRaises(L.Refused):
+                    L.parse_descriptor({**base, "smoke_args": smoke, "health_args": health})
+        local = {**base, "smoke_args": ["--self-test"], "health_args": ["--health", "--quick"]}
+        L.parse_descriptor(local)  # a local build may choose its own distinct lists
+        with self.assertRaisesRegex(L.Refused, "release descriptor"):
+            L.parse_descriptor(local, release=True)
 
     def test_strict_json_rejects_duplicates_bom_and_floats(self):
         target = self.tmp / "x.json"
@@ -186,10 +215,103 @@ class SeedTests(TempCase):
         self.assertFalse((self.root / "versions").exists())
         self.assertFalse((self.root / "State" / "updater" / "current.json").exists())
 
-    def test_missing_payload_reports_and_writes_nothing(self):
-        report = L.seed(self.root, self.tmp / "nowhere")
-        self.assertEqual(report["status"], "no_payload")
+    def test_missing_payload_fails_closed_and_writes_nothing(self):
+        """Elder Ruling 2: no_payload is a refusal (exit 2), never a quiet success."""
+        with self.assertRaises(L.Refused) as caught:
+            L.seed(self.root, self.tmp / "nowhere")
+        self.assertEqual(caught.exception.code, "no_payload")
         self.assertFalse((self.root / "State").exists())
+        rc = L.main(["seed", "--install-root", str(self.root), "--payload", str(self.tmp / "nowhere")])
+        self.assertEqual(rc, L.EXIT_REFUSED)
+
+    def test_release_seed_without_a_pin_is_refused(self):
+        with self.assertRaises(L.Refused) as caught:
+            L.seed(self.root, self.payload("1.0.0"), release=True)
+        self.assertEqual(caught.exception.code, "pin_required")
+        self.assertFalse((self.root / "versions").exists())
+        with self.assertRaises(L.Refused):
+            L.verify_signed_payload(self.payload("1.0.1"), [], trust=TRUST_OK)
+
+    def test_signed_seed_requires_the_release_argument_lists(self):
+        payload = self.payload("1.0.0", smoke_args=("--self-test",), health_args=("--health",))
+        self.assertEqual(L.seed(self.tmp / "local", payload)["status"], "seeded")  # local hash-only build is fine
+        with self.assertRaises(L.Refused) as caught:
+            L.seed(self.root, payload, publisher_pins=["a" * 64], trust=TRUST_OK)
+        self.assertEqual(caught.exception.code, "descriptor_invalid")
+        self.assertFalse((self.root / "versions").exists())
+
+    def test_failed_pointer_write_fails_the_seed(self):
+        payload = self.payload("1.0.0")
+        with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")):
+            with self.assertRaises(OSError):
+                L.seed(self.root, payload)
+        self.assertFalse((self.root / "State" / "updater" / "current.json").exists())
+        with mock.patch.object(L, "write_pointer_atomic", side_effect=OSError("disk full (synthetic)")):
+            self.assertEqual(L.main(["seed", "--install-root", str(self.tmp / "cli"), "--payload", str(payload)]),
+                             L.EXIT_ERROR)
+
+    def test_smoke_runs_on_the_staged_candidate_before_activation(self):
+        report = L.seed(self.root, self.payload("1.0.0"), smoke=True, python=PYTHON)
+        self.assertEqual(report["smoke"], {"passed": True, "version": "1.0.0", "args": ["--smoke"]})
+        for kw in ({"smoke_rc": 3}, {"smoke_reported": "0.9.9"}):
+            with self.subTest(kw=kw):
+                with self.assertRaises(L.Refused) as caught:
+                    L.seed(self.root, self.payload("2.0.0", **kw), smoke=True, python=PYTHON)
+                self.assertEqual(caught.exception.code, "smoke_failed")
+                self.assertFalse((self.root / "versions" / "2.0.0").exists())
+                self.assertEqual(self.pointer()["version"], "1.0.0")  # the active version is untouched
+                self.assertEqual(list((self.root / ".staging").iterdir()), [])
+
+    def test_reused_tree_must_match_the_whole_descriptor(self):
+        """Elder Ruling 4: same files and catalog, different smoke/health args, is not the same tree."""
+        L.seed(self.root, self.payload("1.0.0"))
+        changed = self.payload("1.0.0", health_args=("--health", "--deep"))
+        with self.assertRaises(L.Refused) as caught:
+            L.seed(self.root, changed)
+        self.assertEqual(caught.exception.code, "version_conflict")
+        self.assertEqual(L.seed(self.root, self.payload("1.0.0"))["installed"], "reused")
+
+    def test_reused_tree_is_signer_checked_for_a_signed_seed(self):
+        L.seed(self.root, self.payload("1.0.0"))
+        calls = []
+
+        def only_candidate(catalog, root, pins, now=None, descriptor=None):
+            calls.append(Path(root).parent.name)
+            return SimpleNamespace(accepted=Path(root).parent.name != "versions", code="untrusted_root", message="x")
+
+        trust = SimpleNamespace(verify_catalog_bundle=only_candidate)
+        with self.assertRaises(L.Refused) as caught:
+            L.seed(self.root, self.payload("1.0.0"), publisher_pins=["a" * 64], trust=trust)
+        self.assertEqual(caught.exception.code, "version_conflict")
+        self.assertIn("versions", calls)
+
+    def test_preserved_newer_pointer_is_signer_checked_before_it_is_kept(self):
+        L.seed(self.root, self.payload("2.0.0"))
+        newer_dir = self.root / "versions" / "2.0.0"
+
+        def refuse_newer(catalog, root, pins, now=None, descriptor=None):
+            return SimpleNamespace(accepted=Path(root) != newer_dir, code="untrusted_root", message="x")
+
+        report = L.seed(self.root, self.payload("1.0.0"), publisher_pins=["a" * 64],
+                        trust=SimpleNamespace(verify_catalog_bundle=refuse_newer))
+        self.assertEqual(report["status"], "seeded")  # an unverifiable newer pointer is not kept
+        self.assertEqual(self.pointer()["version"], "1.0.0")
+        L.write_pointer_atomic(L.Layout(self.root), L.Pointer("2.0.0", L.sha256_file(newer_dir / L.CATALOG_NAME)))
+        report = L.seed(self.root, self.payload("1.0.0"), publisher_pins=["a" * 64], trust=TRUST_OK)
+        self.assertEqual(report["status"], "preserved_newer")
+
+    def test_verify_checks_a_candidate_without_installing_it(self):
+        payload = self.payload("1.2.3")
+        report = L.verify_candidate(payload, smoke=True, python=PYTHON)
+        self.assertEqual((report["status"], report["version"], report["smoke"]["passed"]), ("verified", "1.2.3", True))
+        self.assertFalse(self.root.exists())
+        with self.assertRaises(L.Refused):
+            L.verify_candidate(self.payload("1.2.4", smoke_rc=1), smoke=True, python=PYTHON)
+        with self.assertRaises(L.Refused) as caught:
+            L.verify_candidate(payload, release=True)
+        self.assertEqual(caught.exception.code, "pin_required")
+        self.assertEqual(L.main(["verify", "--payload", str(self.tmp / "nowhere")]), L.EXIT_REFUSED)
+        self.assertEqual(L.main(["verify", "--payload", str(payload), "--smoke", "--python", str(PYTHON)]), L.EXIT_OK)
 
     def test_signed_seed_checks_the_catalog_before_parsing_the_descriptor(self):
         payload = self.payload("1.0.0")
@@ -356,6 +478,15 @@ class HelenSuiteCmdContractTests(TempCase):
         self.assertEqual(self.capture(lambda: L.stable_entry(["--health"], root=self.root, python=PYTHON))[0],
                          L.EXIT_UNHEALTHY)
 
+    def test_smoke_flag_alone_smoke_checks_the_active_version(self):
+        L.seed(self.root, self.payload("2.3.4"))
+        rc, out = self.capture(lambda: L.stable_entry(["--smoke"], root=self.root, python=PYTHON))
+        self.assertEqual(rc, L.EXIT_OK)
+        self.assertEqual(json.loads(out.strip().splitlines()[-1])["version"], "2.3.4")
+        L.seed(self.root, self.payload("2.4.0", smoke_rc=5))
+        self.assertEqual(self.capture(lambda: L.stable_entry(["--smoke"], root=self.root, python=PYTHON))[0],
+                         L.EXIT_UNHEALTHY)
+
     def test_launcher_failures_exit_70_with_one_json_line(self):
         for setup in ("no_pointer", "bad_version"):
             with self.subTest(setup):
@@ -419,6 +550,53 @@ class HelenSuiteCmdContractTests(TempCase):
         missing = subprocess.run([cmd], capture_output=True, timeout=60)
         self.assertEqual(missing.returncode, 70)
         self.assertIn(b"bundled runtime missing", missing.stderr)
+
+    @unittest.skipUnless(os.name == "nt", "runs the installed Helen-Suite.cmd through cmd.exe")
+    def test_setup_layout_seed_health_and_shortcut_launch_through_installed_entry_points(self):
+        """Elder Ruling 1, Setup side: the {app} layout helen-suite.iss produces. The seed command is
+        the one SeedSuiteVersion runs, then the installed Helen-Suite.cmd --health / --smoke and the
+        Start Menu shortcut's launch command all go through launcher\\helen_suite_launcher.py."""
+        import _winapi
+        import subprocess
+        self.install_layout()
+        wizard = self.root / "wizard"
+        wizard.mkdir()
+        (wizard / "helen_trust.py").write_bytes((support.WINDOWS_DIR / "helen_trust.py").read_bytes())
+        staged = self.root / ".staging" / "setup-payload"
+        staged.parent.mkdir(parents=True)
+        make_payload(staged, "5.6.7", launch_rc=31)
+        runtime = self.root / "runtime" / "python"
+        runtime.parent.mkdir(parents=True)
+        _winapi.CreateJunction(str(Path(sys._base_executable).parent), str(runtime))  # test-only runtime
+        self.addCleanup(lambda: os.path.lexists(runtime) and os.rmdir(runtime))
+        python = str(runtime / "python.exe")
+        launcher = str(self.root / "launcher" / "helen_suite_launcher.py")
+        seed = subprocess.run([python, "-I", "-B", launcher, "seed", "--install-root", str(self.root),
+                               "--payload", str(staged), "--smoke"], capture_output=True, timeout=60)
+        self.assertEqual(seed.returncode, 0, seed.stderr)
+        self.assertEqual(json.loads(seed.stdout)["smoke"]["passed"], True)
+        self.assertEqual(self.pointer()["version"], "5.6.7")
+        cmd = str(self.root / "Helen-Suite.cmd")
+        health = subprocess.run([cmd, "--health"], capture_output=True, timeout=60)
+        self.assertEqual(health.returncode, 0, health.stderr)
+        self.assertEqual(json.loads(health.stdout.decode().strip().splitlines()[-1])["version"], "5.6.7")
+        self.assertEqual(subprocess.run([cmd, "--smoke"], capture_output=True, timeout=60).returncode, 0)
+        # Normal launch through the installed Helen-Suite.cmd: pass-through to the active entry point.
+        normal = subprocess.run([cmd, "--open"], capture_output=True, timeout=60, cwd=str(self.tmp))
+        self.assertEqual(normal.returncode, 31, normal.stderr)
+        icon = next(_params(line) for line in _iss_sections()["icons"] if _params(line)["Name"].endswith("\\Helen"))
+        argv = [a.replace("{app}", str(self.root)).replace("{#LauncherExe}", "HelenLauncher.exe")
+                for a in shlex.split(icon["Parameters"], posix=True)]
+        launch = subprocess.run([python, *argv], capture_output=True, timeout=60, cwd=str(self.root))
+        self.assertEqual(launch.returncode, 31, launch.stderr)
+        # A second, broken candidate fails seed non-zero and leaves 5.6.7 active (fail closed).
+        broken = self.tmp / "broken"
+        make_payload(broken, "5.7.0", smoke_rc=9)
+        failed = subprocess.run([python, "-I", "-B", launcher, "seed", "--install-root", str(self.root),
+                                 "--payload", str(broken), "--smoke"], capture_output=True, timeout=60)
+        self.assertEqual(failed.returncode, L.EXIT_REFUSED, failed.stderr)
+        self.assertEqual(self.pointer()["version"], "5.6.7")
+        self.assertFalse((self.root / "versions" / "5.7.0").exists())
 
     def capture(self, fn, stream: str = "stdout") -> tuple[int, str]:
         import contextlib
@@ -514,7 +692,7 @@ class InnoWiringTests(unittest.TestCase):
 
     def test_launcher_and_payload_are_installed(self):
         files = [_params(line) for line in self.sections["files"]]
-        launcher = [f for f in files if f["Source"] == "helen_suite_launcher.py"]
+        launcher = [f for f in files if f["Source"] == "helen_suite_launcher.py" and f["DestDir"].startswith("{app}")]
         self.assertEqual(len(launcher), 1)
         self.assertEqual(launcher[0]["DestDir"], r"{app}\launcher")
         self.assertEqual(launcher[0]["Components"], r"core\desktop_launcher")
@@ -522,22 +700,55 @@ class InnoWiringTests(unittest.TestCase):
         self.assertEqual(len(cmd), 1)
         self.assertEqual((cmd[0]["DestDir"], cmd[0]["Components"]), ("{app}", r"core\desktop_launcher"))
         # Signed seeding loads helen_trust.py from {app}\wizard, next to the launcher folder.
-        trust = [f for f in files if f["Source"] == "helen_trust.py"]
+        trust = [f for f in files if f["Source"] == "helen_trust.py" and f["DestDir"].startswith("{app}")]
         self.assertEqual([f["DestDir"] for f in trust], [r"{app}\wizard"])
         payload = [f for f in files if f["Source"] == r"{#StageDir}\suite-payload\*"]
-        self.assertEqual(len(payload), 1)
-        self.assertEqual(payload[0]["DestDir"], r"{app}\suite-payload")
+        installed = [f for f in payload if f["DestDir"].startswith("{app}")]
+        self.assertEqual(len(installed), 1)
+        # Elder Ruling 3: staged only in an installer-owned folder on the install volume, then deleted.
+        self.assertEqual(installed[0]["DestDir"], r"{app}\.staging\setup-payload")
+        self.assertIn("deleteafterinstall", installed[0]["Flags"].split())
+        self.assertNotIn(r"{app}\suite-payload", [f["DestDir"] for f in files])
 
-    def test_seed_runs_after_the_copy_and_before_ownership_markers(self):
-        seed = self.code[self.code.index("procedure SeedSuiteVersion"):self.code.index("procedure WriteSuiteMarker")]
+    def test_seed_runs_after_every_file_and_aborts_setup_on_failure(self):
+        """Elder Rulings 1 and 2: Helen-Suite.cmd is the last file; its AfterInstall seeds with
+        --smoke and raises on any non-zero exit (no suppressible warning)."""
+        files = [_params(line) for line in self.sections["files"]]
+        self.assertEqual(files[-1]["Source"], "Helen-Suite.cmd")
+        self.assertEqual(files[-1]["AfterInstall"], "SeedSuiteVersion")
+        self.assertFalse([f for f in files[:-1] if "AfterInstall" in f])
+        seed = self.code[self.code.index("procedure SeedSuiteVersion"):self.code.index("function GetCustomSetupExitCode")]
         for token in ("runtime\\python\\python.exe", "-I -B", "launcher\\helen_suite_launcher.py",
-                      "seed --install-root", "--payload", "suite-payload", "PublisherPinArgs()",
-                      "ewWaitUntilTerminated", "SW_HIDE", "SuppressibleMsgBox"):
+                      "seed --install-root", "--payload", "SetupPayloadDir", "--smoke", "PublisherPinArgs()",
+                      "ewWaitUntilTerminated", "SW_HIDE", "RaiseException", "SeedFailed := True"):
             self.assertIn(token, seed)
+        self.assertNotIn("SuppressibleMsgBox", self.code)
+        self.assertIn("SetupPayloadDir = '.staging\\setup-payload';", self.code)
+        self.assertIn("Result := SeedFailedExitCode;", self.code)
         post = self.code[self.code.index("else if (CurStep = ssPostInstall)"):
                          self.code.index("procedure UnmarkModuleFolders")]
-        self.assertLess(post.index("SeedSuiteVersion();"), post.index("SaveStringToFile(Dir + '\\' + OwnerMarker"))
+        self.assertNotIn("SeedSuiteVersion();", post)
+        self.assertLess(post.index("DeleteInstallerFolder(ExpandConstant('{app}\\') + SetupPayloadDir)"),
+                        post.index("SaveStringToFile(Dir + '\\' + OwnerMarker"))
         self.assertIn("#ifdef PublisherPin", self.code)
+
+    def test_candidate_is_verified_and_smoked_before_any_file_is_copied(self):
+        """Elder Ruling 2: PrepareToInstall refuses (exit 7, silent too) before Setup commits."""
+        prep = self.code[self.code.index("function PrepareToInstall"):self.code.index("function InitializeUninstall")]
+        self.assertIn("Result := VerifyCandidatePayload();", prep)
+        verify = self.code[self.code.index("function VerifyCandidatePayload"):self.code.index("function PrepareToInstall")]
+        for token in ("{tmp}\\helen-verify\\runtime\\python\\*", "{tmp}\\helen-verify\\suite-payload\\*",
+                      "{tmp}\\helen-verify\\launcher\\*", "verify --payload", "--smoke --python", "PublisherPinArgs()",
+                      "ewWaitUntilTerminated", "Exit;"):
+            self.assertIn(token, verify)
+        dontcopy = [_params(line) for line in self.sections["files"] if "{tmp}\\helen-verify" in line]
+        self.assertEqual(sorted(f["Source"] for f in dontcopy),
+                         sorted([r"{#StageDir}\runtime\python\*", r"{#StageDir}\suite-payload\*",
+                                 "helen_suite_launcher.py", "helen_trust.py"]))
+        for entry in dontcopy:
+            self.assertIn("dontcopy", entry["Flags"].split())
+        pins = self.code[self.code.index("function PublisherPinArgs"):self.code.index("function ExtractVerifyFiles")]
+        self.assertIn("' --release --publisher-pin {#PublisherPin}'", pins)
 
     def test_versions_and_staging_are_owned_folders(self):
         count = int(re.search(r"OwnedFolderCount = (\d+);", self.code).group(1))
@@ -545,12 +756,14 @@ class InnoWiringTests(unittest.TestCase):
         entries = re.findall(r"(\d+): Result := '([^']+)';", body)
         self.assertEqual([int(i) for i, _ in entries], list(range(count)))
         names = [n for _, n in entries]
-        for name in ("versions", ".staging", "suite-payload"):
+        for name in ("versions", ".staging"):
             self.assertIn(name, names)
+        self.assertNotIn("suite-payload", names)  # no permanent flat copy exists any more
         self.assertNotIn("State", names)
         removed = {_params(line)["Name"] for line in self.sections["uninstalldelete"]}
-        for name in ("versions", ".staging", "suite-payload"):
+        for name in ("versions", ".staging"):
             self.assertIn("{app}\\" + name, removed)
+        self.assertNotIn("{app}\\suite-payload", removed)
 
     def test_setup_never_writes_machine_updater_enrollment(self):
         live = "\n".join(line for section in self.sections.values() for line in section)

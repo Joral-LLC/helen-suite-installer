@@ -14,17 +14,25 @@ Commands:
     python -I -B portable_installer.py uninstall --install-root <dir> [--purge-user-data]
     python -I -B portable_installer.py pack --stage <dir> --out <bundle.zip>
 
-The public portable bundle never carries an organization's private Org Pack: a folder or file
-named ``org-pack`` (or ``org-pack.*``) or an ``entitlements.json`` anywhere in the bundle refuses
-install and pack. A private pack reaches a workstation only through the First-Run Wizard, which
-applies it after the private-access check (``helen_entitlements.py``) allows this Windows user.
+The public portable bundle never carries an organization's private material: any ``*.hope`` file
+(whatever its name), a folder or file named ``org-pack`` (or ``org-pack.*``) or an
+``entitlements.json`` anywhere in the bundle refuses install and pack, and the bundle's
+``manifest.json`` must pass ``tools/validate_manifest.py`` with ``public=True`` (no private Org
+Pack named or required). A private pack reaches a workstation only through the First-Run Wizard,
+which applies it after the private-access check (``helen_entitlements.py``) allows this Windows user.
 
 Versioned layout (the same one helen-suite.iss seeds, shared with the Monday updater): the bundle
 carries ``suite-payload`` (``descriptor.json`` in ``helen.suite.descriptor/1``, the signed catalog
-``helen-suite.cat`` and the inventoried files). Install verifies it before anything is copied, then
-``helen_suite_launcher.py`` installs it as ``versions\\<version>`` and atomically writes
-``State\\updater\\current.json``; a valid pointer to a newer installed version is kept. With
-``--catalog`` the payload's own catalog must also be signed by a pinned publisher. The stable
+``helen-suite.cat`` and the inventoried files). Install verifies it before anything is copied,
+copies ``runtime``, ``Helen-Suite.cmd``, ``launcher\\helen_suite_launcher.py`` and every other file
+first, and only then lets ``helen_suite_launcher.py`` install it as ``versions\\<version>`` and
+atomically write ``State\\updater\\current.json``, so a failed copy never activates an incomplete
+version; a valid pointer to a newer installed version is kept. With ``--smoke`` the candidate is
+smoke-run on the installed runtime before activation. With ``--catalog`` the payload's own catalog
+must also be signed by a pinned publisher; ``--release`` (a public release) refuses to install
+without ``--catalog`` and ``--publisher-pin``. Uninstall owns only what this installer created:
+``versions\\<version>`` folders it installed itself (never one the updater or an earlier install
+put there) and, if it created them, the then-empty ``versions`` and ``.staging`` folders. The stable
 launcher is installed as ``launcher\\helen_suite_launcher.py`` next to ``Helen-Suite.cmd`` (the
 entry point the Monday updater's health check uses), and the shortcuts start
 ``launcher\\helen_suite_launcher.py launch``, which follows ``current.json`` on every start. Install
@@ -80,8 +88,10 @@ REQUIRED_SOURCE_FILES = (
     "module_manager.py",
     "helen_suite_launcher.py",
     "Helen-Suite.cmd",
+    "manifest.json",
 )
 SUITE_PAYLOAD = "suite-payload"
+VALIDATOR_NAME = "validate_manifest.py"
 SUITE_PAYLOAD_FILES = ("descriptor.json", "helen-suite.cat")
 # Windows 10 version 1709 (build 16299): helen-suite.iss MinVersion and the updater's
 # FileRenameInfoEx floor (helen_suite_launcher.py MIN_UPDATER_BUILD).
@@ -109,9 +119,14 @@ ROOT_SCRIPTS = (
 INSTALLED_AT = {
     "helen_suite_launcher.py": "launcher/helen_suite_launcher.py",
 }
-# Private organization material that a public bundle must never carry (compared case-folded).
+# Private organization material that a public bundle must never carry (compared case-folded): any
+# *.hope private-access file, an Org Pack folder or file, or an entitlements.json, at any depth.
 PRIVATE_PACK_NAMES = frozenset({"org-pack", "entitlements.json"})
 PRIVATE_PACK_PREFIX = "org-pack."
+PRIVATE_SUFFIXES = (".hope",)
+# Install-root folders the seed may create; recorded only when this install created them, and
+# removed on uninstall only when empty.
+VERSIONED_DIRS = ("versions", ".staging")
 TRANSIENT_DIRS = frozenset({"__pycache__", ".git", ".pytest_cache", ".mypy_cache"})
 TRANSIENT_SUFFIXES = (".pyc", ".pyo", ".tmp", ".helen-tmp")
 
@@ -227,20 +242,51 @@ def default_install_root() -> Path:
 
 
 def _is_private_pack_name(name: str) -> bool:
-    folded = name.casefold()
-    return folded in PRIVATE_PACK_NAMES or folded.startswith(PRIVATE_PACK_PREFIX)
+    folded = name.casefold().rstrip(" .")
+    return folded in PRIVATE_PACK_NAMES or folded.startswith(PRIVATE_PACK_PREFIX) or folded.endswith(PRIVATE_SUFFIXES)
 
 
 def check_public_bundle(source_dir: Path) -> None:
-    """Refuse a bundle that holds a private Org Pack folder, pack file or entitlements.json."""
-    for root, dirs, files in os.walk(source_dir, followlinks=False):
+    """Refuse a bundle that holds any *.hope file, a private Org Pack folder or pack file, or an
+    entitlements.json, at any depth. A folder that cannot be listed refuses too (fail closed)."""
+    def unreadable(exc: OSError) -> None:
+        raise RefusedError(f"Cannot list a bundle folder ({exc.filename}); refusing") from exc
+
+    for root, dirs, files in os.walk(source_dir, onerror=unreadable, followlinks=False):
         for name in (*dirs, *files):
             if _is_private_pack_name(name):
                 rel = (Path(root) / name).relative_to(source_dir).as_posix()
                 raise RefusedError(
-                    f"Refusing public bundle that carries private Org Pack material: {rel}. Deliver an Org Pack "
-                    "only through the First-Run Wizard (--org-pack and --org-pack-sha256)."
+                    f"Refusing public bundle that carries private organization material: {rel}. Deliver an Org "
+                    "Pack or a .hope file only through the First-Run Wizard (--org-pack and --org-pack-sha256)."
                 )
+
+
+def _load_validator() -> Any:
+    """tools/validate_manifest.py: next to this file in a portable bundle, else (only when this file
+    is the source tree's installer/windows copy) the repository's tools folder."""
+    here = Path(__file__).resolve().parent
+    candidates = [here / VALIDATOR_NAME]
+    if here.name.lower() == "windows" and here.parent.name.lower() == "installer":
+        candidates.append(here.parents[1] / "tools" / VALIDATOR_NAME)
+    for candidate in candidates:
+        if candidate.is_file() and not _is_reparse_or_link(candidate):
+            return _load_module_from("helen_portable_validate_manifest", candidate)
+    raise RefusedError(f"{VALIDATOR_NAME} is missing next to portable_installer.py; refusing")
+
+
+def check_public_manifest(source_dir: Path) -> None:
+    """The bundle's manifest.json must pass validate_manifest(..., public=True)."""
+    validator = _load_validator()
+    path = source_dir / "manifest.json"
+    try:
+        doc = validator.load_manifest(path)
+    except (validator.ManifestReadError, validator.ManifestFormatError) as exc:
+        raise RefusedError(f"Bundle manifest.json is unreadable or not strict JSON: {exc}") from exc
+    result = validator.validate(doc, public=True)
+    if result.issues:
+        shown = "; ".join(issue.render() for issue in result.issues[:5])
+        raise RefusedError(f"Bundle manifest.json fails the public manifest check: {shown}")
 
 
 def validate_source_bundle(source_dir: Path) -> None:
@@ -260,6 +306,7 @@ def validate_source_bundle(source_dir: Path) -> None:
         if not (source_dir / SUITE_PAYLOAD / name).is_file():
             raise RefusedError(f"Source bundle missing required file: {SUITE_PAYLOAD}/{name}")
     check_public_bundle(source_dir)
+    check_public_manifest(source_dir)
 
 
 def check_windows_floor(build: int | None = None) -> None:
@@ -277,32 +324,35 @@ def _launcher_module() -> Any:
     return _load_sibling("helen_suite_launcher")
 
 
-def verify_suite_payload(source_dir: Path, publisher_pins: Sequence[str] = ()) -> Any:
+def verify_suite_payload(source_dir: Path, publisher_pins: Sequence[str] = (), *, release: bool = False) -> Any:
     """Check suite-payload against its descriptor (and its signed catalog when pins are given)
-    before anything is copied. Returns the parsed descriptor."""
+    before anything is copied. ``release`` without pins refuses. Returns the parsed descriptor."""
     launcher = _launcher_module()
     payload = source_dir / SUITE_PAYLOAD
     try:
-        if publisher_pins:
-            descriptor, _ = launcher.verify_signed_payload(payload, publisher_pins)
-        else:
-            descriptor, _ = launcher.verify_payload(payload)
+        descriptor, _ = launcher.check_payload(payload, publisher_pins, release=release)
     except launcher.LauncherError as exc:
         raise RefusedError(f"{SUITE_PAYLOAD} refused ({exc.code}): {exc}") from exc
     return descriptor
 
 
-def seed_versions(source_dir: Path, install_root: Path, publisher_pins: Sequence[str] = ()) -> dict[str, Any]:
-    """Install suite-payload as versions\\<version> and seed State\\updater\\current.json."""
+def seed_versions(source_dir: Path, install_root: Path, publisher_pins: Sequence[str] = (), *,
+                  release: bool = False, smoke: bool = False, python: Path | None = None) -> dict[str, Any]:
+    """Install suite-payload as versions\\<version> and seed State\\updater\\current.json; any
+    failure (no payload, refused check, failed smoke, failed pointer write) refuses."""
     launcher = _launcher_module()
     try:
-        return launcher.seed(install_root, source_dir / SUITE_PAYLOAD, publisher_pins=publisher_pins)
+        return launcher.seed(install_root, source_dir / SUITE_PAYLOAD, publisher_pins=publisher_pins,
+                             release=release, smoke=smoke, python=python)
     except launcher.LauncherError as exc:
         raise RefusedError(f"Could not seed versions from {SUITE_PAYLOAD} ({exc.code}): {exc}") from exc
 
 
 def _load_sibling(module_name: str) -> Any:
-    path = Path(__file__).resolve().with_name(f"{module_name}.py")
+    return _load_module_from(module_name, Path(__file__).resolve().with_name(f"{module_name}.py"))
+
+
+def _load_module_from(module_name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(module_name, path)
     if not path.is_file() or spec is None or spec.loader is None:
         raise RefusedError(f"{path.name} is missing next to portable_installer.py; refusing")
@@ -538,6 +588,44 @@ def _read_manifest_version(path: Path) -> str:
         return VERSION
 
 
+def _owned_rel(value: Any) -> str | None:
+    """A recorded owned path: relative, POSIX, no traversal, no drive; anything else is ignored."""
+    if not isinstance(value, str) or not value or "\\" in value or ":" in value or value.startswith("/"):
+        return None
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    if parts[0] in VERSIONED_DIRS and len(parts) == 1:
+        return None  # the whole versions or .staging folder is never owned outright
+    return value
+
+
+def _merge_owned(previous: Any, current: Sequence[str]) -> list[str]:
+    """Owned paths from an earlier install of this root plus this one's, unsafe entries dropped."""
+    merged: list[str] = []
+    for value in [*(previous if isinstance(previous, list) else []), *current]:
+        rel = _owned_rel(value)
+        if rel is not None and rel not in merged:
+            merged.append(rel)
+    return merged
+
+
+def _merge_empty_dirs(previous: Any, current: Sequence[str]) -> list[str]:
+    """versions and .staging, when an install of this root created them (removed only if empty)."""
+    names = [*(previous if isinstance(previous, list) else []), *current]
+    return [name for name in VERSIONED_DIRS if name in names]
+
+
+def _read_marker(marker_path: Path) -> dict[str, Any]:
+    if not marker_path.is_file() or _is_reparse_or_link(marker_path):
+        return {}
+    try:
+        doc = json.loads(marker_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
 def install_portable(
     source_dir: Path,
     install_root: Path,
@@ -549,11 +637,20 @@ def install_portable(
     wizard_args: Sequence[str] = (),
     catalog: Path | None = None,
     publisher_pins: Sequence[str] = (),
+    release: bool = False,
+    smoke: bool = False,
+    smoke_python: Path | None = None,
 ) -> dict[str, Any]:
+    """Verify, copy, then activate. ``release`` (a public release) fails closed without a catalog
+    and a publisher pin; ``smoke`` smoke-runs the candidate on the installed runtime (or
+    ``smoke_python``) before current.json is written."""
     source_dir = Path(os.path.abspath(str(source_dir)))
     install_root = Path(os.path.abspath(str(install_root)))
 
     check_windows_floor()
+    if release and (catalog is None or not publisher_pins):
+        raise RefusedError("A release install needs --catalog and --publisher-pin; public releases never seed "
+                           "hash-only")
     validate_source_bundle(source_dir)
     signature: dict[str, Any] | None = None
     if catalog is not None:
@@ -561,7 +658,7 @@ def install_portable(
     elif publisher_pins:
         raise PortableError("--publisher-pin needs --catalog")
     payload_pins = tuple(publisher_pins) if catalog is not None else ()
-    verify_suite_payload(source_dir, payload_pins)
+    descriptor = verify_suite_payload(source_dir, payload_pins, release=release)
     check_elevation_allowed(install_root)
     check_launcher_collision_guard(install_root)
 
@@ -572,15 +669,21 @@ def install_portable(
     state_dir = install_root / "State"
     state_dir.mkdir(parents=True, exist_ok=True)
 
+    marker_path = install_root / SUITE_MARKER
+    previous = _read_marker(marker_path)
     owned_folders: list[str] = []
     owned_files: list[str] = []
     copied_files = 0
+    # Ownership of the versioned layout is decided before anything is created: a versions folder,
+    # a .staging folder or a versions\<version> folder that already exists (an earlier install, the
+    # Monday updater, a preserved newer version) is never recorded as this install's.
+    created_dirs = [name for name in VERSIONED_DIRS if not os.path.lexists(install_root / name)]
+    version_rel = f"versions/{descriptor.version}"
+    version_preexisting = os.path.lexists(install_root / "versions" / descriptor.version)
 
-    seeded = seed_versions(source_dir, install_root, payload_pins)
-    for folder in ("versions", ".staging"):
-        if (install_root / folder).is_dir():
-            owned_folders.append(folder)
-
+    # Everything the stable entry point needs (runtime, Helen-Suite.cmd, launcher\helen_suite_launcher.py)
+    # and every other file is copied first; current.json is written last, by the seed below, so a
+    # failed or partial copy never activates an incomplete version.
     for folder in (*REQUIRED_SOURCE_FOLDERS, *OPTIONAL_SOURCE_FOLDERS):
         src_folder = source_dir / folder
         if src_folder.is_dir():
@@ -604,6 +707,15 @@ def install_portable(
         _retry_fs(shutil.copy2, self_path, dst_self)
         if "portable_installer.py" not in owned_files:
             owned_files.append("portable_installer.py")
+    for rel in (INSTALLED_AT["helen_suite_launcher.py"], "Helen-Suite.cmd", "runtime/python/python.exe"):
+        if not (install_root / Path(rel)).is_file():
+            raise PortableError(f"{rel} was not installed; current.json was not written")
+
+    seeded = seed_versions(source_dir, install_root, payload_pins, release=release, smoke=smoke,
+                           python=smoke_python)
+    if seeded.get("installed") == "installed" and not version_preexisting:
+        owned_folders.append(version_rel)  # only the version folder this install created
+    owned_empty_dirs = [name for name in created_dirs if (install_root / name).is_dir()]
 
     version = _read_manifest_version(install_root / "manifest.json")
     marker_doc = {
@@ -611,8 +723,9 @@ def install_portable(
         "mode": "portable",
         "version": version,
         "installedAtUtc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "ownedFolders": owned_folders,
-        "ownedFiles": owned_files,
+        "ownedFolders": _merge_owned(previous.get("ownedFolders"), owned_folders),
+        "ownedFiles": _merge_owned(previous.get("ownedFiles"), owned_files),
+        "ownedEmptyDirs": _merge_empty_dirs(previous.get("ownedEmptyDirs"), owned_empty_dirs),
         "shortcuts": [],
     }
 
@@ -653,7 +766,6 @@ def install_portable(
                     created_shortcuts.append(str(desk_lnk))
     marker_doc["shortcuts"] = created_shortcuts
 
-    marker_path = install_root / SUITE_MARKER
     marker_path.write_text(json.dumps(marker_doc, indent=2) + "\n", encoding="utf-8")
 
     reg_written = False
@@ -746,24 +858,37 @@ def uninstall_portable(
     if remove_registry:
         reg_removed = _remove_uninstall_registry()
 
-    owned_folders = list(marker_doc.get("ownedFolders") or [])
-    owned_files = list(marker_doc.get("ownedFiles") or [])
+    # Only safe relative paths this installer recorded; never the whole versions or .staging folder,
+    # so a version the updater installed (or a preserved newer one) survives uninstall.
+    owned_folders = _merge_owned(marker_doc.get("ownedFolders"), [])
+    owned_files = _merge_owned(marker_doc.get("ownedFiles"), [])
+    owned_empty_dirs = _merge_empty_dirs(marker_doc.get("ownedEmptyDirs"), [])
 
     removed_folders: list[str] = []
     for folder in owned_folders:
         if defer_runtime_cleanup and folder == "runtime":
             continue
-        target = install_root / folder
+        target = install_root / Path(folder)
+        if _is_reparse_or_link(target):
+            continue  # never delete through a link or junction
         if target.exists():
             _rmtree_safe(target)
             removed_folders.append(folder)
+    for name in owned_empty_dirs:
+        target = install_root / name
+        if target.is_dir() and not _is_reparse_or_link(target):
+            try:
+                target.rmdir()  # only when nothing else (an updater-installed version) is left in it
+                removed_folders.append(name)
+            except OSError:
+                pass
 
     removed_files: list[str] = []
     for fname in owned_files:
         if defer_runtime_cleanup and fname in ("portable_installer.py", "Uninstall-Helen-Suite.cmd"):
             continue
-        target = install_root / fname
-        if target.is_file():
+        target = install_root / Path(fname)
+        if target.is_file() and not _is_reparse_or_link(target):
             try:
                 target.unlink()
                 removed_files.append(fname)
@@ -861,6 +986,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--catalog", default=None, help="Signed Windows catalog that must cover every bundle file")
     p_in.add_argument("--publisher-pin", action="append", default=[], metavar="HEX",
                       help="SHA-256 of the catalog signer's SubjectPublicKeyInfo (repeatable; needs --catalog)")
+    p_in.add_argument("--release", action="store_true",
+                      help="Public release: refuse without --catalog and --publisher-pin (never hash-only)")
+    p_in.add_argument("--no-smoke", action="store_true",
+                      help="Skip the pre-activation smoke run (explicit local builds only)")
     p_in.add_argument("--json", action="store_true", help="Emit JSON result")
     p_in.add_argument("wizard_args", nargs=argparse.REMAINDER, help="Extra arguments forwarded to first_run_wizard.py")
 
@@ -899,6 +1028,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wizard_args=wiz_extra,
                 catalog=Path(args.catalog) if args.catalog else None,
                 publisher_pins=args.publisher_pin,
+                release=args.release,
+                smoke=not args.no_smoke,
             )
             rc = res["wizardExitCode"] if isinstance(res.get("wizardExitCode"), int) else EXIT_OK
         elif args.command == "uninstall":

@@ -12,6 +12,9 @@ updater in StagingControl (``tools/monday_updater.py``)::
 ``descriptor.json`` is ``helen.suite.descriptor/1``: ``schema``, ``version``, ``entry_point``
 (an inventoried ``.py``, ``.pyw`` or ``.exe``), ``smoke_args``, ``health_args`` and ``inventory``
 (``path``, ``size``, ``sha256`` for every payload file except the descriptor and the catalog).
+``smoke_args`` and ``health_args`` are non-empty lists of non-empty strings and must differ; a
+release payload (any signed check, or ``--release``) must declare exactly ``["--smoke"]`` and
+``["--health"]``.
 ``catalog_sha256`` is the SHA-256 of ``helen-suite.cat``, the signed Windows catalog that covers
 the descriptor and every inventory file; the updater's pin is exactly that pair.
 
@@ -29,6 +32,9 @@ the exact ``(version, catalog_sha256)`` pin. Ed25519 signatures on the update fe
 Commands (exit 0 ok, 2 refused, 1 operational error)::
 
     python -I -B helen_suite_launcher.py seed --install-root DIR --payload DIR [--publisher-pin HEX ...]
+                                              [--release] [--smoke] [--python EXE]
+    python -I -B helen_suite_launcher.py verify --payload DIR [--publisher-pin HEX ...] [--release]
+                                                [--smoke --python EXE]
     python -I -B helen_suite_launcher.py launch --install-root DIR [--base-entry REL] [-- ARGS...]
     python -I -B helen_suite_launcher.py health --install-root DIR    (also: --health --install-root DIR)
     python -I -B helen_suite_launcher.py make-descriptor --payload DIR --version X.Y.Z --entry-point REL
@@ -42,12 +48,18 @@ Installed stable entry point (layout shared with W2 ``tools/Helen-Suite.cmd``)::
 
 When the first argument is not one of the commands above, the installed copy (the one in
 ``launcher`` folder of the Suite root, next to ``Helen-Suite.cmd``) follows ``current.json`` and runs the
-active entry point with ARGS, returning its exit code; ``--health`` alone runs ``health``. Pass
+active entry point with ARGS, returning its exit code; ``--health`` alone runs ``health`` and
+``--smoke`` alone runs the active version's smoke check. Pass
 ``--`` first to hand a word such as ``seed`` to the application. Launcher failures print one JSON
 line on stderr and exit 70.
 
 ``seed`` installs ``versions\\<version>`` from a verified payload and writes the first pointer. A
-valid pointer to a newer installed version is preserved on repair or reinstall. ``launch`` and
+valid pointer to a newer installed version is preserved on repair or reinstall, but only after its
+descriptor, hashes and (for a signed seed) signer verify again. ``seed`` fails closed: a missing
+payload, a refused check, a failed pre-activation smoke (``--smoke``) or a failed ``current.json``
+write exits non-zero and leaves the previous pointer as it was. ``verify`` checks a candidate
+payload (and smoke-runs it with ``--smoke``) without installing anything, so Setup can refuse a
+bad payload before it copies a file. ``launch`` and
 ``health`` follow ``current.json`` on every run, so shortcuts and the updater's post-switch health
 check always reach the active version through this one stable entry point.
 """
@@ -77,7 +89,7 @@ EXIT_UNHEALTHY = 3
 LAUNCHER_FAILURE = 70  # Helen-Suite.cmd contract shared with W2 (runtime missing, no pointer, bad version)
 STABLE_CMD_NAME = "Helen-Suite.cmd"
 LAUNCHER_DIR = "launcher"
-SUBCOMMANDS = frozenset({"seed", "launch", "health", "make-descriptor", "check-version", "platform"})
+SUBCOMMANDS = frozenset({"seed", "verify", "launch", "health", "make-descriptor", "check-version", "platform"})
 
 DESCRIPTOR_SCHEMA = "helen.suite.descriptor/1"
 DESCRIPTOR_NAME = "descriptor.json"
@@ -92,6 +104,10 @@ MAX_JSON_BYTES = 4 * 1024 * 1024
 MAX_ARGS = 32
 MAX_ARG_CHARS = 512
 HEALTH_TIMEOUT_SECONDS = 30
+SMOKE_TIMEOUT_SECONDS = 30
+# The only argument lists a release payload may declare (helen.suite.descriptor/1).
+RELEASE_SMOKE_ARGS = ("--smoke",)
+RELEASE_HEALTH_ARGS = ("--health",)
 # Windows 10 version 1709 (build 16299) added FileRenameInfoEx with POSIX semantics, which the
 # updater uses to swap current.json; that also needs an NTFS volume.
 MIN_UPDATER_BUILD = 16299
@@ -250,13 +266,15 @@ class Descriptor:
 
 
 def _args(value: Any, label: str) -> tuple[str, ...]:
-    if not isinstance(value, list) or len(value) > MAX_ARGS or not all(
-            isinstance(a, str) and len(a) <= MAX_ARG_CHARS and "\x00" not in a for a in value):
-        raise Refused("descriptor_invalid", f"descriptor {label} must be a short list of strings")
+    if not isinstance(value, list) or not value or len(value) > MAX_ARGS or not all(
+            isinstance(a, str) and a and len(a) <= MAX_ARG_CHARS and "\x00" not in a for a in value):
+        raise Refused("descriptor_invalid", f"descriptor {label} must be a non-empty short list of non-empty strings")
     return tuple(value)
 
 
-def parse_descriptor(obj: dict[str, Any]) -> Descriptor:
+def parse_descriptor(obj: dict[str, Any], *, release: bool = False) -> Descriptor:
+    """Closed ``helen.suite.descriptor/1``. ``release`` also pins the smoke and health argument
+    lists to exactly ``["--smoke"]`` and ``["--health"]``."""
     _exact_keys(obj, DESCRIPTOR_KEYS, "descriptor")
     if obj["schema"] != DESCRIPTOR_SCHEMA:
         raise Refused("descriptor_invalid", f"descriptor schema must be {DESCRIPTOR_SCHEMA!r}")
@@ -279,8 +297,13 @@ def parse_descriptor(obj: dict[str, Any]) -> Descriptor:
     entry = obj["entry_point"]
     if not isinstance(entry, str) or entry not in inventory or not entry.lower().endswith(ENTRY_SUFFIXES):
         raise Refused("descriptor_invalid", "entry_point must be an inventoried .py, .pyw or .exe")
-    return Descriptor(obj["version"], entry, _args(obj["smoke_args"], "smoke_args"),
-                      _args(obj["health_args"], "health_args"), inventory)
+    smoke_args, health_args = _args(obj["smoke_args"], "smoke_args"), _args(obj["health_args"], "health_args")
+    if smoke_args == health_args:
+        raise Refused("descriptor_invalid", "descriptor smoke_args and health_args must differ")
+    if release and (smoke_args != RELEASE_SMOKE_ARGS or health_args != RELEASE_HEALTH_ARGS):
+        raise Refused("descriptor_invalid", 'a release descriptor must declare smoke_args ["--smoke"] and '
+                                            'health_args ["--health"]')
+    return Descriptor(obj["version"], entry, smoke_args, health_args, inventory)
 
 
 @dataclass(frozen=True)
@@ -336,7 +359,7 @@ def read_pointer(layout: Layout) -> Pointer | None:
 
 
 def verify_payload(payload: Path, *, expected_version: str | None = None,
-                   expected_catalog_sha256: str | None = None) -> tuple[Descriptor, str]:
+                   expected_catalog_sha256: str | None = None, release: bool = False) -> tuple[Descriptor, str]:
     """Exact inventory (no extra, no missing file), sizes and SHA-256; returns (descriptor, catalog SHA-256)."""
     check_no_links(payload)
     if not payload.is_dir():
@@ -344,7 +367,7 @@ def verify_payload(payload: Path, *, expected_version: str | None = None,
     files = walk_files(payload)
     if DESCRIPTOR_NAME not in files or CATALOG_NAME not in files:
         raise Refused("descriptor_invalid", f"payload must hold {DESCRIPTOR_NAME} and {CATALOG_NAME}")
-    descriptor = parse_descriptor(read_strict_json(files[DESCRIPTOR_NAME], DESCRIPTOR_NAME))
+    descriptor = parse_descriptor(read_strict_json(files[DESCRIPTOR_NAME], DESCRIPTOR_NAME), release=release)
     if expected_version is not None and descriptor.version != expected_version:
         raise Refused("version_mismatch", f"payload is {descriptor.version}, expected {expected_version}")
     expected = set(descriptor.inventory) | {DESCRIPTOR_NAME, CATALOG_NAME}
@@ -394,15 +417,36 @@ def _load_trust() -> Any:
 
 
 def verify_signed_payload(payload: Path, publisher_pins: Sequence[str], *, trust: Any = None,
-                          now: int | None = None) -> tuple[Descriptor, str]:
+                          now: int | None = None, expected_version: str | None = None,
+                          expected_catalog_sha256: str | None = None) -> tuple[Descriptor, str]:
     """Catalog membership and signer first (descriptor.json authenticated before it is parsed),
-    then the exact inventory."""
+    then the exact inventory under the release descriptor rules. No pin refuses: a signed check
+    never degrades to hash-only."""
+    if not publisher_pins:
+        raise Refused("pin_required", "a signed payload check needs at least one publisher pin")
+    check_no_links(payload)
     trust = trust or _load_trust()
     verdict = trust.verify_catalog_bundle(payload / CATALOG_NAME, payload, publisher_pins, now=now,
                                           descriptor=DESCRIPTOR_NAME)
     if not verdict.accepted:
         raise Refused(f"signature_{verdict.code}", f"payload signature refused: {verdict.message}")
-    return verify_payload(payload)
+    return verify_payload(payload, expected_version=expected_version,
+                          expected_catalog_sha256=expected_catalog_sha256, release=True)
+
+
+def check_payload(payload: Path, publisher_pins: Sequence[str] = (), *, release: bool = False, trust: Any = None,
+                  now: int | None = None, expected_version: str | None = None,
+                  expected_catalog_sha256: str | None = None) -> tuple[Descriptor, str]:
+    """The one payload check every caller uses. With pins: catalog signer and membership, then the
+    release descriptor rules. ``release`` without a pin refuses: a public release never falls back
+    to hash-only. With neither: hash-only, for explicit smoke and local builds."""
+    if publisher_pins:
+        return verify_signed_payload(payload, publisher_pins, trust=trust, now=now, expected_version=expected_version,
+                                     expected_catalog_sha256=expected_catalog_sha256)
+    if release:
+        raise Refused("pin_required", "a release payload needs a publisher pin; hash-only seeding is only for "
+                                      "explicit smoke and local builds")
+    return verify_payload(payload, expected_version=expected_version, expected_catalog_sha256=expected_catalog_sha256)
 
 
 # ---------------------------------------------------------------------------
@@ -502,76 +546,97 @@ def updater_platform(root: Path) -> dict[str, Any]:
 # Seeding
 # ---------------------------------------------------------------------------
 
-def _same_tree(installed: Path, descriptor: Descriptor, catalog_sha: str) -> bool:
+def _same_tree(installed: Path, descriptor: Descriptor, catalog_sha: str, publisher_pins: Sequence[str] = (), *,
+               release: bool = False, trust: Any = None, now: int | None = None) -> bool:
+    """An installed folder counts as this payload only when the whole descriptor (entry point,
+    smoke and health arguments, inventory), the catalog SHA-256 and, for a signed seed, the
+    catalog signer and membership all match."""
     try:
-        have, have_cat = verify_payload(installed, expected_version=descriptor.version)
+        have, have_cat = check_payload(installed, publisher_pins, release=release, trust=trust, now=now,
+                                       expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
     except LauncherError:
         return False
-    return have.inventory == descriptor.inventory and hmac.compare_digest(have_cat, catalog_sha)
+    return have == descriptor and hmac.compare_digest(have_cat, catalog_sha)
+
+
+def _pointer_target_ok(version_dir: Path, pointer: Pointer, publisher_pins: Sequence[str] = (), *,
+                       release: bool = False, trust: Any = None, now: int | None = None) -> bool:
+    if not version_dir.is_dir() or is_link(version_dir):
+        return False
+    try:
+        check_payload(version_dir, publisher_pins, release=release, trust=trust, now=now,
+                      expected_version=pointer.version, expected_catalog_sha256=pointer.catalog_sha256)
+    except LauncherError:
+        return False
+    return True
 
 
 def seed(install_root: Path, payload: Path, *, publisher_pins: Sequence[str] = (), trust: Any = None,
-         now: int | None = None, consume_payload: bool = False) -> dict[str, Any]:
+         now: int | None = None, consume_payload: bool = False, release: bool = False, smoke: bool = False,
+         python: Path | None = None) -> dict[str, Any]:
     """Install versions\\<version> from a verified payload and seed current.json (never downgrading
-    a valid newer pointer)."""
+    a valid newer pointer). Fails closed: a missing payload, a refused check, a failed smoke or a
+    failed pointer write raises, and the previous pointer is left as it was. ``smoke`` runs the
+    candidate's smoke_args from its staged copy before the folder is promoted or activated."""
     layout = Layout(Path(os.path.abspath(str(install_root))))
     payload = Path(os.path.abspath(str(payload)))
     check_no_links(layout.root)
-    if not payload.exists():
-        return {"status": "no_payload", "payload": str(payload), "platform": updater_platform(layout.root)}
-    if publisher_pins:
-        descriptor, catalog_sha = verify_signed_payload(payload, publisher_pins, trust=trust, now=now)
-    else:
-        descriptor, catalog_sha = verify_payload(payload)
+    if not os.path.lexists(payload):
+        raise Refused("no_payload", f"payload folder not found: {payload}")
+    descriptor, catalog_sha = check_payload(payload, publisher_pins, release=release, trust=trust, now=now)
+    signed = bool(publisher_pins)
     candidate = Pointer(descriptor.version, catalog_sha)
     target = layout.versions / descriptor.version
+    smoked: dict[str, Any] | None = None
     with InstallLock(layout.lock):
         check_no_links(layout.versions)
         if os.path.lexists(target):
-            if not _same_tree(target, descriptor, catalog_sha):
+            if not _same_tree(target, descriptor, catalog_sha, publisher_pins, release=release, trust=trust, now=now):
                 raise Refused("version_conflict", f"versions\\{descriptor.version} already exists with different "
-                                                  "bytes; an installed version is never overwritten")
+                                                  "bytes or signer; an installed version is never overwritten")
             installed = "reused"
+            if smoke:
+                smoked = run_smoke(target, descriptor, install_root=layout.root, python=python)
         else:
             layout.versions.mkdir(parents=True, exist_ok=True)
             layout.staging.mkdir(parents=True, exist_ok=True)
             staged = layout.staging / f"seed-{secrets.token_hex(6)}"
             try:
                 shutil.copytree(payload, staged, symlinks=True)
-                verify_payload(staged, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
+                verify_payload(staged, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha,
+                               release=signed)
+                if smoke:  # pre-activation smoke on the candidate's own staged copy
+                    smoked = run_smoke(staged, descriptor, install_root=layout.root, python=python)
+                    verify_payload(staged, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
                 os.rename(staged, target)  # same volume; fails rather than replace an existing folder
             finally:
                 if staged.exists():
                     shutil.rmtree(staged, ignore_errors=True)
             installed = "installed"
-        verify_payload(target, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
+        verify_payload(target, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha,
+                       release=signed)
         status = "seeded"
         try:
             existing = read_pointer(layout)
         except Refused:
             existing = None  # a damaged pointer is repaired with the installed version
         if existing is not None:
-            existing_dir = layout.versions / existing.version
-            existing_valid = existing_dir.is_dir() and _pointer_target_ok(existing_dir, existing)
             if existing == candidate:
                 status = "unchanged"
-            elif existing_valid and canonical_version(existing.version) > canonical_version(candidate.version):
-                status = "preserved_newer"
+            elif canonical_version(existing.version) > canonical_version(candidate.version) and _pointer_target_ok(
+                    layout.versions / existing.version, existing, publisher_pins, release=release, trust=trust,
+                    now=now):
+                status = "preserved_newer"  # kept only after its descriptor, hashes and signer verify
         if status == "seeded":
             write_pointer_atomic(layout, candidate)
+            if read_pointer(layout) != candidate:
+                raise LauncherError("pointer_write_failed", "current.json does not hold the seeded version")
     if consume_payload:
         shutil.rmtree(payload, ignore_errors=True)
     active = read_pointer(layout)
     return {"status": status, "installed": installed, "version": descriptor.version, "catalogSha256": catalog_sha,
-            "active": active.as_json() if active else None, "platform": updater_platform(layout.root)}
-
-
-def _pointer_target_ok(version_dir: Path, pointer: Pointer) -> bool:
-    try:
-        verify_payload(version_dir, expected_version=pointer.version, expected_catalog_sha256=pointer.catalog_sha256)
-    except LauncherError:
-        return False
-    return True
+            "active": active.as_json() if active else None, "signed": signed, "smoke": smoked,
+            "platform": updater_platform(layout.root)}
 
 
 # ---------------------------------------------------------------------------
@@ -633,36 +698,85 @@ def launch(install_root: Path, args: Sequence[str] = (), *, base_entry: str | No
     return subprocess.call(entry_command(root, entry, args, python), cwd=str(cwd))
 
 
+def _probe(install_root: Path, version_dir: Path, descriptor: Descriptor, args: Sequence[str], *,
+           python: Path | None, timeout: float) -> tuple[bool, str]:
+    """Run the entry point with args from its own folder. Passing means exit 0 and a last stdout
+    line that is a JSON object reporting the descriptor's own version."""
+    entry = version_dir.joinpath(*PurePosixPath(descriptor.entry_point).parts)
+    try:
+        proc = subprocess.run(entry_command(install_root, entry, args, python), cwd=str(version_dir),
+                              capture_output=True, timeout=min(timeout, 30), check=False,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    lines = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    try:
+        reported = json.loads(lines[-1]).get("version") if lines else None
+    except (ValueError, AttributeError):
+        reported = None
+    passed = proc.returncode == 0 and reported == descriptor.version
+    return passed, "ok" if passed else (f"exit_{proc.returncode}" if proc.returncode else f"reported_{reported!r}")
+
+
+def run_smoke(candidate_dir: Path, descriptor: Descriptor, *, install_root: Path | None = None,
+              python: Path | None = None, timeout: float = SMOKE_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Pre-activation smoke: run the candidate's smoke_args from its own folder. Refuses unless it
+    exits 0 and reports its own version. A smoke run never activates anything."""
+    root = Path(os.path.abspath(str(install_root or candidate_dir)))
+    passed, reason = _probe(root, candidate_dir, descriptor, descriptor.smoke_args, python=python, timeout=timeout)
+    if not passed:
+        raise Refused("smoke_failed", f"candidate {descriptor.version} failed its smoke check ({reason})")
+    return {"passed": True, "version": descriptor.version, "args": list(descriptor.smoke_args)}
+
+
+def verify_candidate(payload: Path, publisher_pins: Sequence[str] = (), *, release: bool = False,
+                     smoke: bool = False, python: Path | None = None, trust: Any = None,
+                     now: int | None = None) -> dict[str, Any]:
+    """Check a candidate payload without installing it: signer and catalog (with pins), exact
+    inventory, descriptor rules and, with ``smoke``, a smoke run from the payload folder (which is
+    verified again afterwards, so the smoke run cannot have changed it)."""
+    payload = Path(os.path.abspath(str(payload)))
+    if not os.path.lexists(payload):
+        raise Refused("no_payload", f"payload folder not found: {payload}")
+    descriptor, catalog_sha = check_payload(payload, publisher_pins, release=release, trust=trust, now=now)
+    smoked = None
+    if smoke:
+        smoked = run_smoke(payload, descriptor, install_root=payload, python=python)
+        verify_payload(payload, expected_version=descriptor.version, expected_catalog_sha256=catalog_sha)
+    return {"status": "verified", "version": descriptor.version, "catalogSha256": catalog_sha,
+            "signed": bool(publisher_pins), "smoke": smoked}
+
+
 def health(install_root: Path, *, python: Path | None = None, timeout: float = HEALTH_TIMEOUT_SECONDS) -> dict[str, Any]:
     """Run the active version's health check through current.json; the reported version must match."""
     root = Path(os.path.abspath(str(install_root)))
     active = resolve_active(root)
     if active is None:
         raise LauncherError("not_installed", "no State\\updater\\current.json; nothing to check")
-    try:
-        proc = subprocess.run(entry_command(root, active.entry, active.descriptor.health_args, python),
-                              cwd=str(active.version_dir), capture_output=True, timeout=min(timeout, 30),
-                              check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    except subprocess.TimeoutExpired:
-        return {"healthy": False, "reason": "timeout", "version": active.pointer.version}
-    lines = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
-    try:
-        reported = json.loads(lines[-1]).get("version") if lines else None
-    except (ValueError, AttributeError):
-        reported = None
-    healthy = proc.returncode == 0 and reported == active.pointer.version
-    reason = "ok" if healthy else (f"exit_{proc.returncode}" if proc.returncode else f"reported_{reported!r}")
+    healthy, reason = _probe(root, active.version_dir, active.descriptor, active.descriptor.health_args,
+                             python=python, timeout=timeout)
     return {"healthy": healthy, "reason": reason, "version": active.pointer.version,
             "catalog_sha256": active.pointer.catalog_sha256, "via": "stable-launcher"}
+
+
+def smoke_active(install_root: Path, *, python: Path | None = None) -> dict[str, Any]:
+    """``Helen-Suite.cmd --smoke``: the active version's smoke check through current.json."""
+    root = Path(os.path.abspath(str(install_root)))
+    active = resolve_active(root)
+    if active is None:
+        raise LauncherError("not_installed", "no State\\updater\\current.json; nothing to check")
+    report = run_smoke(active.version_dir, active.descriptor, install_root=root, python=python)
+    return {**report, "catalog_sha256": active.pointer.catalog_sha256, "via": "stable-launcher"}
 
 
 # ---------------------------------------------------------------------------
 # Release helper
 # ---------------------------------------------------------------------------
 
-def make_descriptor(payload: Path, version: str, entry_point: str, smoke_args: Sequence[str] = (),
-                    health_args: Sequence[str] = ()) -> dict[str, Any]:
-    """Write descriptor.json for a payload folder (run before the catalog is built and signed)."""
+def make_descriptor(payload: Path, version: str, entry_point: str, smoke_args: Sequence[str] = RELEASE_SMOKE_ARGS,
+                    health_args: Sequence[str] = RELEASE_HEALTH_ARGS) -> dict[str, Any]:
+    """Write descriptor.json for a payload folder (run before the catalog is built and signed).
+    The defaults are the only release argument lists, ``["--smoke"]`` and ``["--health"]``."""
     canonical_version(version)
     payload = Path(os.path.abspath(str(payload)))
     check_no_links(payload)
@@ -695,6 +809,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--payload", required=True)
     s.add_argument("--publisher-pin", action="append", default=[], metavar="HEX")
     s.add_argument("--consume-payload", action="store_true", help="Delete the payload folder after seeding.")
+    s.add_argument("--release", action="store_true", help="Public release: a publisher pin is required.")
+    s.add_argument("--smoke", action="store_true", help="Smoke-run the staged candidate before activation.")
+    s.add_argument("--python", help="Interpreter for the smoke run (default: the install root's bundled runtime).")
+    v = sub.add_parser("verify", help="Check a candidate payload without installing it.")
+    v.add_argument("--payload", required=True)
+    v.add_argument("--publisher-pin", action="append", default=[], metavar="HEX")
+    v.add_argument("--release", action="store_true", help="Public release: a publisher pin is required.")
+    v.add_argument("--smoke", action="store_true", help="Smoke-run the candidate from its payload folder.")
+    v.add_argument("--python", help="Interpreter for the smoke run of a .py or .pyw entry point.")
     lch = sub.add_parser("launch", help="Start the active version through current.json.")
     lch.add_argument("--install-root", required=True)
     lch.add_argument("--base-entry", help="Install-root-relative entry used only when no current.json exists.")
@@ -705,8 +828,8 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--payload", required=True)
     m.add_argument("--version", required=True)
     m.add_argument("--entry-point", required=True)
-    m.add_argument("--smoke-arg", action="append", default=[])
-    m.add_argument("--health-arg", action="append", default=[])
+    m.add_argument("--smoke-arg", action="append", default=None, help='Default: "--smoke".')
+    m.add_argument("--health-arg", action="append", default=None, help='Default: "--health".')
     c = sub.add_parser("check-version", help="Is this a valid updater version?")
     c.add_argument("text")
     p = sub.add_parser("platform", help="Does this host support automatic updates?")
@@ -742,6 +865,15 @@ def stable_entry(argv: Sequence[str], *, root: Path | None = None, python: Path 
             report = health(root, python=python)
             print(json.dumps(report))
             return EXIT_OK if report["healthy"] else EXIT_UNHEALTHY
+        if args == ["--smoke"]:
+            try:
+                print(json.dumps(smoke_active(root, python=python)))
+            except Refused as exc:
+                if exc.code != "smoke_failed":
+                    raise
+                print(json.dumps({"passed": False, "reason": str(exc), "via": "stable-launcher"}))
+                return EXIT_UNHEALTHY
+            return EXIT_OK
         if args[:1] == ["--"]:
             args = args[1:]  # "Helen-Suite.cmd -- seed" passes "seed" through to the application
         active = resolve_active(root)
@@ -765,7 +897,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "seed":
             print(json.dumps(seed(Path(args.install_root), Path(args.payload), publisher_pins=args.publisher_pin,
-                                  consume_payload=args.consume_payload), indent=2))
+                                  consume_payload=args.consume_payload, release=args.release, smoke=args.smoke,
+                                  python=Path(args.python) if args.python else None), indent=2))
+        elif args.command == "verify":
+            print(json.dumps(verify_candidate(Path(args.payload), args.publisher_pin, release=args.release,
+                                              smoke=args.smoke, python=Path(args.python) if args.python else None),
+                             indent=2))
         elif args.command == "launch":
             extra = list(args.args)
             if extra[:1] == ["--"]:
@@ -776,7 +913,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(report))
             return EXIT_OK if report["healthy"] else EXIT_UNHEALTHY
         elif args.command == "make-descriptor":
-            make_descriptor(Path(args.payload), args.version, args.entry_point, args.smoke_arg, args.health_arg)
+            make_descriptor(Path(args.payload), args.version, args.entry_point,
+                            args.smoke_arg or RELEASE_SMOKE_ARGS, args.health_arg or RELEASE_HEALTH_ARGS)
         elif args.command == "check-version":
             canonical_version(args.text)
             print(f"{args.text} is a valid updater version")

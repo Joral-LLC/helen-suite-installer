@@ -27,7 +27,8 @@
 ;   gut-layer\               GutLayer sidecar and mcp_server.py (MCP server key "gut")
 ;   suite-payload\           the versioned Helen Suite payload (helen.suite.descriptor/1): descriptor.json,
 ;                            helen-suite.cat (signed Windows catalog over the descriptor and every file)
-;                            and the files the descriptor inventories, built and signed upstream
+;                            and the files the descriptor inventories, built and signed upstream. Setup
+;                            never keeps a flat copy of it: see "Versioned layout" below.
 ; The install folders keep their component names; the First-Run Wizard wires the short MCP server
 ; keys helen, mnemonic and gut (first_run_wizard.py MCP_ENTRYPOINTS).
 ;
@@ -46,12 +47,27 @@
 ;   versions\<major.minor.patch>\  immutable copy of suite-payload, hash- and catalog-verified
 ;   .staging\                      same-volume staging, never launched
 ;   State\updater\current.json     the only active pointer {"version", "catalog_sha256"}
-; After the files are copied, SeedSuiteVersion runs launcher\helen_suite_launcher.py seed. It
-; verifies suite-payload against its descriptor (and against the signed catalog when CI passes
-; /DPublisherPin=<SPKI SHA-256>), installs versions\<version> and writes current.json atomically. A
-; valid current.json that points at a newer installed version (the updater moved it on) is kept on
-; repair or reinstall. The Start Menu and desktop shortcuts start launcher\helen_suite_launcher.py launch,
-; which follows current.json on every start; with no pointer yet it starts launcher\{#LauncherExe}.
+; Setup fails closed in three steps, silent installs included:
+;   1. PrepareToInstall, before any file is copied: VerifyCandidatePayload extracts the candidate
+;      payload, the bundled runtime and the stable launcher to Setup's private {tmp} folder and runs
+;      "helen_suite_launcher.py verify --smoke". A missing payload, a refused descriptor, inventory,
+;      catalog or signer check, or a failed smoke run stops Setup there (exit code 7); nothing in
+;      {app} has changed, so a prior installation stays exactly as it was.
+;   2. The copy: the payload goes only to {app}\.staging\setup-payload, an installer-owned staging
+;      folder on the install volume (deleteafterinstall). Helen-Suite.cmd is the last [Files] entry;
+;      its AfterInstall runs SeedSuiteVersion: "helen_suite_launcher.py seed --smoke" verifies the
+;      staged payload again, smoke-runs the candidate from its .staging copy, promotes it to
+;      versions\<version> by a same-volume rename and only then writes current.json atomically. A
+;      non-zero exit raises, so Setup aborts and rolls back with a non-zero exit code; seed never
+;      writes current.json on failure, so the previously active version is still the one launched.
+;   3. ssPostInstall deletes {app}\.staging\setup-payload. No permanent {app}\suite-payload exists.
+; With /DPublisherPin=<SPKI SHA-256> (every signed release build; /DReleaseBuild refuses to compile
+; without it) both steps pass --release --publisher-pin, so the catalog signer and membership are
+; checked as well; only explicit smoke and local builds seed hash-only. A valid current.json that
+; points at a newer installed version (the updater moved it on) is kept on repair or reinstall
+; after its descriptor, hashes and signer verify again. The Start Menu and desktop shortcuts start
+; launcher\helen_suite_launcher.py launch, which follows current.json on every start; with no
+; pointer yet it starts launcher\{#LauncherExe}.
 ; Setup never writes %ProgramData%\Helen\Suite\updater-enrollment.json: updater enrollment is
 ; owned by an administrator or MDM, and an unenrolled user installs and launches normally.
 
@@ -69,6 +85,11 @@
 #endif
 #ifndef ManifestFile
   #define ManifestFile "..\..\manifest.json"
+#endif
+#ifdef ReleaseBuild
+  #ifndef PublisherPin
+    #error A release build needs /DPublisherPin=<SPKI SHA-256>: public Setup never seeds hash-only.
+  #endif
 #endif
 
 [Setup]
@@ -149,8 +170,15 @@ Source: "{#StageDir}\ui\*"; DestDir: "{app}\ui"; Components: core\desktop_launch
 Source: "{#StageDir}\operating-layer\*"; DestDir: "{app}\operating-layer"; Components: core\operating_layer; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\mnemonic-vault\*"; DestDir: "{app}\mnemonic-vault"; Components: core\mnemonic_vault; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\gut-layer\*"; DestDir: "{app}\gut-layer"; Components: core\gut_layer; Flags: ignoreversion recursesubdirs createallsubdirs
-; Versioned payload; SeedSuiteVersion installs it as versions\<version> after the copy.
-Source: "{#StageDir}\suite-payload\*"; DestDir: "{app}\suite-payload"; Components: core\desktop_launcher; Flags: ignoreversion recursesubdirs createallsubdirs
+; Versioned payload: staged only in the installer-owned {app}\.staging\setup-payload (same volume as
+; versions), promoted to versions\<version> by SeedSuiteVersion and deleted after install.
+Source: "{#StageDir}\suite-payload\*"; DestDir: "{app}\.staging\setup-payload"; Components: core\desktop_launcher; Flags: ignoreversion recursesubdirs createallsubdirs deleteafterinstall
+; Pre-commit check only: PrepareToInstall extracts these to Setup's private {tmp} folder and runs
+; "helen_suite_launcher.py verify --smoke" before any file reaches {app}. Never installed.
+Source: "{#StageDir}\runtime\python\*"; DestDir: "{tmp}\helen-verify\runtime\python"; Flags: dontcopy recursesubdirs createallsubdirs
+Source: "{#StageDir}\suite-payload\*"; DestDir: "{tmp}\helen-verify\suite-payload"; Flags: dontcopy recursesubdirs createallsubdirs
+Source: "helen_suite_launcher.py"; DestDir: "{tmp}\helen-verify\launcher"; Flags: dontcopy
+Source: "helen_trust.py"; DestDir: "{tmp}\helen-verify\launcher"; Flags: dontcopy
 Source: "first_run_wizard.py"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
 Source: "Run-First-Run-Wizard.cmd"; DestDir: "{app}\wizard"; Components: core\first_run_wizard; Flags: ignoreversion
 ; Private-access boundary (helen.entitlements/1), 127.0.0.1-only relay guard and signature acceptance.
@@ -161,10 +189,6 @@ Source: "helen_trust.py"; DestDir: "{app}\wizard"; Components: core\first_run_wi
 ; Stable entry point: shortcuts and the updater's post-switch health check reach the active version
 ; only through this file, which follows State\updater\current.json on every run.
 Source: "helen_suite_launcher.py"; DestDir: "{app}\launcher"; Components: core\desktop_launcher; Flags: ignoreversion
-; {app}\Helen-Suite.cmd runs launcher\helen_suite_launcher.py on the bundled runtime with the caller's
-; arguments (same contract as the W2 reference tools\Helen-Suite.cmd). The Monday updater's post-switch
-; health check enters here; helen_trust.py for signed seeding is found in {app}\wizard.
-Source: "Helen-Suite.cmd"; DestDir: "{app}"; Components: core\desktop_launcher; Flags: ignoreversion
 ; Wave 2 module manager, run later as: runtime\python\python.exe -I -B wizard\module_manager.py list
 ; It reads {app}\manifest.json and writes only {app}\modules and {app}\State\installed-modules.json.
 Source: "module_manager.py"; DestDir: "{app}\wizard"; Components: core\module_manager; Flags: ignoreversion
@@ -175,6 +199,12 @@ Source: "{#StageDir}\modules\2d-engine\*"; DestDir: "{app}\modules\2d-engine"; C
 Source: "{#StageDir}\modules\cad-bridge\*"; DestDir: "{app}\modules\cad-bridge"; Components: modules\cad_bridge; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\modules\expense-reporter\*"; DestDir: "{app}\modules\expense-reporter"; Components: modules\expense_reporter; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\modules\task-driver\*"; DestDir: "{app}\modules\task-driver"; Components: modules\task_driver; Flags: ignoreversion recursesubdirs createallsubdirs
+; Last entry, always installed: {app}\Helen-Suite.cmd runs launcher\helen_suite_launcher.py on the
+; bundled runtime with the caller's arguments (same contract as the W2 reference tools\Helen-Suite.cmd).
+; The Monday updater's post-switch health check enters here; helen_trust.py for signed seeding is
+; found in {app}\wizard. Its AfterInstall seeds and activates the version only once the runtime, the
+; stable launcher and this file are all in place, so a partial copy never activates a version.
+Source: "Helen-Suite.cmd"; DestDir: "{app}"; Components: core\desktop_launcher; Flags: ignoreversion; AfterInstall: SeedSuiteVersion
 
 [Icons]
 ; Both Helen shortcuts start the stable launcher (no console: pythonw.exe), never a version folder.
@@ -220,7 +250,6 @@ Type: dirifempty; Name: "{app}\ui"
 Type: dirifempty; Name: "{app}\operating-layer"
 Type: dirifempty; Name: "{app}\mnemonic-vault"
 Type: dirifempty; Name: "{app}\gut-layer"
-Type: dirifempty; Name: "{app}\suite-payload"
 Type: dirifempty; Name: "{app}\versions"
 Type: dirifempty; Name: "{app}\.staging"
 Type: dirifempty; Name: "{app}\wizard"
@@ -234,8 +263,11 @@ const
   PurgeSwitch = '/PURGEUSERDATA';
   OwnerMarker = '.helen-owned';
   SuiteOwnerMarker = '.helen-suite-owned';
-  OwnedFolderCount = 12;
+  OwnedFolderCount = 11;
   SeedExitOk = 0;
+  SeedFailedExitCode = 70; { helen_suite_launcher.py LAUNCHER_FAILURE }
+  SetupPayloadDir = '.staging\setup-payload';
+  LegacyPayloadDir = 'suite-payload';
   ModuleCount = 5;
   ReparsePointAttribute = $00000400;
   InvalidFileAttributes = -1; { INVALID_FILE_ATTRIBUTES ($FFFFFFFF) read as a signed Integer }
@@ -252,6 +284,7 @@ const
 
 var
   PurgeUserData: Boolean;
+  SeedFailed: Boolean;
   FolderForeign: array of Boolean;
 
 { Win32 GetFileAttributesW. The DWORD result is read as a signed Integer, so failure is -1. }
@@ -284,9 +317,8 @@ begin
     6: Result := 'wizard';
     7: Result := 'logs';
     8: Result := 'cache';
-    9: Result := 'suite-payload';
-    10: Result := 'versions';
-    11: Result := '.staging';
+    9: Result := 'versions';
+    10: Result := '.staging';
   else
     Result := '';
   end;
@@ -530,6 +562,74 @@ begin
   Result := FileExists(Path) and (not IsReparsePoint(Path));
 end;
 
+{ " --release --publisher-pin <hex>" when CI built a signed release (/DPublisherPin=<SPKI SHA-256>):
+  the catalog signature, publisher pin, membership and leaf certificate dates (helen_trust.py) and
+  the release descriptor rules are then required, and a missing pin, catalog or signer fails closed.
+  Only explicit smoke and local builds (no /DPublisherPin, and so no /DReleaseBuild) seed hash-only. }
+function PublisherPinArgs(): String;
+begin
+#ifdef PublisherPin
+  Result := ' --release --publisher-pin {#PublisherPin}';
+#else
+  Result := '';
+#endif
+end;
+
+{ Extracts the dontcopy files whose destination matches Pattern into Setup's private temporary
+  folder; False when none matched or the extraction failed. }
+function ExtractVerifyFiles(const Pattern: String): Boolean;
+begin
+  Result := False;
+  try
+    Result := ExtractTemporaryFiles(Pattern) > 0;
+  except
+    Log('Could not extract ' + Pattern + ': ' + GetExceptionMessage());
+  end;
+  if not Result then
+    Log('Nothing extracted for ' + Pattern + '.');
+end;
+
+{ Pre-commit check, before any file is copied into the install folder: the candidate payload, the
+  bundled runtime and the stable launcher are extracted to the helen-verify folder in Setup's
+  private temporary folder, and "helen_suite_launcher.py verify --smoke" checks the descriptor (smoke_args ["--smoke"],
+  health_args ["--health"] for a release), the exact inventory, the catalog SHA-256 and, for a
+  signed release, the catalog signer, then smoke-runs the candidate. Returns '' to go ahead, or the
+  refusal: PrepareToInstall then stops Setup with exit code 7, silent installs included, and a
+  prior installation is left exactly as it was. }
+function VerifyCandidatePayload(): String;
+var
+  Verify, Python, Params: String;
+  ResultCode: Integer;
+begin
+  Result := '';
+  Verify := ExpandConstant('{tmp}\helen-verify');
+  if not (ExtractVerifyFiles('{tmp}\helen-verify\runtime\python\*') and
+          ExtractVerifyFiles('{tmp}\helen-verify\suite-payload\*') and
+          ExtractVerifyFiles('{tmp}\helen-verify\launcher\*')) then
+  begin
+    Result := 'Helen Suite Setup cannot find its versioned payload (suite-payload) or the runtime needed to ' +
+      'check it. Setup stopped before copying any file; nothing was changed.';
+    Exit;
+  end;
+  Python := Verify + '\runtime\python\python.exe';
+  Params := '-I -B "' + Verify + '\launcher\helen_suite_launcher.py" verify --payload "' + Verify +
+    '\suite-payload" --smoke --python "' + Python + '"' + PublisherPinArgs();
+  if not Exec(Python, Params, Verify, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('Could not start the payload check: ' + SysErrorMessage(ResultCode));
+    ResultCode := -1;
+  end;
+  if ResultCode <> SeedExitOk then
+  begin
+    Log('helen_suite_launcher.py verify exited with ' + IntToStr(ResultCode));
+    Result := 'Helen Suite Setup could not verify its versioned payload (code ' + IntToStr(ResultCode) + '): ' +
+      'the descriptor, file hashes, catalog signature or smoke check failed. Setup stopped before copying ' +
+      'any file; an existing Helen Suite installation was not changed. Details are in the setup log.';
+  end
+  else
+    Log('Candidate payload verified and smoke-tested before install.');
+end;
+
 { The launcher folder under the install folder is the same folder as a Launcher folder another
   install left there, because Windows folder names ignore case. Setup copies into it only when it
   is missing or empty, or when a Helen Suite marker shows this suite owns it: the install folder's
@@ -592,7 +692,7 @@ begin
 end;
 
 { Install and repair: the install folder is known here, after the folder page, also when silent.
-  The elevation check runs first; then the launcher folder check. }
+  The elevation check runs first, then the launcher folder check, then the candidate payload check. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
@@ -600,6 +700,8 @@ begin
     Result := ElevationRefusal(ExpandConstant('{app}'), 'setup')
   else
     Result := LauncherCollisionRefusal();
+  if Result = '' then
+    Result := VerifyCandidatePayload();
 end;
 
 function InitializeUninstall(): Boolean;
@@ -656,21 +758,14 @@ begin
     end;
 end;
 
-{ " --publisher-pin <hex>" when CI built a signed release (/DPublisherPin=<SPKI SHA-256>), so seeding
-  also checks the catalog signature, publisher pin and leaf certificate dates (helen_trust.py). }
-function PublisherPinArgs(): String;
-begin
-#ifdef PublisherPin
-  Result := ' --publisher-pin {#PublisherPin}';
-#else
-  Result := '';
-#endif
-end;
-
-{ After the copy: install suite-payload as versions\<version> and write State\updater\current.json
-  through the stable launcher (helen_suite_launcher.py seed), run by the bundled runtime in
-  isolated mode. A valid pointer to a newer installed version is kept. A failure leaves any
-  existing pointer as it was; the shortcuts then start launcher\<LauncherExe> until a repair. }
+{ AfterInstall of the last [Files] entry (Helen-Suite.cmd), so the runtime, the stable launcher and
+  Helen-Suite.cmd are all in place first: "helen_suite_launcher.py seed --smoke" verifies the staged
+  .staging\setup-payload copy in the install folder again, smoke-runs the candidate from its .staging copy, promotes it to
+  versions\<version> by a same-volume rename and only then writes State\updater\current.json
+  atomically (a valid pointer to a newer installed version is kept after it verifies again). Any
+  non-zero exit raises an exception: Setup aborts and rolls back with a non-zero exit code, silent
+  installs included. seed never writes current.json on failure, so the previously active version
+  is still the one the stable launcher starts. }
 procedure SeedSuiteVersion();
 var
   App, Python, Params: String;
@@ -679,7 +774,7 @@ begin
   App := ExpandConstant('{app}');
   Python := App + '\runtime\python\python.exe';
   Params := '-I -B "' + App + '\launcher\helen_suite_launcher.py" seed --install-root "' + App +
-    '" --payload "' + App + '\suite-payload"' + PublisherPinArgs();
+    '" --payload "' + App + '\' + SetupPayloadDir + '" --smoke' + PublisherPinArgs();
   if not Exec(Python, Params, App, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
   begin
     Log('Could not start the versioned-payload seed: ' + SysErrorMessage(ResultCode));
@@ -687,11 +782,44 @@ begin
   end;
   if ResultCode <> SeedExitOk then
   begin
-    Log('helen_suite_launcher.py seed exited with ' + IntToStr(ResultCode));
-    SuppressibleMsgBox('Helen Suite was installed, but its versioned copy could not be verified (code ' +
-      IntToStr(ResultCode) + '). Helen still starts; automatic updates stay off until a repair install ' +
-      'succeeds. Details are in the setup log.', mbError, MB_OK, IDOK);
+    SeedFailed := True;
+    Log('helen_suite_launcher.py seed exited with ' + IntToStr(ResultCode) + '; Setup aborts.');
+    RaiseException('Helen Suite could not verify, smoke-test or activate its versioned payload (code ' +
+      IntToStr(ResultCode) + '). Setup stops and rolls back; the previously active Helen Suite version ' +
+      '(State\updater\current.json) was not changed. Details are in the setup log.');
   end;
+end;
+
+{ A failed seed never ends in a successful exit code, even if the abort above were swallowed. }
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if SeedFailed then
+    Result := SeedFailedExitCode;
+end;
+
+{ Deletes Path only when it is a real folder (never a link or junction) inside the install folder. }
+procedure DeleteInstallerFolder(const Path: String);
+begin
+  if not DirExists(Path) then
+    Exit;
+  if IsReparsePoint(Path) or IsReparsePoint(ExpandConstant('{app}\.staging')) then
+    Log('Left ' + Path + ': it is a link or junction')
+  else if not DelTree(Path, True, True, True) then
+    Log('Could not delete ' + Path);
+end;
+
+{ Before the copy: the leftover of an interrupted Setup (.staging\setup-payload in the install
+  folder) and the flat suite-payload copy that earlier W1 builds kept there (only when it carries
+  this setup's ownership marker) are removed, so the staged payload holds exactly this build's files. }
+procedure RemoveStalePayloadCopies();
+var
+  Legacy: String;
+begin
+  DeleteInstallerFolder(ExpandConstant('{app}\') + SetupPayloadDir);
+  Legacy := ExpandConstant('{app}\') + LegacyPayloadDir;
+  if DirExists(Legacy) and (not IsReparsePoint(Legacy)) and FileExists(Legacy + '\' + OwnerMarker) then
+    DeleteInstallerFolder(Legacy);
 end;
 
 { Marks the install folder as a Helen Suite install once PrepareToInstall has passed, so a later
@@ -728,6 +856,7 @@ begin
   if CurStep = ssInstall then
   begin
     WriteSuiteMarker();
+    RemoveStalePayloadCopies();
     { A folder that is already there without the marker belongs to someone else: never mark it. }
     SetArrayLength(FolderForeign, OwnedFolderCount);
     for I := 0 to OwnedFolderCount - 1 do
@@ -739,8 +868,9 @@ begin
   end
   else if (CurStep = ssPostInstall) and (GetArrayLength(FolderForeign) = OwnedFolderCount) then
   begin
-    { Seed first, so versions and .staging exist when the ownership markers are written below. }
-    SeedSuiteVersion();
+    { SeedSuiteVersion already ran (AfterInstall of Helen-Suite.cmd), so versions and .staging exist
+      when the ownership markers are written below. Only the installer-owned staging copy is deleted. }
+    DeleteInstallerFolder(ExpandConstant('{app}\') + SetupPayloadDir);
     for I := 0 to OwnedFolderCount - 1 do
     begin
       Dir := ExpandConstant('{app}\') + OwnedFolder(I);
